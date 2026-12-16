@@ -1,0 +1,17 @@
+[package]
+name = "pg-row-cdc"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+postgres = {version="0.19", features=["with-serde_json-1"]}
+serde_json = "1"
+anyhow = "1"
+
+[[bin]]
+name = "producer"
+path = "src/producer.rs"
+
+[[bin]]
+name = "consumer"
+path = "src/consumer.rs"
