@@ -1,4 +1,4 @@
-# pg-row-cdc
+# postgre-row-cdc
 
 주문 앱은 일반 SQL만 실행한다. Rust Consumer가 PostgreSQL 17의 WAL에서
 커밋된 행 변경을 읽는다. 앱의 이벤트 발행 코드나 DB 트리거는 필요 없다.
