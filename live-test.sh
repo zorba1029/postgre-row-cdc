@@ -13,8 +13,8 @@ cleanup() {
 }
 trap cleanup EXIT
 "$bin/consumer" setup
-"$bin/consumer" --once
-"$bin/consumer" >"$logs/consumer" &
+"$bin/consumer" --mode "${MODE:-polling}" --once
+"$bin/consumer" --mode "${MODE:-polling}" >"$logs/consumer" &
 consumer=$!
 "$bin/producer" demo 1000 >"$logs/producer" &
 producer=$!

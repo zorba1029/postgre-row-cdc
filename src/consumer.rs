@@ -1,8 +1,11 @@
-mod pgoutput;
-use anyhow::{ensure, Result};
-use pg_row_cdc::{connect, now_ms};
+use anyhow::{bail, ensure, Context, Result};
+use pg_row_cdc::{connect, polling, streaming, supervisor, CrashAt};
 use postgres::Client;
-use std::{env, thread, time::Duration};
+use std::env;
+
+const USAGE: &str = "consumer setup | inspect
+consumer tap [--once]      print the replication stream, store nothing
+consumer [--mode polling|streaming] [--once] [--crash-at before-sink|mid-sink|after-sink|after-feedback]";
 
 fn setup(db: &mut Client) -> Result<()> {
     db.batch_execute(include_str!("../schema.sql"))?;
@@ -21,90 +24,137 @@ fn setup(db: &mut Client) -> Result<()> {
     Ok(())
 }
 
-fn lsn(n: u64) -> String {
-    format!("{:X}/{:X}", n >> 32, n as u32)
-}
-
-fn persist(db: &mut Client, c: pgoutput::Commit, crash: bool) -> Result<()> {
-    let pos = lsn(c.lsn);
-    let end = lsn(c.end);
-    let mut tx = db.transaction()?;
-    let mut inserted = 0;
-    for (idx, event) in c.events.iter().enumerate() {
-        inserted += tx.execute(
-            "INSERT INTO public.row_events(commit_lsn,event_index,xid,event)
- VALUES ($1::text::pg_lsn,$2,$3,$4) ON CONFLICT (commit_lsn,event_index) DO NOTHING",
-            &[&pos, &i32::try_from(idx)?, &i64::from(c.xid), event],
-        )?;
-    }
-    tx.execute(
-        "INSERT INTO public.row_checkpoint VALUES ('row_lab_slot',$1::text::pg_lsn)
- ON CONFLICT(slot_name) DO UPDATE SET end_lsn=greatest(row_checkpoint.end_lsn,excluded.end_lsn)",
-        &[&end],
+fn inspect(db: &mut Client) -> Result<()> {
+    let rows = db.query(
+        "SELECT commit_lsn::text,event_index,event::text FROM public.row_events ORDER BY commit_lsn,event_index",
+        &[],
     )?;
-    tx.commit()?;
-    for (i, event) in c.events.iter().enumerate() {
+    for row in rows {
         println!(
-            "{} consumer {} commit={pos} #{i} before={} after={}",
-            now_ms(),
-            event["op"].as_str().unwrap_or("?"),
-            event["before"],
-            event["after"]
+            "{} #{} {}",
+            row.get::<_, String>(0),
+            row.get::<_, i32>(1),
+            row.get::<_, String>(2)
         );
     }
-    println!("commit={pos} events={} inserted={inserted}", c.events.len());
-    if crash && !c.events.is_empty() {
-        std::process::exit(86)
-    }
-    // Never acknowledge an uncommitted sink transaction.
-    db.query_one(
-        "SELECT end_lsn FROM pg_replication_slot_advance('row_lab_slot',$1::text::pg_lsn)",
-        &[&end],
-    )?;
     Ok(())
 }
-fn consume(db: &mut Client, once: bool, crash: bool) -> Result<()> {
+
+/// One consumer per slot: every mode shares the slot and the sink tables.
+fn lock(db: &mut Client) -> Result<()> {
     ensure!(
         db.query_one("SELECT pg_try_advisory_lock(7042219)", &[])?
             .get::<_, bool>(0),
         "consumer already running"
     );
-    println!("consumer ready: public.orders (poll 500 ms)");
-    loop {
-        let rows = db.query(
-            "SELECT data FROM pg_logical_slot_peek_binary_changes(
- 'row_lab_slot', NULL, 1000, 'proto_version','1','publication_names','row_lab_pub')",
-            &[],
-        )?;
-        let mut decoder = pgoutput::Decoder::default();
-        for row in &rows {
-            if let Some(c) = decoder.decode(row.try_get(0)?)? {
-                persist(db, c, crash)?;
+    Ok(())
+}
+
+#[derive(Debug, PartialEq)]
+struct Options {
+    streaming: bool,
+    once: bool,
+    crash_at: Option<CrashAt>,
+}
+
+fn parse(args: &[String]) -> Result<Options> {
+    // Polling stays the default until the streaming mode lands (spec section 7, stage 3).
+    let mut options = Options {
+        streaming: false,
+        once: false,
+        crash_at: None,
+    };
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--once" => options.once = true,
+            "--mode" => {
+                options.streaming = match args.next().map(String::as_str) {
+                    Some("polling") => false,
+                    Some("streaming") => true,
+                    _ => bail!("--mode takes polling | streaming"),
+                }
             }
-        }
-        if once {
-            return Ok(());
-        }
-        if rows.is_empty() {
-            thread::sleep(Duration::from_millis(500));
+            "--crash-at" => options.crash_at = Some(args.next().context(USAGE)?.parse()?),
+            // v0.1 spelling, still used by smoke.sh
+            "--crash-after-sink" => options.crash_at = Some(CrashAt::AfterSink),
+            _ => bail!(USAGE),
         }
     }
+    Ok(options)
 }
 
 fn main() -> Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
-    let mut db = connect()?;
-    match args.as_slice(){
-        [cmd] if cmd=="setup"=> setup(&mut db)?,
-        [cmd] if cmd=="inspect"=>{
-            for row in db.query("SELECT commit_lsn::text,event_index,event::text FROM public.row_events ORDER BY commit_lsn,event_index",&[])?{
-                println!("{} #{} {}",row.get::<_,String>(0),row.get::<_,i32>(1),row.get::<_,String>(2));
+    match args.as_slice() {
+        [cmd] if cmd == "setup" => setup(&mut connect()?),
+        [cmd] if cmd == "inspect" => inspect(&mut connect()?),
+        [cmd, rest @ ..] if cmd == "tap" => {
+            let once = match rest {
+                [] => false,
+                [flag] if flag == "--once" => true,
+                _ => bail!(USAGE),
+            };
+            let mut db = connect()?;
+            lock(&mut db)?;
+            streaming::tap(&mut db, once)
+        }
+        _ => {
+            let options = parse(&args)?;
+            let mut db = connect()?;
+            lock(&mut db)?;
+            if options.streaming {
+                supervisor::run(&mut db, options.once, options.crash_at)
+            } else {
+                polling::run(&mut db, options.once, options.crash_at)
             }
         }
-        _=>{
-            ensure!(args.iter().all(|s|matches!(s.as_str(),"--once"|"--crash-after-sink")),"consumer [setup | inspect | --once [--crash-after-sink]]");
-            consume(&mut db,args.iter().any(|s|s=="--once"),args.iter().any(|s|s=="--crash-after-sink"))?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(s: &str) -> Vec<String> {
+        s.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn parses_flags() {
+        assert_eq!(
+            parse(&args("")).unwrap(),
+            Options {
+                streaming: false,
+                once: false,
+                crash_at: None
+            }
+        );
+        assert_eq!(
+            parse(&args("--mode streaming --once --crash-at mid-sink")).unwrap(),
+            Options {
+                streaming: true,
+                once: true,
+                crash_at: Some(CrashAt::MidSink)
+            }
+        );
+        assert_eq!(
+            parse(&args("--once --crash-after-sink")).unwrap().crash_at,
+            Some(CrashAt::AfterSink)
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_arguments() {
+        for bad in [
+            "--mode",
+            "--mode kafka",
+            "--crash-at",
+            "--crash-at later",
+            "--fast",
+            "setup now",
+        ] {
+            assert!(parse(&args(bad)).is_err(), "{bad}");
         }
     }
-    Ok(())
 }
