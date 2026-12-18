@@ -1,4 +1,4 @@
-.PHONY: check sim build up smoke live verify verifier-check bench down
+.PHONY: check sim build up smoke live verify verifier-check kafka-contract bench down
 
 BIG_ROWS ?= 1000000
 ROUNDS ?= 12
@@ -42,6 +42,11 @@ verify: build
 # Throw-away containers on ports 55438 and 55448.
 verifier-check: build
 	sh scripts/verifier-check.sh
+
+# The sink contract on Kafka (notes/kafka-contract-report.md): a throw-away broker on port
+# 55492, about 25 minutes. Builds experiments/kafka-contract, which is not in the workspace.
+kafka-contract:
+	sh experiments/kafka-contract/run.sh
 
 # Latency, idle cost and throughput with release binaries, in throw-away containers on ports
 # 55434 and 55444.

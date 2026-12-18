@@ -69,13 +69,22 @@ pub trait Source: Send + 'static {
 /// - S5. Before a run the sink's state can be read: [`SinkState`], through
 ///   [`Connector::inspect`].
 /// - S6. One writer. [`Connector::open`] makes the sink it returns the only one that may
-///   commit; a `commit` of a sink opened earlier fails with an error that is not transient.
+///   commit: nothing a sink opened earlier writes is committed any more. A pipeline whose
+///   sink was superseded ends, and does not take the sink back by opening it again. Its
+///   `commit` fails with an error that is not transient; where the store cannot say at that
+///   moment why a commit failed, the connector finds out before the sink is opened again
+///   and fails then, not transiently.
+///
+/// S6 was worded more strictly before the experiment with Kafka
+/// (notes/kafka-contract-report.md): there the broker stops the older writer reliably, but
+/// what it tells that writer depends on the moment and can look like a passing failure,
+/// and it reports a transaction that was open for too long in the words of a takeover.
 pub trait Sink: Send + 'static {
     /// Takes one event. The implementation may hold it back until `commit`.
     fn write(&mut self, event: RowEvent) -> impl Future<Output = Result<(), Error>> + Send;
 
     /// Makes everything written so far durable (S1). Called only between two source
-    /// transactions. Fails, not transiently, when another sink was opened since (S6).
+    /// transactions. Fails when another sink was opened since (S6).
     fn commit(&mut self, position: Lsn) -> impl Future<Output = Result<(), Error>> + Send;
 
     /// Drops what was written since the last `commit`. A sink that cannot take events back
@@ -144,15 +153,29 @@ pub struct StartState {
     pub sink: SinkState,
 }
 
-/// Opens the source and the sink, once per run.
+/// Opens the source and the sink, once per run. One connector serves every run of a process,
+/// so it can remember what it opened before.
 pub trait Connector {
     type Source: Source;
     type Sink: Sink;
 
+    /// Reads the state the start check works on. May already fail, not transiently, when
+    /// the sink this connector opened before was superseded (S6); `open` decides.
     fn inspect(&mut self) -> impl Future<Output = Result<StartState, Error>> + Send;
 
     /// `start` is where the source starts sending; 0 means the slot's own position.
     /// The sink it returns is from now on the only one that may commit (S6).
+    ///
+    /// A connector that opened the sink before opens it again only while that sink is still
+    /// the newest: comparing and opening are one step, or the comparison comes after no
+    /// other writer can commit any more. Otherwise it fails, not transiently (S6). The
+    /// first `open` of a process has nothing to compare: a new process is the newest.
+    ///
+    /// `start` comes from an `inspect` made while another writer could still move the
+    /// sink's position: an older pipeline, or a commit this pipeline stopped waiting for
+    /// (S2). A sink that drops repeated events by their key does not care. Any other sink
+    /// compares its position with `start` once it is the only writer, and fails transiently
+    /// when it moved; the next run then starts from the position that is true.
     fn open(
         &mut self,
         start: Lsn,

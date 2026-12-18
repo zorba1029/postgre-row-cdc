@@ -11,18 +11,29 @@ pub struct MemorySink {
 }
 
 impl MemorySink {
-    /// Opening a sink makes every sink opened before it unable to commit.
-    pub(crate) fn open(world: World) -> Self {
+    /// Opening a sink makes every sink opened before it unable to commit. `held`: the
+    /// generation of the sink this pipeline opened before; if another one was opened since,
+    /// this pipeline was superseded and must not take the sink back.
+    pub(crate) fn open(world: World, held: Option<u64>) -> Result<Self, Error> {
         let generation = {
             let mut state = world.state();
-            state.generation += 1;
-            state.generation
+            if held.is_some_and(|held| held != state.generation) {
+                return Err(Error::fatal(
+                    "memory sink: superseded: another sink was opened after the one of this pipeline",
+                ));
+            }
+            state.sink_opened()
         };
-        Self {
+        Ok(Self {
             world,
             pending: vec![],
             generation,
-        }
+        })
+    }
+
+    /// The number this sink was opened with.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Whether this sink may still commit: it is initialised and no later one was opened.
@@ -33,6 +44,12 @@ impl MemorySink {
         }
         if state.generation != self.generation {
             state.record.push(Record::Superseded);
+            let faults = state.faults;
+            if state.rng.one_in(faults.superseded_unclear) {
+                return Some(Error::transient(
+                    "memory sink: the commit failed, the store does not say why",
+                ));
+            }
             return Some(Error::fatal(
                 "memory sink: superseded by a sink that was opened later",
             ));

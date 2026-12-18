@@ -1,0 +1,35 @@
+Test the sink contract on Kafka; a superseded pipeline no longer takes the sink back
+
+Step 5 of notes/v0.4-spec.md. The results are in notes/kafka-contract-report.md.
+
+The experiment (experiments/kafka-contract, its own workspace, rdkafka 0.40,
+Apache Kafka 4.3.1 in a throw-away container; `make kafka-contract`):
+- The engine runs unchanged with a deterministic generator as the source and a
+  Kafka sink: one commit of the pipeline is one Kafka transaction that holds the
+  events and the position record.
+- S1 to S6, discard, an abandoned commit, bounded memory and the classification
+  of errors hold with 1 and with 3 partitions.
+
+What the experiment changed:
+- S6 is reworded. The broker stops the older writer reliably, but the error it
+  gives that writer differs from run to run and a transaction the broker timed
+  out is reported the same way. The contract now says that a superseded
+  pipeline ends and does not take the sink back.
+- Connector::open opens the sink again only while the sink this connector
+  opened before is still the newest. PgSink does it in the statement that
+  raises the generation; PgConnector remembers the generation. Before, a
+  pipeline superseded while idle opened the sink again at its next restart and
+  so superseded the pipeline that had replaced it.
+- A sink that cannot drop duplicates by key compares the position again after
+  it has become the only writer. Without it the events between the start check
+  and the opening were committed twice.
+- cdc-testkit: violation TookSinkBack, fault superseded_unclear.
+- verify.sh, condition `one`: a pipeline superseded while idle ends at its
+  restart and leaves the generation as it is.
+
+Checked: make check; make sim SEEDS=50000 without a violation; mutation tests
+(5,000 seeds): without any comparison 344 seeds fail, without the one in open 4;
+make kafka-contract passes with 1 and 3 partitions; verify.sh with ROUNDS=6
+BIG_ROWS=100000 passes.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>

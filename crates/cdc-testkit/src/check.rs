@@ -24,6 +24,8 @@ pub enum Violation {
     Unbounded { held: usize, limit: usize },
     /// Progress: the server was not told that everything is stored.
     Stalled { confirmed: Lsn, end: Lsn },
+    /// One writer (S6): a pipeline opened the sink again after another one had replaced it.
+    TookSinkBack { times: u32 },
 }
 
 /// `limit` is the number of rows the pipeline may hold between source and sink.
@@ -72,6 +74,11 @@ pub fn check(world: &World, limit: usize) -> Vec<Violation> {
         }
     }
 
+    if state.taken_back > 0 {
+        violations.push(Violation::TookSinkBack {
+            times: state.taken_back,
+        });
+    }
     for &(reported, durable) in &state.reports_ahead {
         violations.push(Violation::ReportAhead { reported, durable });
     }

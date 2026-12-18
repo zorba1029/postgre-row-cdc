@@ -61,6 +61,7 @@ fn scenario(seed: u64, script: &Script) -> Scenario {
         keepalive_in_transaction: pick(&[0, 5, 50]),
         // Less than the pipeline is willing to wait for (30 s).
         slot_busy: pick(&[0, 3, 20]),
+        superseded_unclear: pick(&[0, 1, 3]),
     };
     // About as many calls as one pass over the script takes.
     let calls = 3 * script.rows() as u64 + 6 * script.transactions.len() as u64 + 20;

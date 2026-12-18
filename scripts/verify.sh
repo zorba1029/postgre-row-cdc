@@ -245,8 +245,27 @@ cone() { # one pipeline per slot and per sink
   grep -q "superseded" "$logs/old" || fail "one: wrong message for a superseded pipeline"
   [ "$(restarts old)" = 0 ] || fail "one: a superseded pipeline retried"
   "$bin/cdc" --once >"$logs/takeover" 2>&1 || fail "one: the next pipeline did not start"
+  # Superseded while there is nothing to commit, then restarted for another reason (its sink
+  # connections are closed): it must end, not open the sink again and take it back.
+  consumer_start idle-old
+  sleep 2
+  qs "UPDATE row_checkpoint SET generation = generation + 1"
+  taken=$(qs "SELECT generation FROM row_checkpoint")
+  qs "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name LIKE 'pg-row-cdc-sink%'" >/dev/null
+  # An idle pipeline uses its sink at the next idle advance, at most 10 s away.
+  for _ in $(seq 1 40); do
+    alive || break
+    sleep 1
+  done
+  alive && fail "one: a pipeline superseded while idle kept running"
+  rc=0
+  wait "$cp" || rc=$?
+  [ "$rc" != 0 ] || fail "one: a pipeline superseded while idle ended with code 0"
+  grep -q "superseded" "$logs/idle-old" || fail "one: wrong message for a pipeline superseded while idle"
+  [ "$(qs "SELECT generation FROM row_checkpoint")" = "$taken" ] || fail "one: the superseded pipeline opened the sink again"
+  "$bin/cdc" --once >"$logs/takeover2" 2>&1 || fail "one: the next pipeline did not start"
   state_ok || fail "one state differs"
-  pass "one: second pipeline ended after $waited s, start right after kill -9, superseded pipeline ended"
+  pass "one: second pipeline ended after $waited s, start right after kill -9, superseded pipeline ended at its commit, and while idle at its restart"
 }
 
 ci7() { # an idle pipeline does not make the source write WAL

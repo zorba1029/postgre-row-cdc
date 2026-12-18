@@ -54,6 +54,22 @@ pub async fn connect(url: &str) -> Result<Client, Error> {
     opened.await.map_err(classify)
 }
 
+/// The number of the sink that was opened last; `None` when the sink is not initialised.
+/// A pipeline that finds another number than the one of its own sink was superseded (S6).
+pub async fn generation(db: &Client) -> Result<Option<i64>, Error> {
+    let row = db
+        .query_opt(
+            "SELECT generation FROM public.row_checkpoint WHERE slot_name=$1",
+            &[&SLOT],
+        )
+        .await;
+    match row {
+        Ok(row) => Ok(row.map(|row| row.get(0))),
+        Err(e) if e.code() == Some(&SqlState::UNDEFINED_TABLE) => Ok(None),
+        Err(e) => Err(classify(e.into())),
+    }
+}
+
 /// What the sink says about itself: the source it was set up for and the position up to
 /// which every transaction is stored. A sink without that record, or without the table that
 /// holds it, is not initialised.
@@ -118,11 +134,24 @@ pub struct PgSink {
 }
 
 impl PgSink {
-    pub async fn connect(url: &str, probe: Arc<dyn Probe>) -> Result<Self, Error> {
-        Self::start(url, probe).await.map_err(classify)
+    /// Opens the sink and makes it the only one that may commit. `held`: the generation of
+    /// the sink this pipeline opened before. If the sink shows another one by now, a
+    /// different pipeline has opened it since; this one is superseded and leaves the sink
+    /// as it is.
+    pub async fn connect(
+        url: &str,
+        probe: Arc<dyn Probe>,
+        held: Option<i64>,
+    ) -> Result<Self, Error> {
+        Self::start(url, probe, held).await.map_err(classify)
     }
 
-    async fn start(url: &str, probe: Arc<dyn Probe>) -> Result<Self> {
+    /// The number this sink was opened with.
+    pub fn generation(&self) -> i64 {
+        self.generation
+    }
+
+    async fn start(url: &str, probe: Arc<dyn Probe>, held: Option<i64>) -> Result<Self> {
         let mut config: tokio_postgres::Config = url.parse()?;
         config.application_name("pg-row-cdc-sink");
         let (db, connection) = config.connect(NoTls).await?;
@@ -145,16 +174,26 @@ impl PgSink {
  WHERE slot_name=$1 AND generation=$3",
             )
             .await?;
+        // In one statement, so that no other pipeline can open the sink between the
+        // comparison and the change.
         let opened = db
             .query_opt(
                 "UPDATE public.row_checkpoint SET generation=generation+1
- WHERE slot_name=$1 RETURNING generation",
-                &[&SLOT],
+ WHERE slot_name=$1 AND ($2::int8 IS NULL OR generation=$2) RETURNING generation",
+                &[&SLOT, &held],
             )
             .await?;
-        let generation: i64 = opened
-            .context("the sink is not initialised; run `cdc setup`")?
-            .get(0);
+        let generation: i64 = match (opened, held) {
+            (Some(row), _) => row.get(0),
+            (None, Some(held)) => match generation(&db).await? {
+                Some(now) => bail!(
+                    "superseded: another pipeline opened this sink (generation {now}) after \
+                     this one (generation {held}). Only one pipeline may write to a sink"
+                ),
+                None => bail!("the sink is not initialised; run `cdc setup`"),
+            },
+            (None, None) => bail!("the sink is not initialised; run `cdc setup`"),
+        };
         debug!(generation, "sink opened");
         Ok(Self {
             db,

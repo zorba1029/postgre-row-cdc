@@ -210,3 +210,54 @@ Phase 4의 Step별 기록이다. Step의 정의는 [v0.4-spec.md](v0.4-spec.md) 
 
 - 원본을 되돌린 뒤 새로 쓴 WAL이 체크포인트를 넘어서면 WAL 끝 검사로는 알 수 없다. 스펙 6장에 넣을 한계다.
 - 초기화된 Sink를 다시 초기화하는 명령이 없다. `row_events`와 `row_checkpoint`를 비우고 `cdc setup`을 다시 실행해야 한다.
+
+---
+
+## Step 5: Kafka 계약 실험 (완료 2026-12-19)
+
+결과와 Phase 6에 넘기는 제약은 `kafka-contract-report.md`에 있다. 여기에는 만든 것, 고친 것, 검증을 적는다.
+
+### 구현
+
+- `experiments/kafka-contract/`: 루트 워크스페이스 밖의 별도 워크스페이스다. `cdc-core`와 `cdc-engine`을 경로로 참조하고 rdkafka 0.40을 쓴다. 루트의 `make check`와 `Cargo.lock`에 영향을 주지 않는다.
+- 결정적 생성기 Source, `KafkaSink`, `KafkaConnector`, 토픽을 처음부터 읽는 검사기, 시나리오 스크립트 `run.sh`. 실행은 `make kafka-contract`이고 약 25분 걸린다. 브로커는 포트 55492의 일회용 컨테이너다.
+
+### 실험이 바꾼 계약과 코드
+
+| 대상 | 변경 |
+|---|---|
+| `cdc-core` `port.rs` | S6의 문구. `Connector::open`의 규칙 두 가지: 전에 연 Sink가 아직 최신일 때만 다시 연다. 키로 중복을 버리지 못하는 Sink는 유일한 쓰는 쪽이 된 뒤 위치를 다시 비교한다 |
+| `sink-postgres` | `PgSink::connect`가 전에 받은 세대 번호를 받는다. 세대 번호를 올리는 `UPDATE`가 그 번호와의 비교를 조건으로 가진다. 다르면 치명 오류 `superseded` |
+| `apps/cdc` | `PgConnector`가 자신이 연 Sink의 세대 번호를 기억하고 `inspect`와 `open`에서 비교한다 |
+| `cdc-testkit` | 위반 `TookSinkBack`. 고장 `superseded_unclear`(밀려난 Sink의 커밋이 일시 오류로 실패한다). `FakeConnector`와 `MemorySink::open`의 비교 |
+| `scripts/verify.sh` | 조건 `one`에 추가: 커밋할 것이 없는 동안 밀려난 파이프라인이 다른 이유로 재시작할 때 Sink를 되찾지 않고 끝난다 |
+| `v0.4-spec.md` | 3.2의 S6과 `open`의 규칙, 11장(확정 뒤의 수정) |
+
+Step 4의 구현에는 이 틈이 있었다. 밀려난 파이프라인은 커밋할 때만 그 사실을 알았다. 유휴 상태에서 밀려난 뒤 연결이 끊겨 재시작하면 Sink를 다시 열어 세대 번호를 올렸고, 그 결과 새 파이프라인이 밀려났다.
+
+### 검증
+
+| 검사 | 결과 |
+|---|---|
+| `make check` | 통과 |
+| `make sim SEEDS=50000` | 위반 0건 |
+| 변형 시험(5,000 시드) | `inspect`와 `open`의 비교를 모두 제거 → 344건 실패. `open`의 비교만 제거 → 4건. `inspect`의 비교만 제거 → 0건 |
+| `make kafka-contract` | 모든 시나리오가 파티션 1개와 3개에서 통과 |
+| `verify.sh` (`ROUNDS=6 BIG_ROWS=100000`) | ALL PASS. `one`의 새 검사 포함 |
+
+### 확인된 사실
+
+- `inspect`의 비교만 없앤 변형은 검출되지 않는다. 판정은 `open`의 비교가 하고, `inspect`의 비교는 Source를 열기 전에 끝내기 위한 것이다. 검출의 공백이 아니다.
+- 브로커가 밀려난 생산자에게 주는 오류는 실행마다 달랐다(`_FENCED`, `InvalidProducerEpoch`, `Unknown broker error`). 마지막 것은 브로커 로그의 `PREPARE_EPOCH_FENCE` 상태에서의 `IllegalStateException`이었다.
+- rdkafka 0.40의 `commit_transaction`은 전달되지 않은 메시지가 있으면 약 105 ms가 걸린다.
+
+### 실수
+
+- 새 토픽을 만든 직후에 읽어 `NotLeaderForPartition`으로 `setup`이 실패했다(파티션 3개에서 한 번). `setup`이 일시 오류에 한해 다시 시도하게 했다.
+- 한 번의 전체 실행에서 비용 측정의 세 번째 경우가 실패했다. 오류 출력을 버리는 구간이어서 원인을 확인하지 못했다. 그 직후 컨테이너 런타임이 응답하지 않았고, 런타임을 다시 시작한 뒤의 전체 실행에서는 통과했다. 재현되면 `run.sh`의 그 구간에서 오류 출력을 남기도록 고친다.
+- 처리량을 접속과 초기화 시간까지 포함해 계산했다. 첫 이벤트부터 마지막 커밋까지로 고쳤다.
+
+### 남은 것
+
+- 포기한 호출이 나중에 끝나는 경우가 시뮬레이션에 없다. Step 7에서 넣는다.
+- 보고서 6장의 제약(트랜잭션 제한 시간, 묶음 상한, 위치를 읽는 방법)은 Phase 6의 입력이다.

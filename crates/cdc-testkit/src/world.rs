@@ -48,6 +48,10 @@ pub struct Faults {
     /// seconds (virtual time) of the next life: it has not yet noticed that the connection
     /// is gone.
     pub slot_busy: u32,
+    /// One in this many commits of a superseded sink fails in a way that looks transient:
+    /// the store cannot tell yet why it failed. The connector then knows before it opens
+    /// the sink again. Seen on Kafka (notes/kafka-contract-report.md).
+    pub superseded_unclear: u32,
 }
 
 /// Something that happens outside the process and that the next start must refuse to run
@@ -178,6 +182,12 @@ pub struct State {
     pub max_in_flight: usize,
     /// Reports of a position the sink had not made durable: `(reported, durable)`.
     pub reports_ahead: Vec<(Lsn, Lsn)>,
+    /// This process has opened the sink in its current life,
+    holds_sink: bool,
+    /// and another pipeline opened the sink after that.
+    superseded: bool,
+    /// Times this pipeline opened the sink again after that.
+    pub taken_back: u32,
     pub record: Vec<Record>,
     /// Calls into the source, the sink and the connector since `arm`.
     calls: u64,
@@ -224,6 +234,16 @@ impl State {
         self.checkpoint = self.checkpoint.max(position);
         self.durable = self.durable.max(position);
         self.record.push(Record::Committed { position, events });
+    }
+
+    /// A sink is opened: it gets the next generation.
+    pub(crate) fn sink_opened(&mut self) -> u64 {
+        if self.superseded {
+            self.taken_back += 1;
+        }
+        self.holds_sink = true;
+        self.generation += 1;
+        self.generation
     }
 
     /// Whether a connection still reads the slot, as the next look at it shows.
@@ -295,6 +315,9 @@ impl World {
                 in_flight: 0,
                 max_in_flight: 0,
                 reports_ahead: vec![],
+                holds_sink: false,
+                superseded: false,
+                taken_back: 0,
                 record: vec![],
                 calls: 0,
                 plan: Plan::default(),
@@ -329,6 +352,9 @@ impl World {
         state.plan = plan;
         state.crashed = false;
         state.stop_requested = false;
+        // A new process holds nothing, so nothing can be taken from it or back by it.
+        state.holds_sink = false;
+        state.superseded = false;
         // The connection of the previous life may still be known to the server.
         let busy = state.faults.slot_busy;
         state.slot_busy = if busy > 0 {
@@ -378,6 +404,7 @@ impl World {
             }
             if state.plan.rival_at == Some(call) {
                 state.generation += 1;
+                state.superseded = state.holds_sink;
                 state.record.push(Record::RivalOpened { call });
             }
             if state.plan.stop_at == Some(call) {
