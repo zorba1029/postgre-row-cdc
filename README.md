@@ -73,7 +73,8 @@ sh smoke.sh
 같은 검증을 `make check`(fmt, clippy, 단위 테스트. DB 불필요), `make smoke`, `make live`로 실행할 수 있다.
 `--crash-at before-sink|mid-sink|after-sink|after-feedback`은 해당 지점에서 종료 코드 86으로 끝낸다.
 `consumer tap [--once]`은 복제 스트림(`START_REPLICATION`)을 받아 출력만 하고 저장하지 않으며 슬롯을 전진시키지 않는다.
-`--mode streaming`은 복제 스트림으로 받아 저장한다(지연이 폴링의 약 500ms에서 수 ms로 줄어든다). 재연결과 시작 검사가 아직 없어 기본값은 폴링이다. 스크립트는 `make smoke MODE=streaming`, `make live MODE=streaming`으로 스트리밍 모드를 검증한다. 설계는 notes/v0.2-spec.md, 단계별 진행 기록은 notes/dev-log.md에 있다.
+기본 모드는 스트리밍이다(`START_REPLICATION`으로 받아 저장하며, 연결이 끊기면 백오프 후 다시 시작하고 Ctrl+C로 정상 종료한다). `--mode polling`은 v0.1 방식이다. `make smoke MODE=polling`처럼 스크립트에도 모드를 줄 수 있다.
+`make verify`는 전용 임시 컨테이너(포트 55433)에서 고장 주입, 재연결, 역압력, 슬롯 무효화, 100만 행 트랜잭션을 검사한다. 실습 DB는 쓰지 않으며 몇 분 걸린다(`BIG_ROWS=100000 make verify`로 줄일 수 있다).
 
 live-test.sh는 두 프로세스를 동시에 띄우고 동일 주문의 INSERT, UPDATE, DELETE 순서를 확인한다.
 smoke.sh는 직접 SQL 변경, 롤백, 결과 저장 직후 강제 종료 및 중복 방지를 검증한다.

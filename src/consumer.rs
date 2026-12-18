@@ -1,5 +1,5 @@
-use anyhow::{bail, ensure, Context, Result};
-use pg_row_cdc::{connect, polling, streaming, supervisor, CrashAt};
+use anyhow::{bail, Context, Result};
+use pg_row_cdc::{connect, lock, polling, streaming, supervisor, CrashAt};
 use postgres::Client;
 use std::env;
 
@@ -40,16 +40,6 @@ fn inspect(db: &mut Client) -> Result<()> {
     Ok(())
 }
 
-/// One consumer per slot: every mode shares the slot and the sink tables.
-fn lock(db: &mut Client) -> Result<()> {
-    ensure!(
-        db.query_one("SELECT pg_try_advisory_lock(7042219)", &[])?
-            .get::<_, bool>(0),
-        "consumer already running"
-    );
-    Ok(())
-}
-
 #[derive(Debug, PartialEq)]
 struct Options {
     streaming: bool,
@@ -58,9 +48,8 @@ struct Options {
 }
 
 fn parse(args: &[String]) -> Result<Options> {
-    // Polling stays the default until the streaming mode lands (spec section 7, stage 3).
     let mut options = Options {
-        streaming: false,
+        streaming: true,
         once: false,
         crash_at: None,
     };
@@ -125,15 +114,15 @@ mod tests {
         assert_eq!(
             parse(&args("")).unwrap(),
             Options {
-                streaming: false,
+                streaming: true,
                 once: false,
                 crash_at: None
             }
         );
         assert_eq!(
-            parse(&args("--mode streaming --once --crash-at mid-sink")).unwrap(),
+            parse(&args("--mode polling --once --crash-at mid-sink")).unwrap(),
             Options {
-                streaming: true,
+                streaming: false,
                 once: true,
                 crash_at: Some(CrashAt::MidSink)
             }

@@ -2,7 +2,7 @@
 set -eu
 unset DATABASE_URL
 app=./target/debug/consumer
-run="$app --mode ${MODE:-polling}"
+run="$app --mode ${MODE:-streaming}"
 sql() { docker compose exec -T db psql -XAtq -v ON_ERROR_STOP=1 -U postgres -d row_lab -c "$1"; }
 $app setup
 $run --once

@@ -8,7 +8,7 @@ pub mod supervisor;
 
 pub const SLOT: &str = "row_lab_slot";
 
-use anyhow::{bail, Result};
+use anyhow::{bail, ensure, Result};
 use postgres::{Client, NoTls};
 use std::{
     env,
@@ -23,6 +23,17 @@ pub fn database_url() -> String {
 
 pub fn connect() -> Result<Client, postgres::Error> {
     Client::connect(&database_url(), NoTls)
+}
+
+/// One consumer per slot: every mode shares the slot and the sink tables.
+/// The lock lives as long as this connection.
+pub fn lock(db: &mut Client) -> Result<()> {
+    ensure!(
+        db.query_one("SELECT pg_try_advisory_lock(7042219)", &[])?
+            .get::<_, bool>(0),
+        "consumer already running"
+    );
+    Ok(())
 }
 
 pub fn now_ms() -> u128 {

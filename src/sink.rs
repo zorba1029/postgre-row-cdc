@@ -174,7 +174,9 @@ pub async fn run(
     durable: watch::Sender<Durable>,
     crash_at: Option<CrashAt>,
 ) -> Result<()> {
-    let (db, connection) = tokio_postgres::connect(&url, NoTls).await?;
+    let mut config: tokio_postgres::Config = url.parse()?;
+    config.application_name("pg-row-cdc-sink");
+    let (db, connection) = config.connect(NoTls).await?;
     let connection = tokio::spawn(connection);
     let insert = db
         .prepare(
@@ -216,7 +218,7 @@ pub async fn run(
     drop(sink);
     match connection.await {
         Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => bail!("sink connection: {e}"),
+        Ok(Err(e)) => Err(anyhow::Error::from(e).context("sink connection")),
         Err(e) => bail!("sink connection task: {e}"),
     }
 }
