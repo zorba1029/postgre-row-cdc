@@ -21,7 +21,7 @@
 4. **처음부터 시뮬레이션이 가능한 구조로 만든다.** 파이프라인의 논리는 소스, Sink, 시계의 세 인터페이스에만 의존한다.
 5. **저장소는 모노레포다.** 전체 구조를 먼저 정하고(7장), 크레이트는 코드가 생길 때 만든다.
 
-순서는 구조 재편과 시뮬레이션(Phase 3), 소스와 Sink의 분리 및 `verifier`(Phase 4), Kafka Sink(Phase 5), 다중 테이블과 타입(Phase 6), 초기 스냅샷(Phase 7)이다. 어제 작성한 `v0.3-spec.md`(다중 테이블과 타입)는 Phase 6으로 밀리며 그때 다시 쓴다.
+순서는 구조 재편과 시뮬레이션(Phase 3), 소스와 Sink의 분리 및 `verifier`(Phase 4), Kafka Sink(Phase 5), 다중 테이블과 타입(Phase 6), 초기 스냅샷(Phase 7)이다. 다중 테이블과 타입을 다룬 스펙 초안은 `v0.6-spec-draft.md`로 옮겼으며 Phase 6에서 다시 쓴다.
 
 ## 2. 목표
 
@@ -136,7 +136,7 @@ flowchart LR
 |---|---|---|
 | 소스 | 변경 수신, 위치 보고, 재연결 | 커밋 순서대로 전달한다. 재시작하면 보고된 위치 이후부터 다시 전달한다 |
 | Sink | 이벤트 저장 | 저장을 확인한 위치를 돌려준다. 같은 키의 이벤트를 다시 받아도 결과가 같다 |
-| 시계 | 현재 시각, 대기 | 논리는 시각을 이 인터페이스로만 읽는다 |
+| 시계 | 현재 시각, 대기 | 논리는 시각을 이 통로로만 읽는다. Phase 3 스펙은 별도 인터페이스 대신 런타임의 가상 시간을 쓰도록 제안한다 |
 
 - v0.2의 Receiver, Sink Actor, Supervisor는 이 구조에서 파이프라인 논리가 된다. Actor 수와 감독 방식(전체 재시작)은 바꾸지 않는다.
 - Sink가 트랜잭션을 지원하면 이벤트와 위치를 함께 저장할 수 있으나, 이것은 그 Sink 안의 선택이며 계약에 포함하지 않는다.
@@ -212,7 +212,7 @@ pg-row-cdc/
 
 ## 9. 구현 Phase
 
-Phase 하나가 버전 하나다. 각 Step은 독립적으로 검증할 수 있는 단위이며, 앞 Step의 검증이 통과한 뒤 다음으로 넘어간다. Step이 끝나면 `dev-log.md`에 기록한다. Phase를 시작할 때 그 Phase의 스펙을 쓴다.
+Phase 하나가 버전 하나다. 각 Step은 독립적으로 검증할 수 있는 단위이며, 앞 Step의 검증이 통과한 뒤 다음으로 넘어간다. Step이 끝나면 그 Phase의 개발 기록(`dev-log-v0.N.md`)에 날짜와 함께 기록한다. Phase를 시작할 때 그 Phase의 스펙을 쓴다.
 
 ### Phase 1 — v0.1 SQL 폴링 (완료)
 
@@ -220,7 +220,7 @@ Producer와 Consumer의 분리, SQL 함수로 pgoutput 수신, 이벤트와 체�
 
 ### Phase 2 — v0.2 논리 스트리밍 (완료, 2026-12-18)
 
-복제 연결, Receiver와 Sink와 Supervisor, 유휴 전진, 역압력, 재연결, 정상 종료, 시작 검사, 고장 주입, 측정, 다중 행 INSERT, CI. 스펙은 `v0.2-spec.md`, 기록은 `dev-log.md`, 측정은 `measurement.md`에 있다. 3장의 문제는 이 Phase의 결과물에 대한 것이다.
+복제 연결, Receiver와 Sink와 Supervisor, 유휴 전진, 역압력, 재연결, 정상 종료, 시작 검사, 고장 주입, 측정, 다중 행 INSERT, CI. 스펙은 `v0.2-spec.md`, 기록은 `dev-log-v0.2.md`, 측정은 `measurement.md`에 있다. 3장의 문제는 이 Phase의 결과물에 대한 것이다.
 
 ### Phase 3 — v0.3 구조 재편과 시뮬레이션 (다음)
 
@@ -265,7 +265,7 @@ Producer와 Consumer의 분리, SQL 함수로 pgoutput 수신, 이벤트와 체�
 
 ### Phase 6 — v0.6 다중 테이블, 타입, 스키마 변경
 
-`v0.3-spec.md`의 내용을 이 Phase로 옮기고, 이벤트 형식 부분은 내부 이벤트 모델과 인코더 기준으로 다시 쓴다.
+`v0.6-spec-draft.md`를 바탕으로 하고, 이벤트 형식 부분은 내부 이벤트 모델과 인코더 기준으로 다시 쓴다.
 
 | Step | 내용 | 검증 |
 |---:|---|---|
@@ -347,8 +347,8 @@ MySQL 소스, exactly-once 전달, 증분 스냅샷, 파일과 S3 Sink, 웹 관�
 
 | 산출물 | 처리 |
 |---|---|
-| `v0.2-spec.md`, `dev-log.md`, `measurement.md` | 그대로 둔다. v0.2의 기록이다 |
-| `v0.3-spec.md` | Phase 6의 초안으로 보관하고 Phase 6을 시작할 때 다시 쓴다. 파일 이름은 그때 바꾼다 |
+| `v0.2-spec.md`, `dev-log-v0.2.md`, `measurement.md` | v0.2의 기록이다. 개발 기록은 Phase별 파일로 나눈다 |
+| `v0.6-spec-draft.md` | 다중 테이블과 타입의 초안. Phase 6을 시작할 때 다시 쓴다. `v0.3-spec.md`는 Phase 3(구조 재편)의 스펙이다 |
 | `verify.sh`, `bench.sh`, `state-check.sql` | Phase 3까지 그대로 쓴다. Phase 4에서 `verifier`와 새 구성으로 옮긴다 |
 | `row_events`, `row_checkpoint` | Phase 4에서 Sink 인스턴스로 옮긴다 |
 | `pg-row-cdc-plan.docx` | 이 문서가 확정된 뒤 반영 여부를 정한다 |
