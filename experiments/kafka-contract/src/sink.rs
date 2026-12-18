@@ -200,6 +200,11 @@ impl KafkaSink {
         let mut client = client(&config);
         client
             .set("transactional.id", config.transactional_id())
+            // How long the client waits for a topic it does not know before it says so
+            // (default 30 s). It has to be shorter than the pipeline's limit for one call
+            // of the sink (30 s), or the pipeline gives the call up first and never learns
+            // that the failure cannot be mended by starting again.
+            .set("topic.metadata.propagation.max.ms", "10000")
             .set(
                 "transaction.timeout.ms",
                 config.transaction_timeout_ms.to_string(),

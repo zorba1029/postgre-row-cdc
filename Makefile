@@ -2,6 +2,7 @@
 
 BIG_ROWS ?= 1000000
 ROUNDS ?= 12
+QUIET_SECS ?= 600
 SEEDS ?= 5000
 START ?= 1
 
@@ -36,7 +37,7 @@ live: build up
 # Completion conditions 2-9 of notes/v0.2-spec.md with source and sink in different servers,
 # in throw-away containers on ports 55433 and 55443. The lab is not used. BIG_ROWS and ROUNDS shorten or lengthen the run.
 verify: build
-	BIG_ROWS=$(BIG_ROWS) ROUNDS=$(ROUNDS) sh scripts/verify.sh
+	BIG_ROWS=$(BIG_ROWS) ROUNDS=$(ROUNDS) QUIET_SECS=$(QUIET_SECS) sh scripts/verify.sh
 
 # The verifier must report events damaged on purpose (notes/v0.4-spec.md, condition 7).
 # Throw-away containers on ports 55438 and 55448.

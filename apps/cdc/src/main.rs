@@ -116,7 +116,9 @@ fn stream(once: bool, crash_at: Option<Point>) -> Result<()> {
     };
     let (source, sink) = (source_url(), sink_url());
     ensure_separate(&source, &sink)?;
-    let mut connector = connector::PgConnector::new(source, sink, probe);
+    // One name per process: start time and process id.
+    let owner = format!("{seed:x}-{}", std::process::id());
+    let mut connector = connector::PgConnector::new(source, sink, probe, owner);
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?

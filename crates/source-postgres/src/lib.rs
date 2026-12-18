@@ -117,6 +117,25 @@ pub async fn wal_end(db: &Client) -> Result<Lsn, Error> {
     end.await.map_err(classify)
 }
 
+/// The server's `wal_sender_timeout` as this role's sessions get it; `None` when it is
+/// switched off. A replication connection of the same role and database gets the same.
+pub async fn wal_sender_timeout(db: &Client) -> Result<Option<std::time::Duration>, Error> {
+    let read = async {
+        let row = db
+            .query_one(
+                "SELECT setting::int8 FROM pg_settings WHERE name='wal_sender_timeout'",
+                &[],
+            )
+            .await?;
+        let ms: i64 = row.get(0);
+        Ok(u64::try_from(ms)
+            .ok()
+            .filter(|ms| *ms > 0)
+            .map(std::time::Duration::from_millis))
+    };
+    read.await.map_err(classify)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

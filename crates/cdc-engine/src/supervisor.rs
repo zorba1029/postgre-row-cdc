@@ -26,6 +26,22 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// this belongs to another pipeline.
 const SLOT_BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 const SLOT_BUSY_POLL: Duration = Duration::from_secs(1);
+/// How long reading the start state and opening both ends may take. A server that accepts
+/// the connection and then says nothing would otherwise stop the pipeline without an error.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn bounded<T>(
+    what: &str,
+    call: impl Future<Output = Result<T, cdc_core::Error>>,
+) -> Result<T, cdc_core::Error> {
+    match tokio::time::timeout(CONNECT_TIMEOUT, call).await {
+        Ok(result) => result,
+        Err(_) => Err(cdc_core::Error::transient(format!(
+            "{what} took longer than {} s",
+            CONNECT_TIMEOUT.as_secs()
+        ))),
+    }
+}
 
 /// Whether starting again can help: the source or the sink said so about one of the causes.
 /// Errors of the pipeline itself (a broken sequence of changes) are never retried.
@@ -155,7 +171,7 @@ async fn inspect_when_free<C: Connector>(
     stop: &mut Stop<'_, impl Future<Output = ()>>,
 ) -> Result<Option<StartState>> {
     loop {
-        let state = connector.inspect().await?;
+        let state = bounded("reading the start state", connector.inspect()).await?;
         let Some(pid) = state.slot.and_then(|slot| slot.active_pid) else {
             *busy_since = None;
             return Ok(Some(state));
@@ -250,6 +266,7 @@ async fn pipeline<S: Source, K: Sink>(
 async fn life<C: Connector>(
     connector: &mut C,
     once: bool,
+    restart: bool,
     busy_since: &mut Option<Instant>,
     stop: &mut Stop<'_, impl Future<Output = ()>>,
 ) -> Result<()> {
@@ -258,6 +275,17 @@ async fn life<C: Connector>(
     };
     debug!(?state, "start check");
     let start = start_check(&state)?;
+    if restart {
+        // Restarts are repeated for as long as it takes, so someone has to see what the
+        // wait costs the source: the WAL its slot holds back.
+        let behind = state.wal_end.saturating_sub(start);
+        warn!(
+            checkpoint = %lsn(start),
+            wal_end = %lsn(state.wal_end),
+            behind_bytes = behind,
+            "starting again; the source keeps the WAL after the checkpoint"
+        );
+    }
     let until = once.then_some(state.wal_end);
     match until {
         Some(until) => info!(
@@ -268,7 +296,7 @@ async fn life<C: Connector>(
         ),
         None => info!(mode = %"streaming", start = %lsn(start), "consumer ready: public.orders"),
     }
-    let (source, sink) = connector.open(start).await?;
+    let (source, sink) = bounded("opening the source and the sink", connector.open(start)).await?;
     pipeline(source, sink, start, until, stop).await
 }
 
@@ -294,7 +322,7 @@ pub async fn run<C: Connector>(
         run += 1;
         let span = info_span!("stream", run);
         let started = Instant::now();
-        let result = life(connector, once, &mut busy_since, &mut stop)
+        let result = life(connector, once, run > 1, &mut busy_since, &mut stop)
             .instrument(span.clone())
             .await;
         let error = match result {

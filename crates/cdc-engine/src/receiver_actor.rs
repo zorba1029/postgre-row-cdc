@@ -3,7 +3,7 @@
 //! Mailbox: `Durable` from the Sink Actor (watch) and the stop signal. Sends: `Change` on the
 //! bounded channel. The only position it ever reports to the source is the sink's durable one.
 use anyhow::Result;
-use cdc_core::{lsn, Change, Durable, Lsn, Source, SourceEvent};
+use cdc_core::{lsn, Change, Durable, Error, Lsn, Source, SourceEvent};
 use std::time::Duration;
 use tokio::{
     sync::{mpsc, watch},
@@ -109,6 +109,11 @@ pub async fn run<S: Source>(
     start: Lsn,
     until: Option<Lsn>,
 ) -> Result<()> {
+    // A source that has nothing to send is silent. Its implementation says how long a
+    // healthy one can be; beyond that the connection is taken for dead. Only time spent
+    // waiting for the source counts: while the sink is slow the source is not read.
+    let silence_limit = source.silence_limit();
+    let mut heard = Instant::now();
     let mut me = ReceiverActor {
         source,
         changes,
@@ -137,6 +142,17 @@ pub async fn run<S: Source>(
                 changed.map_err(|_| PeerStopped)?;
                 me.report();
             }
+            _ = tokio::time::sleep_until(heard + silence_limit.unwrap_or_default()),
+                if silence_limit.is_some() =>
+            {
+                let limit = silence_limit.unwrap_or_default();
+                return Err(Error::transient(format!(
+                    "the source sent nothing for {} s, not even a keepalive: the connection \
+                     is taken for dead",
+                    limit.as_secs()
+                ))
+                .into());
+            }
             received = me.source.next() => {
                 let Some(received) = received? else {
                     break;
@@ -160,6 +176,8 @@ pub async fn run<S: Source>(
                         }
                     }
                 }
+                // After forwarding: the time the mailbox was full is not silence.
+                heard = Instant::now();
             }
         }
     }

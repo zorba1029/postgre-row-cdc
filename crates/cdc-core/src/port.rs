@@ -2,7 +2,7 @@
 //! events go, and how both are opened again after a failure. The pipeline (`cdc-engine`)
 //! depends on these only; `cdc-testkit` implements them without a database.
 use crate::{Change, Error, Lsn, Op, Relation, Tuple};
-use std::{fmt, future::Future, sync::Arc};
+use std::{fmt, future::Future, sync::Arc, time::Duration};
 
 /// What the sink has made durable. Every change at or before `lsn` is stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +49,14 @@ pub trait Source: Send + 'static {
 
     /// Waits until `durable` has reached the server, then closes the stream.
     fn close(self, durable: Durable) -> impl Future<Output = Result<(), Error>> + Send;
+
+    /// The longest a healthy stream leaves `next` waiting, or `None` if it cannot say.
+    /// A source with nothing to send is silent, so silence alone is no fault: the
+    /// implementation names a time within which its server must have sent something, a
+    /// keepalive at least. The pipeline counts only the time it spends waiting in `next`,
+    /// not the time it does not read because the sink is slow; after the limit it treats
+    /// the connection as dead and starts again.
+    fn silence_limit(&self) -> Option<Duration>;
 }
 
 /// Where events are stored. The pipeline decides when to commit; how many events travel
@@ -170,6 +178,11 @@ pub trait Connector {
     /// the newest: comparing and opening are one step, or the comparison comes after no
     /// other writer can commit any more. Otherwise it fails, not transiently (S6). The
     /// first `open` of a process has nothing to compare: a new process is the newest.
+    ///
+    /// The pipeline gives up an `open` that takes too long, and an answer can be lost: the
+    /// sink may have been opened without the connector learning it. The connector must
+    /// recognise that opening as its own the next time, for example by a name it chose
+    /// before the call, and must not take it for another pipeline's.
     ///
     /// `start` comes from an `inspect` made while another writer could still move the
     /// sink's position: an older pipeline, or a commit this pipeline stopped waiting for

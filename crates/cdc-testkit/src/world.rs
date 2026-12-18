@@ -52,6 +52,18 @@ pub struct Faults {
     /// the store cannot tell yet why it failed. The connector then knows before it opens
     /// the sink again. Seen on Kafka (notes/kafka-contract-report.md).
     pub superseded_unclear: u32,
+    /// A write to the sink never returns: the connection is open, the sink says nothing.
+    pub write_hangs: u32,
+    /// A commit never returns. Nothing was stored, or everything was, or it is stored
+    /// later, after the pipeline has given the call up (S2).
+    pub commit_hangs: u32,
+    /// The source stops sending for good, keepalives included, without an error.
+    pub source_silent: u32,
+    /// Opening the sink succeeded but the answer was lost: the connector does not know
+    /// that the sink is its own now.
+    pub open_unconfirmed: u32,
+    /// Reading the start state or opening a connection never returns.
+    pub connect_hangs: u32,
 }
 
 /// Something that happens outside the process and that the next start must refuse to run
@@ -146,6 +158,20 @@ pub enum Record {
     },
     /// A commit of a sink that is no longer the newest was turned down.
     Superseded,
+    /// A call of the sink that never returns.
+    SinkHung {
+        commit: bool,
+    },
+    /// A commit the pipeline had given up was stored after all, or lost for good.
+    LateCommit {
+        position: Lsn,
+        events: usize,
+        stored: bool,
+    },
+    SourceSilent,
+    ConnectHung,
+    /// The sink was opened and the answer was lost.
+    OpenUnconfirmed,
     SlotBusy,
 }
 
@@ -170,6 +196,13 @@ pub struct State {
     pub sink_home: Option<(SourceId, u32)>,
     /// Number of the newest sink that was opened. Only that one may commit.
     pub generation: u64,
+    /// The name of the pipeline that opened the sink last; 0: none has.
+    pub holder: u64,
+    /// The name of the running process, and the last name given out.
+    pub me: u64,
+    names: u64,
+    /// A commit that hangs and may still be stored.
+    late: Option<Late>,
     /// What the sink holds, in the order it was stored.
     pub store: Vec<RowEvent>,
     keys: HashSet<(Lsn, u32)>,
@@ -195,6 +228,12 @@ pub struct State {
     /// The process has stopped: no call returns any more.
     pub crashed: bool,
     pub stop_requested: bool,
+}
+
+struct Late {
+    events: Vec<RowEvent>,
+    position: Lsn,
+    generation: u64,
 }
 
 /// What happens to the process during one life, counted in calls so that it can land
@@ -236,14 +275,54 @@ impl State {
         self.record.push(Record::Committed { position, events });
     }
 
-    /// A sink is opened: it gets the next generation.
+    /// A sink is opened by the running process: it gets the next generation.
     pub(crate) fn sink_opened(&mut self) -> u64 {
+        // What an earlier sink still had under way is decided before the new one exists:
+        // afterwards nothing of it may be stored (S6).
+        self.land(true);
         if self.superseded {
             self.taken_back += 1;
         }
         self.holds_sink = true;
+        self.holder = self.me;
         self.generation += 1;
         self.generation
+    }
+
+    /// A commit hangs; what it carries may be stored later.
+    pub(crate) fn hang_late(&mut self, events: Vec<RowEvent>, position: Lsn, generation: u64) {
+        self.land(true);
+        self.late = Some(Late {
+            events,
+            position,
+            generation,
+        });
+    }
+
+    /// Lets the commit that hangs finish, or with `now` unset only sometimes.
+    fn land(&mut self, now: bool) {
+        if self.late.is_none() || !(now || self.rng.one_in(4)) {
+            return;
+        }
+        let Some(late) = self.late.take() else { return };
+        // Stored unless the sink was replaced or opened again meanwhile, or the server gave
+        // the call up as well.
+        let stored =
+            self.sink_home.is_some() && self.generation == late.generation && !self.rng.one_in(3);
+        let events = late.events.len();
+        if stored {
+            self.keep(late.events);
+            self.committed(late.position, events);
+        } else if self.mode == SinkMode::Append && self.sink_home.is_some() {
+            // A log keeps any front part of what was written.
+            let kept = self.rng.between(0, events as u64) as usize;
+            self.keep(late.events.into_iter().take(kept));
+        }
+        self.record.push(Record::LateCommit {
+            position: late.position,
+            events,
+            stored,
+        });
     }
 
     /// Whether a connection still reads the slot, as the next look at it shows.
@@ -308,6 +387,10 @@ impl World {
                 struck: None,
                 sink_home: Some((source, 1)),
                 generation: 0,
+                holder: 0,
+                me: 0,
+                names: 0,
+                late: None,
                 store: vec![],
                 keys: HashSet::new(),
                 checkpoint: confirmed,
@@ -352,7 +435,10 @@ impl World {
         state.plan = plan;
         state.crashed = false;
         state.stop_requested = false;
-        // A new process holds nothing, so nothing can be taken from it or back by it.
+        // A new process has a new name and holds nothing, so nothing can be taken from it
+        // or back by it.
+        state.names += 1;
+        state.me = state.names;
         state.holds_sink = false;
         state.superseded = false;
         // The connection of the previous life may still be known to the server.
@@ -402,7 +488,11 @@ impl World {
                     state.strike(disaster);
                 }
             }
+            state.land(false);
             if state.plan.rival_at == Some(call) {
+                state.land(true);
+                state.names += 1;
+                state.holder = state.names;
                 state.generation += 1;
                 state.superseded = state.holds_sink;
                 state.record.push(Record::RivalOpened { call });
@@ -425,13 +515,17 @@ impl World {
 
     /// A slow call of the sink.
     pub(crate) async fn stall(&self) {
-        let stalls = {
+        // Longer than a healthy source may be silent, shorter than a call may take.
+        let stall = {
             let mut state = self.state();
             let rate = state.faults.sink_stalls;
-            state.rng.one_in(rate)
+            state
+                .rng
+                .one_in(rate)
+                .then(|| Duration::from_secs(state.rng.between(1, 25)))
         };
-        if stalls {
-            tokio::time::sleep(Duration::from_secs(5)).await;
+        if let Some(stall) = stall {
+            tokio::time::sleep(stall).await;
         }
     }
 

@@ -177,6 +177,11 @@ impl Source for GenSource {
 
     fn report(&mut self, _: Durable) {}
 
+    /// The generator is not a connection: there is nothing that could be dead.
+    fn silence_limit(&self) -> Option<Duration> {
+        None
+    }
+
     async fn close(self, _: Durable) -> Result<(), Error> {
         Ok(())
     }

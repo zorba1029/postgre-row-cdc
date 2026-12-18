@@ -9,13 +9,15 @@
 #   BIG_ROWS=1000000  rows of the single large transaction (condition 9)
 #   ROUNDS=12         crash rounds (condition 3)
 #   RSS_LIMIT_MB=100  memory bound for condition 9
+#   QUIET_SECS=600    how long the idle pipeline is watched for a false restart (quiet)
 #   ONLY="4 6"        run only these conditions (i7 alone takes three minutes)
 set -eu
 C=pg-row-cdc-verify
 BIG_ROWS=${BIG_ROWS:-1000000}
 ROUNDS=${ROUNDS:-12}
 RSS_LIMIT_MB=${RSS_LIMIT_MB:-100}
-ONLY=${ONLY:-"4 6 5 stop 3 9 match one 8 7 i7"}
+QUIET_SECS=${QUIET_SECS:-600}
+ONLY=${ONLY:-"4 6 5 stop 3 9 match one 8 7 hang quiet i7"}
 SOURCE_PORT=55433
 SINK_PORT=55443
 bin=./target/debug
@@ -234,7 +236,7 @@ cone() { # one pipeline per slot and per sink
   # Another pipeline opens the sink while this one is running: this one must end.
   consumer_start old
   sleep 2
-  qs "UPDATE row_checkpoint SET generation = generation + 1"
+  qs "UPDATE row_checkpoint SET generation = generation + 1, owner = 'another-pipeline'"
   "$bin/producer" create fenced 1 >/dev/null
   for _ in $(seq 1 15); do
     alive || break
@@ -251,7 +253,7 @@ cone() { # one pipeline per slot and per sink
   # connections are closed): it must end, not open the sink again and take it back.
   consumer_start idle-old
   sleep 2
-  qs "UPDATE row_checkpoint SET generation = generation + 1"
+  qs "UPDATE row_checkpoint SET generation = generation + 1, owner = 'another-pipeline'"
   taken=$(qs "SELECT generation FROM row_checkpoint")
   qs "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name LIKE 'pg-row-cdc-sink%'" >/dev/null
   # An idle pipeline uses its sink at the next idle advance, at most 10 s away.
@@ -289,11 +291,85 @@ ci7() { # an idle pipeline does not make the source write WAL
   before=$(q "SELECT confirmed_flush_lsn FROM pg_replication_slots")
   with=$(quiet)
   alive || fail "i7 consumer exited"
+  [ "$(restarts idle)" = 0 ] || fail "i7 the pipeline started again on an idle source"
   [ "$(q "SELECT confirmed_flush_lsn > '$before' FROM pg_replication_slots")" = t ] || fail "i7 slot did not advance"
   [ "$with" = "$without" ] || fail "i7 source wrote $with bytes of WAL with the pipeline, $without without"
   kill -TERM "$cp"
   wait "$cp" || :
   pass "i7 idle source: $without bytes of WAL in 45 s without the pipeline, $with with it; the slot advanced meanwhile"
+}
+
+said() { # name text seconds: the text appears in the log within that time
+  for _ in $(seq 1 "$3"); do
+    grep -q "$2" "$logs/$1" && return 0
+    sleep 1
+  done
+  return 1
+}
+
+chang() { # a server that is connected but does not answer (condition 5 of v0.4)
+  pg_start -c wal_sender_timeout=10s
+  consumer_start hang
+  sleep 3
+  alive || fail "hang consumer did not start"
+  "$bin/producer" create before 1 >/dev/null
+  wait_events 1 15 || fail "hang nothing stored before"
+  # The source is frozen: its connections stay open and say nothing. Nothing is in flight.
+  docker pause "$C" >/dev/null
+  said hang "the source sent nothing for 10 s" 20 || {
+    docker unpause "$C" >/dev/null
+    fail "hang the silent source was not noticed"
+  }
+  sleep 15
+  alive || {
+    docker unpause "$C" >/dev/null
+    fail "hang consumer exited while the source was frozen"
+  }
+  docker unpause "$C" >/dev/null
+  "$bin/producer" create after-source 1 >/dev/null
+  wait_events 2 60 || fail "hang no recovery after the source came back"
+  source_restarts=$(restarts hang)
+  # The sink is frozen while rows are on the way to it.
+  docker pause "$S" >/dev/null
+  q "INSERT INTO orders(customer,total_cents) SELECT 'frozen-sink', g FROM generate_series(1,5000) g"
+  said hang "the sink did not answer" 45 || {
+    docker unpause "$S" >/dev/null
+    fail "hang the silent sink was not noticed"
+  }
+  sleep 15
+  alive || {
+    docker unpause "$S" >/dev/null
+    fail "hang consumer exited while the sink was frozen"
+  }
+  docker unpause "$S" >/dev/null
+  wait_events 5002 90 || fail "hang no recovery after the sink came back"
+  alive || fail "hang consumer exited"
+  grep -q "the source keeps the WAL" "$logs/hang" || fail "hang no warning about the WAL held back"
+  state_ok || fail "hang state differs"
+  kill -TERM "$cp"
+  wait "$cp" || :
+  pass "hang: source frozen, then sink frozen, each until 15 s after the pipeline noticed (limits: 10 s of silence, 30 s for a call); restarted $source_restarts and $(($(restarts hang) - source_restarts)) times, caught up, state identical"
+}
+
+cquiet() { # an idle source is not taken for a dead one (condition 5 of v0.4)
+  pg_start -c wal_sender_timeout=10s -c autovacuum=off
+  consumer_start quiet
+  sleep 3
+  alive || fail "quiet consumer did not start"
+  sender=$(walsender)
+  replied=$(q "SELECT reply_time FROM pg_stat_replication WHERE pid=$sender")
+  sleep "$QUIET_SECS"
+  alive || fail "quiet consumer exited"
+  [ "$(restarts quiet)" = 0 ] || fail "quiet the pipeline started again $(restarts quiet) time(s) on an idle source"
+  [ "$(walsender)" = "$sender" ] || fail "quiet the connection was replaced"
+  # The server asked and was answered: that is what keeps the connection known to be alive.
+  [ "$(q "SELECT reply_time > '$replied' FROM pg_stat_replication WHERE pid=$sender")" = t ] ||
+    fail "quiet the server heard nothing from the pipeline"
+  "$bin/producer" create after-quiet 1 >/dev/null
+  wait_events 1 15 || fail "quiet nothing stored afterwards"
+  kill -TERM "$cp"
+  wait "$cp" || :
+  pass "quiet: $QUIET_SECS s on an idle source with wal_sender_timeout=10s: no restart, same connection"
 }
 
 c8() { # refuses to start when the slot is ahead of the checkpoint
@@ -374,7 +450,7 @@ owned=$(q "SELECT (SELECT count(*) FROM pg_class WHERE relowner IN ('cdc_replica
 attrs=$(q "SELECT string_agg(rolname || ':' || rolsuper::int || rolcreatedb::int || rolcreaterole::int || rolbypassrls::int || rolreplication::int, ' ' ORDER BY rolname) FROM pg_roles WHERE rolname IN ('cdc_replicator','cdc_verifier')")
 [ "$attrs" = "cdc_replicator:00001 cdc_verifier:00001" ] || fail "role: attributes are $attrs"
 pass "role: the pipeline ran as cdc_replicator; the server refuses it reading and writing the table and creating objects; the roles own nothing"
-for c in match one 8 7 i7; do
+for c in match one 8 7 hang quiet i7; do
   if wants $c; then c$c; fi
 done
 echo "ALL PASS: $ONLY"

@@ -54,12 +54,24 @@ pub async fn connect(url: &str) -> Result<Client, Error> {
     opened.await.map_err(classify)
 }
 
-/// The number of the sink that was opened last; `None` when the sink is not initialised.
-/// A pipeline that finds another number than the one of its own sink was superseded (S6).
-pub async fn generation(db: &Client) -> Result<Option<i64>, Error> {
+/// Who opens the sink.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Claim {
+    /// The name this process chose for itself. It is written into the sink, so an opening
+    /// whose answer was lost is recognised as this process's own afterwards.
+    pub owner: String,
+    /// The owners the sink may be taken from; `None`: from anyone, which is what the first
+    /// opening of a process does. If the sink has another owner, a different pipeline has
+    /// opened it since, and this one is superseded (S6).
+    pub from: Option<Vec<String>>,
+}
+
+/// The name of the pipeline that opened the sink last ("" if none has); `None` when the
+/// sink is not initialised.
+pub async fn owner(db: &Client) -> Result<Option<String>, Error> {
     let row = db
         .query_opt(
-            "SELECT generation FROM public.row_checkpoint WHERE slot_name=$1",
+            "SELECT owner FROM public.row_checkpoint WHERE slot_name=$1",
             &[&SLOT],
         )
         .await;
@@ -134,24 +146,14 @@ pub struct PgSink {
 }
 
 impl PgSink {
-    /// Opens the sink and makes it the only one that may commit. `held`: the generation of
-    /// the sink this pipeline opened before. If the sink shows another one by now, a
-    /// different pipeline has opened it since; this one is superseded and leaves the sink
-    /// as it is.
-    pub async fn connect(
-        url: &str,
-        probe: Arc<dyn Probe>,
-        held: Option<i64>,
-    ) -> Result<Self, Error> {
-        Self::start(url, probe, held).await.map_err(classify)
+    /// Opens the sink and makes it the only one that may commit. If the sink has an owner
+    /// the claim does not allow, a different pipeline has opened it since this one did;
+    /// this one is superseded and leaves the sink as it is.
+    pub async fn connect(url: &str, probe: Arc<dyn Probe>, claim: &Claim) -> Result<Self, Error> {
+        Self::start(url, probe, claim).await.map_err(classify)
     }
 
-    /// The number this sink was opened with.
-    pub fn generation(&self) -> i64 {
-        self.generation
-    }
-
-    async fn start(url: &str, probe: Arc<dyn Probe>, held: Option<i64>) -> Result<Self> {
+    async fn start(url: &str, probe: Arc<dyn Probe>, claim: &Claim) -> Result<Self> {
         let mut config: tokio_postgres::Config = url.parse()?;
         config.application_name("pg-row-cdc-sink");
         let (db, connection) = config.connect(NoTls).await?;
@@ -178,21 +180,21 @@ impl PgSink {
         // comparison and the change.
         let opened = db
             .query_opt(
-                "UPDATE public.row_checkpoint SET generation=generation+1
- WHERE slot_name=$1 AND ($2::int8 IS NULL OR generation=$2) RETURNING generation",
-                &[&SLOT, &held],
+                "UPDATE public.row_checkpoint SET generation=generation+1, owner=$2
+ WHERE slot_name=$1 AND ($3::text[] IS NULL OR owner = ANY($3)) RETURNING generation",
+                &[&SLOT, &claim.owner, &claim.from],
             )
             .await?;
-        let generation: i64 = match (opened, held) {
-            (Some(row), _) => row.get(0),
-            (None, Some(held)) => match generation(&db).await? {
+        let generation: i64 = match opened {
+            Some(row) => row.get(0),
+            None => match owner(&db).await? {
                 Some(now) => bail!(
-                    "superseded: another pipeline opened this sink (generation {now}) after \
-                     this one (generation {held}). Only one pipeline may write to a sink"
+                    "superseded: another pipeline ({now}) opened this sink after this one \
+                     ({}). Only one pipeline may write to a sink",
+                    claim.owner
                 ),
                 None => bail!("the sink is not initialised; run `cdc setup`"),
             },
-            (None, None) => bail!("the sink is not initialised; run `cdc setup`"),
         };
         debug!(generation, "sink opened");
         Ok(Self {

@@ -11,13 +11,14 @@ pub struct MemorySink {
 }
 
 impl MemorySink {
-    /// Opening a sink makes every sink opened before it unable to commit. `held`: the
-    /// generation of the sink this pipeline opened before; if another one was opened since,
-    /// this pipeline was superseded and must not take the sink back.
-    pub(crate) fn open(world: World, held: Option<u64>) -> Result<Self, Error> {
+    /// Opening a sink makes every sink opened before it unable to commit. `from`: the
+    /// holders the sink may be taken from, `None` for anyone. If it has another holder, a
+    /// different pipeline opened it after this one, which was superseded and must not take
+    /// the sink back.
+    pub(crate) fn open(world: World, from: Option<&[u64]>) -> Result<Self, Error> {
         let generation = {
             let mut state = world.state();
-            if held.is_some_and(|held| held != state.generation) {
+            if from.is_some_and(|from| !from.contains(&state.holder)) {
                 return Err(Error::fatal(
                     "memory sink: superseded: another sink was opened after the one of this pipeline",
                 ));
@@ -29,11 +30,6 @@ impl MemorySink {
             pending: vec![],
             generation,
         })
-    }
-
-    /// The number this sink was opened with.
-    pub(crate) fn generation(&self) -> u64 {
-        self.generation
     }
 
     /// Whether this sink may still commit: it is initialised and no later one was opened.
@@ -75,14 +71,23 @@ impl Sink for MemorySink {
     async fn write(&mut self, event: RowEvent) -> Result<(), Error> {
         self.world.pause().await;
         self.world.stall().await;
-        let mut state = self.world.state();
-        state.in_flight = state.in_flight.saturating_sub(1);
-        let faults = state.faults;
-        if state.rng.one_in(faults.write_fails) {
-            state.record.push(Record::WriteFailed);
-            return Err(Error::transient("memory sink: write failed"));
+        let hangs = {
+            let mut state = self.world.state();
+            state.in_flight = state.in_flight.saturating_sub(1);
+            let faults = state.faults;
+            if state.rng.one_in(faults.write_fails) {
+                state.record.push(Record::WriteFailed);
+                return Err(Error::transient("memory sink: write failed"));
+            }
+            let hangs = state.rng.one_in(faults.write_hangs);
+            if hangs {
+                state.record.push(Record::SinkHung { commit: false });
+            }
+            hangs
+        };
+        if hangs {
+            return std::future::pending().await;
         }
-        drop(state);
         self.pending.push(event);
         Ok(())
     }
@@ -100,6 +105,28 @@ impl Sink for MemorySink {
         // Uncommitted events stay pending; dropping the sink decides what is left of them.
         if let Some(refused) = self.turned_down() {
             return Err(refused);
+        }
+        // The sink stops answering. 0: before it did anything. 1: the commit is still
+        // under way and may be stored after the pipeline gave it up. 2: after everything
+        // is stored (below).
+        let hangs = {
+            let mut state = self.world.state();
+            let faults = state.faults;
+            state.rng.one_in(faults.commit_hangs).then(|| {
+                state.record.push(Record::SinkHung { commit: true });
+                state.rng.below(3)
+            })
+        };
+        match hangs {
+            Some(0) => return std::future::pending().await,
+            Some(1) => {
+                let events = std::mem::take(&mut self.pending);
+                self.world
+                    .state()
+                    .hang_late(events, position, self.generation);
+                return std::future::pending().await;
+            }
+            _ => {}
         }
         let events = self.pending.len();
         let transactional = {
@@ -130,6 +157,9 @@ impl Sink for MemorySink {
         }
         // The process may die here: stored, but the pipeline never learns it.
         self.world.step().await;
+        if hangs.is_some() {
+            return std::future::pending().await;
+        }
         let mut state = self.world.state();
         let faults = state.faults;
         if state.rng.one_in(faults.commit_unconfirmed) {

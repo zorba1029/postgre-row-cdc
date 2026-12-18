@@ -62,6 +62,11 @@ fn scenario(seed: u64, script: &Script) -> Scenario {
         // Less than the pipeline is willing to wait for (30 s).
         slot_busy: pick(&[0, 3, 20]),
         superseded_unclear: pick(&[0, 1, 3]),
+        write_hangs: pick(&[0, 30_000, 90_000]),
+        commit_hangs: pick(&[0, 20, 80]),
+        source_silent: pick(&[0, 20_000, 60_000]),
+        open_unconfirmed: pick(&[0, 3, 10]),
+        connect_hangs: pick(&[0, 5, 20]),
     };
     // About as many calls as one pass over the script takes.
     let calls = 3 * script.rows() as u64 + 6 * script.transactions.len() as u64 + 20;

@@ -15,5 +15,15 @@ CREATE TABLE IF NOT EXISTS public.row_checkpoint(
  timeline integer NOT NULL,
  -- Raised each time a pipeline opens the sink; only the newest one may commit.
  generation bigint NOT NULL,
- end_lsn pg_lsn NOT NULL
+ end_lsn pg_lsn NOT NULL,
+ -- The name the pipeline that opened the sink last chose for itself, one per process.
+ owner text NOT NULL DEFAULT ''
 );
+-- A sink that was set up before the column existed.
+DO $$
+BEGIN
+ IF NOT EXISTS (SELECT FROM information_schema.columns WHERE table_schema='public'
+   AND table_name='row_checkpoint' AND column_name='owner') THEN
+  ALTER TABLE public.row_checkpoint ADD COLUMN owner text NOT NULL DEFAULT '';
+ END IF;
+END $$;
