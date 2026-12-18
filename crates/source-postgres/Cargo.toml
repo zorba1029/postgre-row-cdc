@@ -12,3 +12,6 @@ pgwire-replication.workspace = true
 tokio.workspace = true
 tokio-postgres.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

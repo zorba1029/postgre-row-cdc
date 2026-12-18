@@ -1,6 +1,8 @@
 //! The PostgreSQL source: the replication stream as a [`cdc_core::Source`], the pgoutput
 //! decoder, and the queries the start check needs.
 pub mod pgoutput;
+#[cfg(test)]
+mod pgoutput_properties;
 mod source;
 pub mod streaming;
 

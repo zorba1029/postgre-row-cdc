@@ -12,7 +12,7 @@ The work follows written specs. Before changing structure or behaviour, read the
 - `notes/v0.3-spec.md` — the current phase (branch `v0.3-restructure`): workspace split, `Source`/`Sink`/`Connector` interfaces, deterministic simulation. Section 8 lists the steps; `notes/dev-log-v0.3.md` records each finished step with what was verified.
 - `notes/v0.2-spec.md` — the streaming design and the completion conditions 2–9 that `make verify` checks.
 
-The spec describes the target; parts of it do not exist yet (decoder property tests). Check the dev-log and the code for what is actually there, and do not document or call planned things as if they existed.
+The spec describes the target and the dev-log what was built; where they differ, the dev-log says why. Check the dev-log and the code for what is actually there, and do not document or call planned things as if they existed.
 
 ## Commands
 
@@ -29,6 +29,7 @@ make bench      # polling vs streaming, release build, throw-away container on p
 
 - One test: `cargo test -p cdc-engine <name>` (packages: `cdc-core`, `cdc-engine`, `source-postgres`, `sink-postgres`, `cdc-telemetry`, `cdc`, `producer`).
 - One simulation seed with its record: `SIM_SEED=<seed> cargo test -p cdc-testkit --test simulation seeds -- --nocapture`. `make check` runs 200 seeds. After changing `cdc-engine`, run `make sim`.
+- Decoder property tests (`proptest`) live in `crates/source-postgres/src/pgoutput_properties.rs`; `PROPTEST_CASES=200000 cargo test --release -p source-postgres properties` runs more cases. A failure is saved under `proptest-regressions/`; commit that file.
 - `make smoke MODE=polling` / `make live MODE=polling` run the v0.1 mode.
 - `make verify BIG_ROWS=100000 ROUNDS=6` is the shortened run CI uses.
 - `smoke` and `live` write to the lab database and need exclusive use of the slot: stop any running `cdc` and `producer` first. `verify` and `bench` do not touch the lab database.

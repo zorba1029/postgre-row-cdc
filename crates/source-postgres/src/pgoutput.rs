@@ -64,7 +64,15 @@ impl<'a> Reader<'a> {
     }
 }
 
-#[derive(Default)]
+/// A message that was read to its end and not applied yet.
+enum Parsed {
+    Begin { xid: u32, final_lsn: Lsn },
+    Commit { commit_lsn: Lsn, end_lsn: Lsn },
+    Relation(Relation),
+    Row(Change),
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct Decoder {
     relations: HashMap<u32, Arc<Relation>>,
     in_txn: bool,
@@ -72,13 +80,18 @@ pub struct Decoder {
 
 impl Decoder {
     /// Decodes one pgoutput message. Relation messages only update the cache and return `None`.
+    /// A message that is refused leaves the decoder as it was: the whole message is read and
+    /// checked before anything is changed.
     pub fn decode(&mut self, data: &[u8]) -> Result<Option<Change>> {
         let mut r = Reader(data);
-        let change = match r.byte()? {
+        let parsed = match r.byte()? {
             b'B' => {
                 let final_lsn = r.u64()?;
                 r.take(8)?; // commit timestamp
-                Some(self.begin(r.u32()?, final_lsn)?)
+                Parsed::Begin {
+                    xid: r.u32()?,
+                    final_lsn,
+                }
             }
             b'R' => {
                 let oid = r.u32()?;
@@ -95,15 +108,13 @@ impl Decoder {
                         })
                     })
                     .collect::<Result<_>>()?;
-                let relation = Relation {
+                Parsed::Relation(Relation {
                     oid,
                     schema,
                     name,
                     identity,
                     columns,
-                };
-                self.relations.insert(oid, Arc::new(relation));
-                None
+                })
             }
             tag @ (b'I' | b'U' | b'D') => {
                 ensure!(self.in_txn, "row outside transaction");
@@ -135,7 +146,7 @@ impl Decoder {
                         (Op::Delete, Some(r.tuple(n)?), None)
                     }
                 };
-                Some(Change::Row {
+                Parsed::Row(Change::Row {
                     relation,
                     op,
                     before,
@@ -147,12 +158,26 @@ impl Decoder {
                 let commit_lsn = r.u64()?;
                 let end_lsn = r.u64()?;
                 r.take(8)?; // commit timestamp
-                Some(self.commit(commit_lsn, end_lsn)?)
+                Parsed::Commit {
+                    commit_lsn,
+                    end_lsn,
+                }
             }
             tag => bail!("unsupported pgoutput tag {tag}"),
         };
         ensure!(r.0.is_empty(), "extra bytes");
-        Ok(change)
+        Ok(match parsed {
+            Parsed::Begin { xid, final_lsn } => Some(self.begin(xid, final_lsn)?),
+            Parsed::Commit {
+                commit_lsn,
+                end_lsn,
+            } => Some(self.commit(commit_lsn, end_lsn)?),
+            Parsed::Relation(relation) => {
+                self.relations.insert(relation.oid, Arc::new(relation));
+                None
+            }
+            Parsed::Row(change) => Some(change),
+        })
     }
 
     /// Transaction start. Public because a replication client may hand over BEGIN and COMMIT

@@ -10,7 +10,7 @@ Phase 3의 Step별 기록이다. Step의 정의는 [v0.3-spec.md](v0.3-spec.md) 
 | 4 | `cdc-testkit` | 완료 | 2026-12-19 |
 | 5 | 시뮬레이션 실행기, `make sim`, CI | 완료 | 2026-12-19 |
 | 6 | 고장 지점을 `Probe`로, `event` 로그를 `debug`로 | 완료 | 2026-12-19 |
-| 7 | 디코더의 속성 테스트 | 예정 | |
+| 7 | 디코더의 속성 테스트 | 완료 | 2026-12-19 |
 
 ## Step 1: Phase 3 스펙 (2026-12-19)
 
@@ -240,4 +240,74 @@ Phase 3의 Step별 기록이다. Step의 정의는 [v0.3-spec.md](v0.3-spec.md) 
 - `smoke.sh`는 실습 DB(`docker compose exec`)에 묶여 있어 실행하지 않았다. 스크립트는 바뀌지 않았고, 그것이 쓰는 `--crash-at after-sink`와 종료 코드 86은 `verify`의 조건 3에서 확인됐다.
 - 로그 수준 변경이 처리량에 준 영향은 측정하지 않았다(`make bench`를 다시 돌리지 않았다). `measurement.md`의 값은 이 변경 이전의 것이다.
 - 폴링 모드의 종료 호출은 `apps/cdc`에 그대로 있다. Phase 4에서 폴링 모드와 함께 없어진다.
+
+## Step 7: 디코더의 속성 테스트 (2026-12-19)
+
+### 라이브러리의 선정
+
+`proptest` 1.x를 시험 전용 의존성으로 넣었다(기본 기능을 끄고 `std`만 켰다).
+
+| 후보 | 판단 |
+|---|---|
+| `proptest` | 선택. 안정 툴체인에서 `cargo test`에 들어가 `make check`와 CI가 그대로 실행한다. 실패한 입력을 최소 사례로 줄이고, 그 사례를 파일로 남겨 다음 실행에서 먼저 다시 확인한다 |
+| `quickcheck` | 구조가 있는 입력(상태에 따라 뜻이 달라지는 메시지 열)의 조합과 축소가 약하다 |
+| `cargo-fuzz` (libFuzzer) | 실행 경로를 따라가며 입력을 찾으므로 깊은 결함에 강하다. nightly 툴체인과 별도 실행이 필요해 기본 검사에 넣을 수 없다. 이번에는 넣지 않았다 |
+
+### 구현 내용
+
+`crates/source-postgres/src/pgoutput_properties.rs`에 속성 네 개를 뒀다. 사례 수는 속성당 2,000개이고 `PROPTEST_CASES`로 바꾼다.
+
+| 속성 | 내용 |
+|---|---|
+| `random_bytes_never_panic` | 임의의 상태에 있는 디코더에 임의의 바이트열을 준다. 중단하지 않는다 |
+| `follows_the_protocol` | 올바른 형식의 메시지를 임의의 순서로 준다. 디코더의 응답이 프로토콜을 따로 적은 모형과 건마다 같다. 허용되지 않는 위치의 메시지(중첩된 BEGIN, 트랜잭션 밖의 행, 알려지지 않은 테이블, 열 수가 다른 튜플)는 오류여야 하고, 행은 그 테이블에 대해 마지막으로 알려진 정의를 실어야 한다 |
+| `wrong_length_is_an_error` | 메시지를 임의의 위치에서 자르거나 뒤에 바이트를 붙이면 거부한다 |
+| `a_refused_message_changes_nothing` | 메시지의 바이트 몇 개를 바꾼다. 중단하지 않고, 거부한 경우 디코더의 상태가 그대로다 |
+
+이를 위해 `Decoder`에 `Debug`, `Clone`, `PartialEq`를 붙였다.
+
+### 속성 테스트가 찾은 결함 (1건, 수정함)
+
+**거부한 메시지가 상태를 바꿨다.** 디코더는 메시지를 해석하면서 상태를 바꾸고, 남는 바이트가 있는지는 마지막에 검사했다. 그래서 뒤에 바이트가 붙은 `Begin`은 오류를 돌려주면서 디코더를 트랜잭션 안으로 넣었고, `Relation`은 캐시를 바꿨고, `Commit`은 트랜잭션을 닫았다. 최소 사례는 `Begin(0)` 뒤에 바이트 `0` 하나다. 메시지를 끝까지 읽고 검사한 뒤에 적용하도록 순서를 바꿨다(`Parsed`).
+
+지금의 실행 경로에서는 디코더의 오류가 실행을 끝내므로 이 상태가 쓰이지 않는다. 드러난 피해는 없으나, 오류 뒤에 디코더를 계속 쓰는 경로가 생기면 잘못된 결과로 이어질 결함이었다. 실패 사례는 `crates/source-postgres/proptest-regressions/pgoutput_properties.txt`에 저장돼 있고 저장소에 넣는다.
+
+### 검증 결과
+
+- 완료 조건 8: 수정 후 속성당 20만 사례(`PROPTEST_CASES=200000`, 릴리스 빌드, 18초)에서 실패가 없다.
+- 디코더에 일부러 넣은 오류 일곱 가지(하나씩 넣고 되돌림). 모두 검출됐다.
+
+| 넣은 오류 | 검출한 속성 |
+|---|---|
+| 튜플의 열 수를 검사하지 않음 | `wrong_length_is_an_error` |
+| 변경 없는 TOAST 값을 NULL로 읽음 | `follows_the_protocol` |
+| UPDATE의 이전 튜플을 버림 | `follows_the_protocol` |
+| 중첩된 BEGIN을 받아들임 | `follows_the_protocol` |
+| 텍스트 길이를 검사 없이 믿음(범위 밖 접근) | `wrong_length_is_an_error` |
+| Relation을 다시 받아도 정의를 바꾸지 않음 | `follows_the_protocol` |
+| 남는 바이트를 받아들임 | `wrong_length_is_an_error` |
+
+- `make check` 통과. `make verify` 전 항목 통과: 4, 6(재시작 3회), 5, 정상 종료, 3(32,766건), 9(28초, 11 MB), 8, 7.
+- `make bench`(릴리스, 1회): 스트리밍 지연 p50 5.3 ms, p95 7.8 ms. 단일 행 트랜잭션 2만 건 0.29초, 20만 행 트랜잭션 1.94초. `measurement.md`의 값(0.28초, 2.02초)과 같은 범위다. 한 번의 실행이므로 `measurement.md`는 고치지 않았다.
+
+### 남은 것
+
+- 실행 경로를 따라가는 퍼징(`cargo-fuzz`)은 하지 않았다.
+- 모형은 pgoutput 프로토콜 1의 메시지 여섯 종류만 다룬다. Type, Truncate, Origin, 스트리밍 메시지는 디코더가 "지원하지 않는 태그"로 거부하며 Phase 5에서 다룬다. 모형도 그때 넓힌다.
+- 복제 클라이언트(`pgwire-replication`)가 미리 해석해 넘기는 Begin과 Commit, 그리고 그 크레이트의 해석 코드는 이 시험의 대상이 아니다.
+
+## Phase 3 완료 조건의 점검 (2026-12-19)
+
+| 번호 | 조건 | 결과 | 근거 |
+|---:|---|---|---|
+| 1 | 동작이 v0.2와 같다 | 충족 | 매 Step 뒤 `make check`와 `make verify` 통과. 의도해서 바꾼 것은 Step 5의 결함 수정 2건, Step 6의 로그 수준, Step 7의 디코더 수정이다 |
+| 2 | 의존 방향 | 충족 | `scripts/check-deps.sh` |
+| 3 | 처리량이 줄지 않았다 | 충족 | Step 3과 Step 7의 `make bench`. Step 7은 1회 실행이다 |
+| 4 | 검사기가 오류를 검출한다 | 충족 | `cdc-testkit` 단위 테스트 9개 |
+| 5 | 실행이 결정적이다 | 충족 | `a_seed_repeats_exactly` |
+| 6 | 시뮬레이션에서 불변식 유지 | 충족 | 시드 100,000개에서 위반 0건. `make check` 200개, CI 20,000개 |
+| 7 | 고장 지점이 인터페이스로 | 충족 | `check-deps.sh`의 종료 호출 검사, `verify` 조건 3 |
+| 8 | 디코더가 잘못된 입력에서 멈추지 않는다 | 충족 | 속성 네 개, 20만 사례 |
+
+확인되지 않은 것: CI의 `sim` 작업과 새 의존성(`proptest`)이 GitHub의 실행 환경에서 도는지는 푸시한 뒤에 확인된다. `smoke.sh`는 Phase 3 동안 실행하지 않았다(실습 DB에 묶여 있다).
 
