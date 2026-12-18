@@ -1,8 +1,10 @@
-.PHONY: check build up smoke live verify bench down
+.PHONY: check sim build up smoke live verify bench down
 
 MODE ?= streaming
 BIG_ROWS ?= 1000000
 ROUNDS ?= 12
+SEEDS ?= 5000
+START ?= 1
 
 # Needs no database.
 check:
@@ -10,6 +12,14 @@ check:
 	cargo clippy --locked --workspace --all-targets -- -D warnings
 	cargo test --locked --workspace
 	sh scripts/check-deps.sh
+
+# Deterministic simulation: the real pipeline against the in-memory source and sink, with
+# faults, crashes and stops drawn from each seed. Needs no database. `make check` runs 200
+# seeds; this runs SEEDS of them from START. One failing seed, with its record:
+#   SIM_SEED=<seed> cargo test -p cdc-testkit --test simulation seeds -- --nocapture
+sim:
+	SIM_SEEDS=$(SEEDS) SIM_START=$(START) cargo test --release --locked -p cdc-testkit \
+		--test simulation seeds_hold_the_invariants -- --nocapture
 
 build:
 	cargo build --locked --workspace --bins

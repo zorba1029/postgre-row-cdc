@@ -12,12 +12,13 @@ The work follows written specs. Before changing structure or behaviour, read the
 - `notes/v0.3-spec.md` — the current phase (branch `v0.3-restructure`): workspace split, `Source`/`Sink`/`Connector` interfaces, deterministic simulation. Section 8 lists the steps; `notes/dev-log-v0.3.md` records each finished step with what was verified.
 - `notes/v0.2-spec.md` — the streaming design and the completion conditions 2–9 that `make verify` checks.
 
-The spec describes the target; parts of it do not exist yet (`cdc-testkit`, `make sim`, `Probe`). Check the dev-log and the code for what is actually there, and do not document or call planned things as if they existed.
+The spec describes the target; parts of it do not exist yet (`Probe`, decoder property tests). Check the dev-log and the code for what is actually there, and do not document or call planned things as if they existed.
 
 ## Commands
 
 ```sh
 make check      # fmt --check, clippy -D warnings, unit tests, scripts/check-deps.sh. No database needed
+make sim        # deterministic simulation with faults: SEEDS=5000 START=1 (release build). No database needed
 make build      # cargo build --locked --workspace --bins  ->  target/debug/{cdc,producer}
 make up         # lab database: PostgreSQL 17 in Docker Compose on 127.0.0.1:55432
 make smoke      # replay after an injected crash, rollback, duplicates (lab DB)
@@ -27,11 +28,12 @@ make bench      # polling vs streaming, release build, throw-away container on p
 ```
 
 - One test: `cargo test -p cdc-engine <name>` (packages: `cdc-core`, `cdc-engine`, `source-postgres`, `sink-postgres`, `cdc-telemetry`, `cdc`, `producer`).
+- One simulation seed with its record: `SIM_SEED=<seed> cargo test -p cdc-testkit --test simulation seeds -- --nocapture`. `make check` runs 200 seeds. After changing `cdc-engine`, run `make sim`.
 - `make smoke MODE=polling` / `make live MODE=polling` run the v0.1 mode.
 - `make verify BIG_ROWS=100000 ROUNDS=6` is the shortened run CI uses.
 - `smoke` and `live` write to the lab database and need exclusive use of the slot: stop any running `cdc` and `producer` first. `verify` and `bench` do not touch the lab database.
 - Unset `DATABASE_URL` when working with the lab database; the default URL points at it.
-- CI (`.github/workflows/ci.yml`) runs `make check` and the shortened `make verify`.
+- CI (`.github/workflows/ci.yml`) runs `make check`, `make sim` on 20,000 seeds that change per run, and the shortened `make verify`.
 
 Running by hand: `./target/debug/cdc setup`, then `./target/debug/cdc` (`--once`, `--mode polling|streaming`, `--crash-at before-sink|mid-sink|after-sink|after-feedback`), `cdc tap [--once]`, `cdc inspect`; `producer demo INTERVAL_MS`, `producer create CUSTOMER CENTS`.
 
@@ -43,6 +45,7 @@ Cargo workspace (`crates/*`, `apps/*`); dependency versions live in the root `Ca
 cdc-core         shared types (Change, Relation, Lsn, CrashAt), the Source/Sink/Connector traits, Error
 cdc-engine       Receiver Actor, Sink Actor, Supervisor            -> cdc-core, tokio, tracing
 source-postgres  replication connection, pgoutput Decoder, slot queries   -> cdc-core
+cdc-testkit      in-memory Source/Sink with faults, invariant checker, simulation (tests/simulation.rs)
 sink-postgres    multi-row INSERT + checkpoint, JSON event          -> cdc-core
 cdc-telemetry    log initialisation
 apps/cdc         CLI, signal handling, wiring, `tap`, polling mode

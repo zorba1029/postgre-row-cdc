@@ -18,4 +18,4 @@ pub use rng::Rng;
 pub use script::{Row, Script, Shape, Transaction};
 pub use sink::MemorySink;
 pub use source::FakeSource;
-pub use world::{Faults, Record, SinkMode, World};
+pub use world::{Faults, Plan, Record, SinkMode, World};

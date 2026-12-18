@@ -43,7 +43,8 @@ pub trait Source: Send + 'static {
     fn next(&mut self) -> impl Future<Output = Result<Option<SourceEvent>, Error>> + Send;
 
     /// Hands over the position the sink has made durable. Does not wait: the implementation
-    /// sends it to the server within its own interval.
+    /// sends it to the server within its own interval. The pipeline calls it once right after
+    /// opening, with the position it starts from, and then after every commit of the sink.
     fn report(&mut self, durable: Durable);
 
     /// Waits until `durable` has reached the server, then closes the stream.

@@ -51,6 +51,23 @@ fn next_random(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
+/// The stop signal, remembered once it has been given: a life that fails while it is
+/// shutting down must not be started again.
+struct Stop<'a, F> {
+    signal: Pin<&'a mut F>,
+    requested: bool,
+}
+
+impl<F: Future<Output = ()>> Stop<'_, F> {
+    /// Completes when a stop is requested; at once if it already was. Cancel-safe.
+    async fn requested(&mut self) {
+        if !self.requested {
+            self.signal.as_mut().await;
+            self.requested = true;
+        }
+    }
+}
+
 fn outcome(name: &str, joined: Result<Result<()>, JoinError>) -> Result<()> {
     match joined {
         Ok(result) => result.map_err(|e| e.context(format!("{name} stopped"))),
@@ -91,7 +108,7 @@ async fn pipeline<S: Source, K: Sink>(
     sink: K,
     start: Lsn,
     until: Option<Lsn>,
-    mut stop: Pin<&mut impl Future<Output = ()>>,
+    stop: &mut Stop<'_, impl Future<Output = ()>>,
 ) -> Result<()> {
     let (changes_tx, changes_rx) = mpsc::channel(MAILBOX);
     let (durable_tx, durable_rx) = watch::channel(Durable {
@@ -111,6 +128,7 @@ async fn pipeline<S: Source, K: Sink>(
     // stops the other at once.
     let both = async {
         tokio::select! {
+            biased;
             joined = &mut receiver => match outcome("receiver", joined) {
                 Ok(()) => outcome("sink", sink.await),
                 // The Receiver Actor only noticed that the Sink Actor ended: report its reason.
@@ -134,8 +152,8 @@ async fn pipeline<S: Source, K: Sink>(
     tokio::pin!(both);
 
     tokio::select! {
-        result = &mut both => result,
-        _ = stop.as_mut() => {
+        biased;
+        _ = stop.requested() => {
             info!("stop requested; storing what was received");
             let _ = stop_tx.send(true);
             match tokio::time::timeout(SHUTDOWN_TIMEOUT, &mut both).await {
@@ -149,6 +167,7 @@ async fn pipeline<S: Source, K: Sink>(
                 }
             }
         }
+        result = &mut both => result,
     }
 }
 
@@ -156,7 +175,7 @@ async fn pipeline<S: Source, K: Sink>(
 async fn life<C: Connector>(
     connector: &mut C,
     once: bool,
-    stop: Pin<&mut impl Future<Output = ()>>,
+    stop: &mut Stop<'_, impl Future<Output = ()>>,
 ) -> Result<()> {
     let state = connector.inspect().await?;
     debug!(
@@ -190,6 +209,10 @@ pub async fn run<C: Connector>(
     stop: impl Future<Output = ()>,
 ) -> Result<()> {
     tokio::pin!(stop);
+    let mut stop = Stop {
+        signal: stop,
+        requested: false,
+    };
     let mut random = seed;
     let mut attempt = 0;
     let mut run = 0u32;
@@ -197,7 +220,7 @@ pub async fn run<C: Connector>(
         run += 1;
         let span = info_span!("stream", run);
         let started = Instant::now();
-        let result = life(connector, once, stop.as_mut())
+        let result = life(connector, once, &mut stop)
             .instrument(span.clone())
             .await;
         let error = match result {
@@ -206,6 +229,13 @@ pub async fn run<C: Connector>(
                 return Ok(());
             }
             Err(e) if once || !is_transient(&e) => return Err(e),
+            Err(e) if stop.requested => {
+                // What was not stored is received again on the next start.
+                span.in_scope(|| {
+                    warn!(error = %format_args!("{e:#}"), "stopped before the shutdown was complete")
+                });
+                return Ok(());
+            }
             Err(e) => e,
         };
         if started.elapsed() >= HEALTHY_AFTER {
@@ -222,8 +252,9 @@ pub async fn run<C: Connector>(
             )
         });
         tokio::select! {
+            biased;
+            _ = stop.requested() => return Ok(()),
             _ = tokio::time::sleep(wait) => {}
-            _ = stop.as_mut() => return Ok(()),
         }
     }
 }

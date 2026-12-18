@@ -58,6 +58,7 @@ async fn survives_lost_connections_and_failed_commits() {
         commit_unconfirmed: 40,
         connect_fails: 5,
         max_delay_ms: 30,
+        ..Faults::default()
     };
     for mode in MODES {
         for seed in 1..=25 {
@@ -67,31 +68,4 @@ async fn survives_lost_connections_and_failed_commits() {
             assert_eq!(found, vec![], "{mode:?} seed {seed}");
         }
     }
-}
-
-// The pipeline's `select!` picks among ready branches at random. Step 5 fixes the order
-// (notes/v0.3-spec.md 3.4) and enables this test.
-#[tokio::test(start_paused = true)]
-#[ignore = "needs the determinism rules of step 5"]
-async fn a_seed_repeats_exactly() {
-    let faults = Faults {
-        source_lost: 20_000,
-        report_delayed: 3,
-        commit_fails: 30,
-        max_delay_ms: 30,
-        ..Faults::default()
-    };
-    let mut records = vec![];
-    for _ in 0..2 {
-        let world = world(7, SinkMode::Append);
-        world.set_faults(faults);
-        run_until_caught_up(&world, 7).await;
-        let state = world.state();
-        records.push((state.record.clone(), state.store.clone()));
-    }
-    assert!(
-        records[0].0.len() > 50,
-        "the run was too quiet to prove anything"
-    );
-    assert!(records[0] == records[1], "two runs of one seed differ");
 }

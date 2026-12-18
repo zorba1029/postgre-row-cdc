@@ -62,6 +62,11 @@ impl Source for FakeSource {
         if !state.rng.one_in(faults.report_delayed) {
             state.confirm(self.handed);
         }
+        if state.slot_lost {
+            return Err(Error::fatal(
+                "fake server: can no longer get changes from replication slot",
+            ));
+        }
         if state.rng.one_in(faults.source_lost) {
             state.record.push(Record::SourceLost);
             return Err(Error::transient("fake source: connection lost"));
@@ -102,6 +107,11 @@ impl Source for FakeSource {
             Step::Begin => {
                 self.step = after_begin;
                 return Ok(Some(begin));
+            }
+            Step::Row(_) if state.rng.one_in(faults.keepalive_in_transaction) => {
+                let last = state.script.wal_end;
+                let wal_end = state.rng.between(commit_lsn, last);
+                return Ok(Some(SourceEvent::KeepAlive { wal_end }));
             }
             Step::Row(index) => {
                 self.step = if index + 1 < rows {

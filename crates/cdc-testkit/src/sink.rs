@@ -33,6 +33,7 @@ impl MemorySink {
 impl Sink for MemorySink {
     async fn write(&mut self, event: RowEvent) -> Result<(), Error> {
         self.world.pause().await;
+        self.world.stall().await;
         let mut state = self.world.state();
         state.in_flight = state.in_flight.saturating_sub(1);
         let faults = state.faults;
@@ -47,15 +48,21 @@ impl Sink for MemorySink {
 
     async fn commit(&mut self, position: Lsn) -> Result<(), Error> {
         self.world.pause().await;
+        {
+            let mut state = self.world.state();
+            let faults = state.faults;
+            if state.rng.one_in(faults.commit_fails) {
+                state.record.push(Record::CommitFailed { stored: false });
+                return Err(Error::transient("memory sink: commit failed"));
+            }
+            let events = self.pending.len();
+            state.keep(self.pending.drain(..));
+            state.committed(position, events);
+        }
+        // The process may die here: stored, but the pipeline never learns it.
+        self.world.step().await;
         let mut state = self.world.state();
         let faults = state.faults;
-        if state.rng.one_in(faults.commit_fails) {
-            state.record.push(Record::CommitFailed { stored: false });
-            return Err(Error::transient("memory sink: commit failed"));
-        }
-        let events = self.pending.len();
-        state.keep(self.pending.drain(..));
-        state.committed(position, events);
         if state.rng.one_in(faults.commit_unconfirmed) {
             state.record.push(Record::CommitFailed { stored: true });
             return Err(Error::transient(

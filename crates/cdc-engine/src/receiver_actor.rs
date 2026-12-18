@@ -58,16 +58,19 @@ impl<S: Source> ReceiverActor<S> {
         // A permit borrows the sender; a clone keeps `self` free for `report`.
         let changes = self.changes.clone();
         loop {
+            // Fixed order (see lib.rs): a stop and a durable position are never starved by
+            // a mailbox that always has room.
             tokio::select! {
-                permit = changes.reserve() => {
-                    permit.map_err(|_| PeerStopped)?.send(change);
-                    return Ok(true);
-                }
+                biased;
+                _ = self.stop.changed() => return Ok(false),
                 changed = self.durable.changed() => {
                     changed.map_err(|_| PeerStopped)?;
                     self.report();
                 }
-                _ = self.stop.changed() => return Ok(false),
+                permit = changes.reserve() => {
+                    permit.map_err(|_| PeerStopped)?.send(change);
+                    return Ok(true);
+                }
             }
         }
     }
@@ -115,9 +118,27 @@ pub async fn run<S: Source>(
         in_transaction: false,
         last_idle: None,
     };
+    // The sink's checkpoint may be ahead of what the server was told (a stop between the
+    // commit and the report). If nothing new arrives, no commit follows that would report
+    // it, so it is reported now. 0 means there is no checkpoint.
+    if start > 0 {
+        me.source.report(Durable {
+            lsn: start,
+            with_events: false,
+        });
+    }
 
     loop {
         tokio::select! {
+            biased;
+            _ = me.stop.changed() => {
+                debug!("stop requested");
+                break;
+            }
+            changed = me.durable.changed() => {
+                changed.map_err(|_| PeerStopped)?;
+                me.report();
+            }
             received = me.source.next() => {
                 let Some(received) = received? else {
                     break;
@@ -141,14 +162,6 @@ pub async fn run<S: Source>(
                         }
                     }
                 }
-            }
-            changed = me.durable.changed() => {
-                changed.map_err(|_| PeerStopped)?;
-                me.report();
-            }
-            _ = me.stop.changed() => {
-                debug!("stop requested");
-                break;
             }
         }
     }

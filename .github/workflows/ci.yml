@@ -25,6 +25,19 @@ jobs:
       - name: Format, lint, unit tests
         run: make check
 
+  # Simulation with faults, on seeds that differ from run to run. A failure prints its seed.
+  sim:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Simulation
+        run: make sim SEEDS=20000 START=$(( ${{ github.run_number }} * 20000 ))
+
   # Completion conditions 2-9 against a real PostgreSQL 17 (docker is preinstalled on the runner).
   verify:
     runs-on: ubuntu-latest

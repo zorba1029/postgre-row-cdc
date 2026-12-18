@@ -104,6 +104,8 @@ sh scripts/live-test.sh
 sh scripts/smoke.sh
 ~~~
 
+DB 없이 실행하는 고장 시뮬레이션은 `make sim SEEDS=5000`이다. 실제 엔진을 메모리 안의 소스와 Sink에 연결하고, 시드마다 연결 끊김, 저장 실패, 프로세스 중단, 정지 요청을 넣은 뒤 누락과 중복, 순서를 검사한다. 실패한 시드는 `SIM_SEED=<시드> cargo test -p cdc-testkit --test simulation seeds -- --nocapture`로 재현한다.
+
 같은 검증을 `make check`(fmt, clippy, 단위 테스트, 크레이트 의존 규칙 검사. DB 불필요), `make smoke`, `make live`로 실행할 수 있다.
 `--crash-at before-sink|mid-sink|after-sink|after-feedback`은 해당 지점에서 종료 코드 86으로 끝낸다.
 `cdc tap [--once]`은 복제 스트림(`START_REPLICATION`)을 받아 출력만 하고 저장하지 않으며 슬롯을 전진시키지 않는다.
