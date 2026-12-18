@@ -1,8 +1,10 @@
 #!/bin/sh
 # Checks completion conditions 2-9 of notes/v0.2-spec.md with source and sink in different
-# PostgreSQL servers, and conditions 1, 3, 4 and 6 of notes/v0.4-spec.md: nothing of the
-# pipeline is stored in the source (sep), an idle pipeline makes the source write no WAL
-# (i7), a sink that does not fit the source is refused (match), one pipeline per slot (one).
+# PostgreSQL servers, and conditions 1, 2, 3, 4 and 6 of notes/v0.4-spec.md: nothing of the
+# pipeline is stored in the source (sep), the pipeline's role may replicate and nothing else
+# and owns nothing (role), an idle pipeline makes the source write no WAL (i7), a sink that
+# does not fit the source is refused (match), one pipeline per slot (one).
+# The pipeline connects to the source as cdc_replicator in every condition.
 # Uses its own throw-away containers on ports 55433 (source) and 55443 (sink); the lab is not touched.
 #   BIG_ROWS=1000000  rows of the single large transaction (condition 9)
 #   ROUNDS=12         crash rounds (condition 3)
@@ -337,6 +339,8 @@ pg_start -c wal_sender_timeout=5s
 consumer_start main
 sleep 2
 alive || fail "consumer did not start"
+[ "$(q "SELECT usename FROM pg_stat_replication WHERE application_name='pg-row-cdc'")" = cdc_replicator ] ||
+  fail "role: the pipeline is not connected as cdc_replicator"
 for c in 4 6 5; do
   if wants $c; then c$c; fi
 done
@@ -349,6 +353,27 @@ for c in 3 9; do
 done
 source_is_clean || fail "the source holds tables of the pipeline"
 pass "separation: no row_events or row_checkpoint in the source"
+# The role everything above ran with. The server must refuse it the table, and it must own
+# nothing: neither in this database nor among the objects shared by all databases.
+denied() { # role sql
+  if out=$(as "$1" "$2" 2>&1); then fail "role: $1 was allowed: $2"; fi
+  case $out in *"permission denied"*) ;; *) fail "role: $1, $2: $out" ;; esac
+}
+[ "$(as cdc_replicator "SELECT current_user")" = cdc_replicator ] || fail "role: cannot log in"
+denied cdc_replicator "SELECT count(*) FROM public.orders"
+denied cdc_replicator "INSERT INTO public.orders(customer,total_cents) VALUES ('x',1)"
+denied cdc_replicator "UPDATE public.orders SET note='x'"
+denied cdc_replicator "DELETE FROM public.orders"
+denied cdc_replicator "CREATE TABLE public.mine(x int)"
+denied cdc_verifier "INSERT INTO public.orders(customer,total_cents) VALUES ('x',1)"
+denied cdc_verifier "CREATE TABLE public.mine(x int)"
+as cdc_verifier "SELECT count(*) FROM public.orders" >/dev/null || fail "role: the verifier cannot read the table"
+owned=$(q "SELECT (SELECT count(*) FROM pg_class WHERE relowner IN ('cdc_replicator'::regrole,'cdc_verifier'::regrole))
+  + (SELECT count(*) FROM pg_shdepend WHERE refobjid IN ('cdc_replicator'::regrole,'cdc_verifier'::regrole) AND deptype='o')")
+[ "$owned" = 0 ] || fail "role: the roles own $owned object(s)"
+attrs=$(q "SELECT string_agg(rolname || ':' || rolsuper::int || rolcreatedb::int || rolcreaterole::int || rolbypassrls::int || rolreplication::int, ' ' ORDER BY rolname) FROM pg_roles WHERE rolname IN ('cdc_replicator','cdc_verifier')")
+[ "$attrs" = "cdc_replicator:00001 cdc_verifier:00001" ] || fail "role: attributes are $attrs"
+pass "role: the pipeline ran as cdc_replicator; the server refuses it reading and writing the table and creating objects; the roles own nothing"
 for c in match one 8 7 i7; do
   if wants $c; then c$c; fi
 done

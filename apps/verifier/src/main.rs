@@ -10,12 +10,12 @@ use tracing::error;
 
 const USAGE: &str = "verifier state    rebuild the table from the stored events and compare it with the source
 
-  VERIFIER_SOURCE_URL  where public.orders is
+  VERIFIER_SOURCE_URL  where public.orders is; a role that may read it (cdc_verifier)
   VERIFIER_SINK_URL    where the stored events are
   VERIFIER_WORK_URL    where the verifier keeps its own tables (schema verifier_work, replaced on each run)
 Without them the lab databases of compose.yaml are used.";
 
-const LAB_SOURCE: &str = "postgresql://postgres:local_only@127.0.0.1:55432/row_lab";
+const LAB_SOURCE: &str = "postgresql://cdc_verifier:local_only@127.0.0.1:55432/row_lab";
 const LAB_SINK: &str = "postgresql://postgres:local_only@127.0.0.1:55436/row_sink";
 /// A database of its own on the sink's server: nothing of the verifier is in the source.
 const LAB_WORK: &str = "postgresql://postgres:local_only@127.0.0.1:55436/row_verify";

@@ -3,8 +3,8 @@
 # Run against the lab databases with no other writers. SOURCE_PORT and SINK_PORT select
 # another lab than the default one of compose.yaml.
 set -eu
-export CDC_SOURCE_URL=postgresql://postgres:local_only@127.0.0.1:${SOURCE_PORT:-55432}/row_lab
-export CDC_SOURCE_ADMIN_URL=$CDC_SOURCE_URL
+export CDC_SOURCE_URL=postgresql://cdc_replicator:local_only@127.0.0.1:${SOURCE_PORT:-55432}/row_lab
+export CDC_SOURCE_ADMIN_URL=postgresql://postgres:local_only@127.0.0.1:${SOURCE_PORT:-55432}/row_lab
 export CDC_SINK_URL=postgresql://postgres:local_only@127.0.0.1:${SINK_PORT:-55436}/row_sink
 bin=./target/debug
 logs=$(mktemp -d)

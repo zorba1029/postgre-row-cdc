@@ -261,3 +261,57 @@ Step 4의 구현에는 이 틈이 있었다. 밀려난 파이프라인은 커밋
 
 - 포기한 호출이 나중에 끝나는 경우가 시뮬레이션에 없다. Step 7에서 넣는다.
 - 보고서 6장의 제약(트랜잭션 제한 시간, 묶음 상한, 위치를 읽는 방법)은 Phase 6의 입력이다.
+
+---
+
+## Step 6: 계정 분리와 권한 축소, `setup`의 분리 (완료 2026-12-19)
+
+### 구현
+
+- `cdc setup source`: 관리자 접속(`CDC_SOURCE_ADMIN_URL`)으로 테이블, Publication, 슬롯, 계정 둘을 만든다.
+  - `cdc_replicator`: `LOGIN REPLICATION`. 테이블 권한이 없다. 파이프라인과 `cdc tap`이 쓴다.
+  - `cdc_verifier`: `LOGIN REPLICATION`과 `public.orders`의 `SELECT`.
+  - 비밀번호는 `CDC_REPLICATOR_PASSWORD`, `CDC_VERIFIER_PASSWORD`에서 읽고, 없으면 실습용 값을 쓴다. 이미 있는 계정은 바꾸지 않는다.
+- `cdc setup sink`: 복제 계정으로 원본의 식별자, 타임라인, 슬롯 위치를 읽어 Sink를 초기화한다. 관리자 접속을 쓰지 않는다.
+- `cdc setup`은 둘을 차례로 한다.
+- 기본 접속과 스크립트(`pair.sh`, `smoke.sh`, `live-test.sh`)를 바꿨다. `cdc`는 `cdc_replicator`로, `verifier`는 `cdc_verifier`로 원본에 접속한다. 관리자 접속은 `setup source`, `producer`, 스크립트의 `psql`만 쓴다.
+- `verify.sh`에 검사 `role`을 넣었다.
+
+### 스펙을 쓰기 전의 가정을 확인한 결과 (PostgreSQL 17, 일회용 컨테이너)
+
+`LOGIN REPLICATION`만 가진 계정으로:
+
+| 동작 | 결과 |
+|---|---|
+| `pg_control_system()`, `pg_control_checkpoint()`, `pg_replication_slots`, `pg_current_wal_lsn()` | 된다. 시작 검사에 필요한 조회가 모두 된다 |
+| `public.orders`의 조회, 삽입 | 거부(`permission denied for table orders`) |
+| `public` 스키마에 테이블 생성 | 거부 |
+| 임시 테이블 생성 | 된다 |
+| 슬롯의 생성, 전진, 삭제 | 된다 |
+
+마지막 두 행은 스펙 6장에 한계로 넣었다.
+
+### 검증
+
+| 검사 | 결과 |
+|---|---|
+| `make check` | 통과 |
+| `verify.sh` (`ROUNDS=6 BIG_ROWS=100000`, `i7` 제외) | ALL PASS. 모든 조건에서 파이프라인이 `cdc_replicator`로 접속했다(조건 2) |
+| `role` | 실행 중인 복제 연결의 계정이 `cdc_replicator`다. 그 계정의 테이블 조회, 삽입, 수정, 삭제, 테이블 생성을 서버가 거부한다. `cdc_verifier`는 조회만 된다. 두 계정이 소유한 객체가 없고(조건 1), 속성은 `REPLICATION`뿐이다 |
+| `make verifier-check` | ALL PASS |
+| `make smoke`, `make live` | 통과(실습 DB) |
+
+### 실수
+
+- `smoke`와 `live`를 다른 포트의 일회용 컨테이너에서 돌리려고 `SOURCE_PORT`, `SINK_PORT`를 준 채 `make smoke`를 실행했다. `make smoke`는 `make up`을 먼저 실행하므로, 실습 컨테이너가 바뀐 포트 설정으로 다시 만들어졌다. 실습 컨테이너에는 볼륨이 없어 그 안의 데이터(주문, 슬롯, 이벤트)가 없어졌다. 포트를 되돌려 다시 만들고 `smoke`와 `live`를 실습 DB에서 실행해 초기화된 상태로 두었다.
+- 고칠 점: `SOURCE_PORT`와 `SINK_PORT`가 같은 Compose 프로젝트의 컨테이너를 다시 만들게 한다. 다른 포트로 실습 환경을 하나 더 띄우려면 프로젝트 이름도 달라야 한다. Step 10에서 스크립트를 다시 구성할 때 다룬다.
+
+### 실행하지 않은 것
+
+- `i7`(3분)은 이 Step에서 다시 돌리지 않았다. 계정만 바뀌었고 Step 5의 실행에서 통과했다.
+- `make bench`. Step 11에서 실행한다.
+
+### 남은 것
+
+- Sink의 계정은 관리자 그대로다.
+- 스펙 3.7의 "`cdc setup`은 남아 있는 `verifier` 슬롯을 알린다"는 `verifier`가 슬롯을 쓰기 시작하는 Step 9에서 넣는다.

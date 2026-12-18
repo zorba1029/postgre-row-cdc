@@ -5,13 +5,17 @@
 # Provides q (SQL on the source), qs (SQL on the sink), pair_start, pair_stop, pg_wait, and
 # exports the connection settings of every program.
 S=$C-sink
-export CDC_SOURCE_URL=postgresql://postgres:local_only@127.0.0.1:$SOURCE_PORT/row_lab
-export CDC_SOURCE_ADMIN_URL=$CDC_SOURCE_URL
+# The pipeline and the verifier use the roles `cdc setup source` creates; only setup and the
+# producer use the administrator's connection.
+export CDC_SOURCE_URL=postgresql://cdc_replicator:local_only@127.0.0.1:$SOURCE_PORT/row_lab
+export CDC_SOURCE_ADMIN_URL=postgresql://postgres:local_only@127.0.0.1:$SOURCE_PORT/row_lab
 export CDC_SINK_URL=postgresql://postgres:local_only@127.0.0.1:$SINK_PORT/row_sink
-export VERIFIER_SOURCE_URL=$CDC_SOURCE_URL
+export VERIFIER_SOURCE_URL=postgresql://cdc_verifier:local_only@127.0.0.1:$SOURCE_PORT/row_lab
 export VERIFIER_SINK_URL=$CDC_SINK_URL
 export VERIFIER_WORK_URL=postgresql://postgres:local_only@127.0.0.1:$SINK_PORT/row_verify
 
+# as ROLE SQL: on the source, over TCP with the role's password.
+as() { docker exec -i -e PGPASSWORD=local_only "$C" psql -XAtq -v ON_ERROR_STOP=1 -h 127.0.0.1 -U "$1" -d row_lab -c "$2"; }
 q() { docker exec -i "$C" psql -XAtq -v ON_ERROR_STOP=1 -U postgres -d row_lab -c "$1"; }
 qs() { docker exec -i "$S" psql -XAtq -v ON_ERROR_STOP=1 -U postgres -d row_sink -c "$1"; }
 
