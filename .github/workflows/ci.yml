@@ -1,0 +1,39 @@
+name: ci
+
+on:
+  push:
+    branches: [main, v0.2-streaming]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+      - name: Format, lint, unit tests
+        run: make check
+
+  # Completion conditions 2-9 against a real PostgreSQL 17 (docker is preinstalled on the runner).
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Verify
+        run: make verify BIG_ROWS=100000 ROUNDS=6

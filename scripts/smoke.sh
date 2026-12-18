@@ -2,18 +2,19 @@
 set -eu
 unset DATABASE_URL
 app=./target/debug/consumer
+run="$app --mode ${MODE:-streaming}"
 sql() { docker compose exec -T db psql -XAtq -v ON_ERROR_STOP=1 -U postgres -d row_lab -c "$1"; }
 $app setup
-$app --once
+$run --once
 id=$(./target/debug/producer create "서울" 1200)
 other=$(sql "INSERT INTO orders(customer,total_cents) VALUES ('direct',300) RETURNING id")
 sql "BEGIN; UPDATE orders SET status='paid' WHERE id=$id; DELETE FROM orders WHERE id=$id; COMMIT;
 BEGIN; DELETE FROM orders WHERE id=$other; ROLLBACK;"
 rc=0
-$app --once --crash-after-sink || rc=$?
+$run --once --crash-at after-sink || rc=$?
 test "$rc" = 86
-$app --once
-$app --once
+$run --once
+$run --once
 ops=$(sql "SELECT string_agg(event->>'op',',' ORDER BY commit_lsn,event_index)
 FROM row_events WHERE coalesce(event#>>'{after,id}',event#>>'{before,id}') IN ('$id','$other')")
 echo "$ops"
