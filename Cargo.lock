@@ -108,6 +108,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "cdc"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "cdc-core",
+ "cdc-engine",
+ "cdc-telemetry",
+ "pgwire-replication",
+ "postgres",
+ "serde_json",
+ "sink-postgres",
+ "source-postgres",
+ "tokio",
+ "tokio-postgres",
+ "tracing",
+]
+
+[[package]]
+name = "cdc-core"
+version = "0.3.0"
+
+[[package]]
+name = "cdc-engine"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "cdc-core",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "cdc-telemetry"
+version = "0.3.0"
+dependencies = [
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -531,20 +571,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
-name = "pg-row-cdc"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "pgwire-replication",
- "postgres",
- "serde_json",
- "tokio",
- "tokio-postgres",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "pgwire-replication"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -648,6 +674,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "producer"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "cdc-telemetry",
+ "postgres",
+ "tracing",
 ]
 
 [[package]]
@@ -845,6 +881,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sink-postgres"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "cdc-core",
+ "serde_json",
+ "tokio",
+ "tokio-postgres",
+ "tracing",
+]
+
+[[package]]
 name = "siphasher"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -870,6 +918,18 @@ checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
 dependencies = [
  "libc",
  "windows-sys",
+]
+
+[[package]]
+name = "source-postgres"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "cdc-core",
+ "pgwire-replication",
+ "tokio",
+ "tokio-postgres",
+ "tracing",
 ]
 
 [[package]]

@@ -1,12 +1,10 @@
 //! v0.1 collection mode, kept as the baseline: peek with a SQL function, store, then advance the slot.
-use crate::{
-    event, lsn,
-    pgoutput::{Change, Decoder, Lsn},
-    CrashAt,
-};
 use anyhow::{bail, ensure, Context, Result};
+use cdc_core::{lsn, Change, CrashAt, Lsn};
 use postgres::Client;
 use serde_json::Value;
+use sink_postgres::event;
+use source_postgres::pgoutput::Decoder;
 use std::{thread, time::Duration};
 use tracing::{debug, info, trace, warn};
 

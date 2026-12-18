@@ -1,0 +1,164 @@
+//! Sink Actor: owns the sink and decides when it commits.
+//!
+//! Mailbox: the bounded `Change` channel. Sends: `Durable` on a watch channel, after each
+//! commit of the sink. It gives every row its key `(commit_lsn, index)` and commits only
+//! between two source transactions.
+use anyhow::{ensure, Context, Result};
+use cdc_core::{lsn, Change, Durable, Lsn, RowEvent, Sink};
+use std::time::Duration;
+use tokio::{
+    sync::{mpsc, watch},
+    time::Instant,
+};
+use tracing::debug;
+
+/// A batch is committed at a source transaction boundary once it holds this many rows,
+const BATCH_ROWS: usize = 1000;
+/// or has been open this long, or the mailbox is empty.
+const BATCH_AGE: Duration = Duration::from_millis(50);
+
+/// The source transaction being received.
+struct Current {
+    xid: u32,
+    commit_lsn: Lsn,
+    rows: u32,
+}
+
+struct SinkActor<K> {
+    sink: K,
+    durable: watch::Sender<Durable>,
+    current: Option<Current>,
+    /// Position the next commit will record.
+    pending: Option<Lsn>,
+    /// When the first row of the open batch arrived.
+    since: Option<Instant>,
+    /// Rows written since the last commit.
+    rows: usize,
+    /// Source transactions completed since the last commit.
+    transactions: usize,
+}
+
+impl<K: Sink> SinkActor<K> {
+    /// Commits the open batch and reports the new position.
+    async fn close(&mut self) -> Result<()> {
+        let Some(end) = self.pending.take() else {
+            return Ok(());
+        };
+        let with_events = self.rows > 0;
+        self.sink.commit(end).await?;
+        debug!(
+            checkpoint = %lsn(end),
+            rows = self.rows,
+            transactions = self.transactions,
+            "sink transaction committed"
+        );
+        self.since = None;
+        self.rows = 0;
+        self.transactions = 0;
+        // A closed watch means the Receiver Actor is gone; the Supervisor handles that.
+        let _ = self.durable.send(Durable {
+            lsn: end,
+            with_events,
+        });
+        Ok(())
+    }
+
+    async fn handle(&mut self, change: Change, mailbox_empty: bool) -> Result<()> {
+        match change {
+            Change::Begin { xid, final_lsn } => {
+                ensure!(self.current.is_none(), "BEGIN inside a transaction");
+                self.current = Some(Current {
+                    xid,
+                    commit_lsn: final_lsn,
+                    rows: 0,
+                });
+            }
+            Change::Row {
+                relation,
+                op,
+                before,
+                after,
+            } => {
+                let current = self.current.as_mut().context("row outside transaction")?;
+                let event = RowEvent {
+                    commit_lsn: current.commit_lsn,
+                    index: current.rows,
+                    xid: current.xid,
+                    relation,
+                    op,
+                    before,
+                    after,
+                };
+                current.rows += 1;
+                self.sink.write(event).await?;
+                self.rows += 1;
+                self.since.get_or_insert_with(Instant::now);
+            }
+            Change::Commit {
+                commit_lsn,
+                end_lsn,
+            } => {
+                let current = self.current.take().context("COMMIT without BEGIN")?;
+                ensure!(
+                    current.commit_lsn == commit_lsn,
+                    "COMMIT at {} does not match BEGIN at {}",
+                    lsn(commit_lsn),
+                    lsn(current.commit_lsn)
+                );
+                self.transactions += 1;
+                self.pending = Some(end_lsn);
+                let aged = self.since.is_some_and(|t| t.elapsed() >= BATCH_AGE);
+                if mailbox_empty || aged || self.rows >= BATCH_ROWS {
+                    self.close().await?;
+                }
+            }
+            Change::Idle { wal_end } => {
+                ensure!(self.current.is_none(), "idle marker inside a transaction");
+                debug!(wal_end = %lsn(wal_end), "idle advance");
+                // Never move the position backwards within a batch.
+                self.pending = Some(self.pending.map_or(wal_end, |p| p.max(wal_end)));
+                self.close().await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Runs until the mailbox is closed. Then commits what ended at a transaction boundary, or
+/// discards the batch if a source transaction is unfinished; that part is received again on
+/// the next start.
+pub async fn run<K: Sink>(
+    sink: K,
+    mut mailbox: mpsc::Receiver<Change>,
+    durable: watch::Sender<Durable>,
+) -> Result<()> {
+    let mut me = SinkActor {
+        sink,
+        durable,
+        current: None,
+        pending: None,
+        since: None,
+        rows: 0,
+        transactions: 0,
+    };
+
+    while let Some(change) = mailbox.recv().await {
+        let empty = mailbox.is_empty();
+        me.handle(change, empty).await?;
+    }
+
+    if me.current.is_some() {
+        // The rows of the unfinished source transaction share the batch with completed
+        // ones, so the whole batch goes.
+        me.sink.discard().await?;
+        debug!("mailbox closed inside a transaction; batch discarded");
+    } else {
+        me.close().await?;
+    }
+    let SinkActor { sink, durable, .. } = me;
+    sink.close().await?;
+    // The Receiver Actor waits for this watch to close before it closes the source.
+    drop(durable);
+    debug!("sink stopped");
+    Ok(())
+}

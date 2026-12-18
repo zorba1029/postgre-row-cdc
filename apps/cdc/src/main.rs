@@ -1,15 +1,81 @@
+mod connector;
+mod polling;
+mod tap;
+
+use anyhow::ensure;
 use anyhow::{bail, Context, Result};
-use pg_row_cdc::{connect, lock, logging, polling, streaming, supervisor, CrashAt};
-use postgres::Client;
-use std::{env, process::ExitCode};
+use cdc_core::CrashAt;
+use cdc_engine::supervisor;
+use cdc_telemetry as logging;
+use postgres::{Client, NoTls};
+use std::{
+    env,
+    process::ExitCode,
+    time::{SystemTime, UNIX_EPOCH},
+};
 use tracing::{error, info};
 
-const USAGE: &str = "consumer setup | inspect
-consumer tap [--once]      print the replication stream, store nothing
-consumer [--mode polling|streaming] [--once] [--crash-at before-sink|mid-sink|after-sink|after-feedback]";
+const USAGE: &str = "cdc setup | inspect
+cdc tap [--once]      print the replication stream, store nothing
+cdc [--mode polling|streaming] [--once] [--crash-at before-sink|mid-sink|after-sink|after-feedback]";
+
+pub fn database_url() -> String {
+    env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgresql://postgres:local_only@127.0.0.1:55432/row_lab".into())
+}
+
+fn connect() -> Result<Client, postgres::Error> {
+    Client::connect(&database_url(), NoTls)
+}
+
+/// One consumer per slot: every mode shares the slot and the sink tables.
+/// The lock lives as long as this connection.
+fn lock(db: &mut Client) -> Result<()> {
+    ensure!(
+        db.query_one("SELECT pg_try_advisory_lock(7042219)", &[])?
+            .get::<_, bool>(0),
+        "consumer already running"
+    );
+    Ok(())
+}
+
+/// Ctrl+C or SIGTERM.
+async fn stop_requested() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+/// The streaming pipeline. Its connector holds the advisory lock on its own connection.
+fn stream(once: bool, crash_at: Option<CrashAt>) -> Result<()> {
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let mut connector = connector::PgConnector::new(database_url(), crash_at);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(supervisor::run(
+            &mut connector,
+            once,
+            seed,
+            stop_requested(),
+        ))
+}
 
 fn setup(db: &mut Client) -> Result<()> {
-    db.batch_execute(include_str!("../sql/schema.sql"))?;
+    db.batch_execute(include_str!("../../../sql/source.sql"))?;
+    db.batch_execute(include_str!("../../../sql/sink.sql"))?;
     if db
         .query_opt(
             "SELECT 1 FROM pg_replication_slots WHERE slot_name='row_lab_slot'",
@@ -65,7 +131,10 @@ fn parse(args: &[String]) -> Result<Options> {
                     _ => bail!("--mode takes polling | streaming"),
                 }
             }
-            "--crash-at" => options.crash_at = Some(args.next().context(USAGE)?.parse()?),
+            "--crash-at" => {
+                let point = args.next().context(USAGE)?;
+                options.crash_at = Some(point.parse().map_err(anyhow::Error::msg)?)
+            }
             // v0.1 spelling, still used by smoke.sh
             "--crash-after-sink" => options.crash_at = Some(CrashAt::AfterSink),
             _ => bail!(USAGE),
@@ -97,25 +166,23 @@ fn command(args: &[String]) -> Result<Command> {
 }
 
 fn execute(command: Command) -> Result<()> {
-    let mut db = connect()?;
     match command {
         Command::Setup => {
-            setup(&mut db)?;
+            setup(&mut connect()?)?;
             info!("setup done: schema, publication and replication slot exist");
             Ok(())
         }
-        Command::Inspect => inspect(&mut db),
+        Command::Inspect => inspect(&mut connect()?),
         Command::Tap { once } => {
+            let mut db = connect()?;
             lock(&mut db)?;
-            streaming::tap(&mut db, once)
+            tap::run(&mut db, once)
         }
+        Command::Run(options) if options.streaming => stream(options.once, options.crash_at),
         Command::Run(options) => {
+            let mut db = connect()?;
             lock(&mut db)?;
-            if options.streaming {
-                supervisor::run(&mut db, options.once, options.crash_at)
-            } else {
-                polling::run(&mut db, options.once, options.crash_at)
-            }
+            polling::run(&mut db, options.once, options.crash_at)
         }
     }
 }

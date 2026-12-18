@@ -1,7 +1,7 @@
 //! Turns decoded rows into the stored JSON event. Kept apart from the decoder so that the
 //! stored format and the list of supported tables can change without touching the protocol code.
-use crate::pgoutput::{Cell, Op, Relation, Tuple};
 use anyhow::{ensure, Context, Result};
+use cdc_core::{Cell, Op, Relation, Tuple};
 use serde_json::{json, Map, Value};
 
 /// v0.2 handles one table with full replica identity; anything else stops the consumer.
@@ -60,7 +60,11 @@ pub fn to_json(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pgoutput::{testing::text, Column};
+    use cdc_core::Column;
+
+    fn text(s: &str) -> Cell {
+        Cell::Text(s.into())
+    }
 
     fn relation(schema: &str, name: &str, identity: u8) -> Relation {
         let column = |name: &str| Column {

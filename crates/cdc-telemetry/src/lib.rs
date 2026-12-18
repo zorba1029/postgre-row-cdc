@@ -2,7 +2,7 @@
 //! command returns (`producer create` prints an id, `consumer inspect` prints stored events).
 //!
 //! `RUST_LOG` selects what is shown, e.g. `RUST_LOG=debug`, `RUST_LOG=warn` or
-//! `RUST_LOG=info,pg_row_cdc::sink=trace`. Without it the level is `info`.
+//! `RUST_LOG=info,sink_postgres=trace`. Without it the level is `info`.
 use std::io::{stderr, IsTerminal};
 use tracing::Level;
 use tracing_subscriber::{fmt::time::ChronoLocal, EnvFilter};

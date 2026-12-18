@@ -1,0 +1,55 @@
+Restructure into a workspace; put the pipeline on interfaces
+
+Phase 3, steps 2 and 3 (notes/v0.3-spec.md). The behaviour is the same;
+the binary `consumer` is now `cdc`.
+
+Step 2: workspace
+- Root Cargo.toml is a workspace (version 0.3.0) with one place for
+  dependency versions.
+- crates/cdc-core       shared types, std only
+  crates/cdc-engine     Receiver Actor, Sink Actor, Supervisor
+  crates/source-postgres  replication stream, pgoutput decoder
+  crates/sink-postgres  PostgreSQL sink, JSON event
+  crates/cdc-telemetry  logging setup
+  apps/cdc              CLI, polling mode, tap
+  apps/producer         load generator
+- sql/schema.sql is split into sql/source.sql and sql/sink.sql; `setup`
+  runs both.
+- scripts/check-deps.sh, run by `make check`, checks the dependency
+  rules. CI runs on pushes to v0.* branches.
+
+Step 3: interfaces
+- cdc-core: Source, Sink and Connector traits, the types they exchange,
+  and an Error that says whether starting again can help.
+- cdc-engine depends on cdc-core, anyhow, tokio and tracing only. The
+  actors and the Supervisor are generic over the traits. Structs and
+  files of actors carry Actor in their names (ReceiverActor, SinkActor).
+- source-postgres: PgSource implements Source; it classifies its errors
+  by SQLSTATE and offers the queries of the start check.
+- sink-postgres: PgSink implements Sink (multi-row INSERT, checkpoint,
+  the `event` and `stored` log lines).
+- apps/cdc: PgConnector puts both together, holds the advisory lock on
+  its own connection, and main.rs owns the runtime and the stop signal.
+- Moved responsibilities: the Sink Actor assigns the event key and
+  decides when to commit; the Supervisor is an async function and takes
+  a seed for the backoff jitter instead of reading the clock.
+
+Changed for the user
+- Log module names are crate names now (cdc, cdc_engine,
+  source_postgres, sink_postgres); RUST_LOG=pg_row_cdc=... no longer
+  matches. README has the new table.
+- An unsupported table is rejected when its row is stored, not when it
+  is received; the consumer still stops with a fatal error.
+
+Checked
+- make check: 25 unit tests, dependency rules.
+- sh scripts/verify.sh, 1,000,000 rows: conditions 2-9 pass after
+  step 2 and after step 3.
+- Throughput, three runs each, release build: previous commit
+  0.29-0.31 s and 2.11-2.20 s, this change 0.30-0.32 s and 2.08-2.20 s
+  (20,000 single-row transactions; one transaction of 200,000 rows).
+
+Notes: notes/dev-log-v0.3.md (steps 2 and 3), notes/v0.3-spec.md
+(decisions settled, interfaces as implemented).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>

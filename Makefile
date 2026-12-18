@@ -6,18 +6,19 @@ ROUNDS ?= 12
 
 # Needs no database.
 check:
-	cargo fmt --check
-	cargo clippy --locked --all-targets -- -D warnings
-	cargo test --locked
+	cargo fmt --all --check
+	cargo clippy --locked --workspace --all-targets -- -D warnings
+	cargo test --locked --workspace
+	sh scripts/check-deps.sh
 
 build:
-	cargo build --locked --bins
+	cargo build --locked --workspace --bins
 
 up:
 	docker compose up -d --wait
 
 # MODE=streaming (default) or MODE=polling, e.g. `make smoke MODE=polling`.
-# The two scripts below write to the lab database; stop any running consumer and producer first.
+# The two scripts below write to the lab database; stop any running cdc and producer first.
 smoke: build up
 	MODE=$(MODE) sh scripts/smoke.sh
 
@@ -32,7 +33,7 @@ verify: build
 # Polling against streaming with release binaries, in a throw-away container on port 55434.
 # Results of the last recorded run: notes/measurement.md.
 bench:
-	cargo build --release --locked --bins
+	cargo build --release --locked --workspace --bins
 	sh scripts/bench.sh
 
 down:

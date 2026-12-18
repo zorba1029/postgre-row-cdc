@@ -39,10 +39,10 @@ pg_start() {
     if q "SELECT 1" >/dev/null 2>&1; then sleep 1; q "SELECT 1" >/dev/null 2>&1 && break; fi
     sleep 1
   done
-  "$bin/consumer" setup
+  "$bin/cdc" setup
 }
 consumer_start() { # mode
-  "$bin/consumer" --mode "$1" >/dev/null 2>&1 &
+  "$bin/cdc" --mode "$1" >/dev/null 2>&1 &
   cp=$!
 }
 consumer_stop() {

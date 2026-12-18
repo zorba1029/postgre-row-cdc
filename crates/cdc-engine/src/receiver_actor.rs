@@ -1,0 +1,184 @@
+//! Receiver Actor: owns the source, the receive position and the idle-marker rule.
+//!
+//! Mailbox: `Durable` from the Sink Actor (watch) and the stop signal. Sends: `Change` on the
+//! bounded channel. The only position it ever reports to the source is the sink's durable one.
+use anyhow::Result;
+use cdc_core::{lsn, Change, Durable, Lsn, Source, SourceEvent};
+use std::time::Duration;
+use tokio::{
+    sync::{mpsc, watch},
+    time::Instant,
+};
+use tracing::debug;
+
+/// An idle marker costs the sink one commit, so they are spaced out.
+const IDLE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// The Sink Actor ended first; its own result says why.
+#[derive(Debug)]
+pub struct PeerStopped;
+
+impl std::fmt::Display for PeerStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("sink stopped")
+    }
+}
+
+impl std::error::Error for PeerStopped {}
+
+/// Whether a keepalive at `wal_end` should become an idle marker. Only outside a transaction
+/// and only when the server is past everything already forwarded: then every transaction
+/// that committed before `wal_end` is already in the channel, ahead of the marker.
+fn idle_due(in_txn: bool, wal_end: Lsn, position: Lsn, since_last: Option<Duration>) -> bool {
+    !in_txn && wal_end > position && since_last.is_none_or(|d| d >= IDLE_INTERVAL)
+}
+
+struct ReceiverActor<S> {
+    source: S,
+    changes: mpsc::Sender<Change>,
+    durable: watch::Receiver<Durable>,
+    stop: watch::Receiver<bool>,
+    /// End of the last transaction or idle marker forwarded to the Sink Actor.
+    position: Lsn,
+    /// A `Begin` was forwarded and its `Commit` has not arrived yet.
+    in_transaction: bool,
+    last_idle: Option<Instant>,
+}
+
+impl<S: Source> ReceiverActor<S> {
+    fn report(&mut self) {
+        let durable = *self.durable.borrow_and_update();
+        self.source.report(durable);
+    }
+
+    /// Waits for room in the Sink Actor's mailbox. Durable positions keep flowing to the
+    /// source meanwhile. Returns `false` if a stop was requested first; the change is then
+    /// dropped and the Sink Actor discards the transaction it belongs to.
+    async fn send(&mut self, change: Change) -> Result<bool> {
+        // A permit borrows the sender; a clone keeps `self` free for `report`.
+        let changes = self.changes.clone();
+        loop {
+            tokio::select! {
+                permit = changes.reserve() => {
+                    permit.map_err(|_| PeerStopped)?.send(change);
+                    return Ok(true);
+                }
+                changed = self.durable.changed() => {
+                    changed.map_err(|_| PeerStopped)?;
+                    self.report();
+                }
+                _ = self.stop.changed() => return Ok(false),
+            }
+        }
+    }
+
+    fn idle(&mut self, wal_end: Lsn) -> Option<Change> {
+        let since_last = self.last_idle.map(|t| t.elapsed());
+        if !idle_due(self.in_transaction, wal_end, self.position, since_last) {
+            return None;
+        }
+        self.position = wal_end;
+        self.last_idle = Some(Instant::now());
+        debug!(wal_end = %lsn(wal_end), "idle marker");
+        Some(Change::Idle { wal_end })
+    }
+
+    fn track(&mut self, change: &Change) {
+        match change {
+            Change::Begin { .. } => self.in_transaction = true,
+            Change::Commit { end_lsn, .. } => {
+                self.in_transaction = false;
+                self.position = *end_lsn;
+            }
+            Change::Row { .. } | Change::Idle { .. } => {}
+        }
+    }
+}
+
+/// Runs until `stop` is signalled, the stream ends or, with `until`, until the server reports
+/// that it has sent everything up to that position. Then closes the Sink Actor's mailbox,
+/// waits for it to finish, and closes the source with the last durable position.
+pub async fn run<S: Source>(
+    source: S,
+    changes: mpsc::Sender<Change>,
+    durable: watch::Receiver<Durable>,
+    stop: watch::Receiver<bool>,
+    start: Lsn,
+    until: Option<Lsn>,
+) -> Result<()> {
+    let mut me = ReceiverActor {
+        source,
+        changes,
+        durable,
+        stop,
+        position: start,
+        in_transaction: false,
+        last_idle: None,
+    };
+
+    loop {
+        tokio::select! {
+            received = me.source.next() => {
+                let Some(received) = received? else {
+                    break;
+                };
+                match received {
+                    SourceEvent::Change(change) => {
+                        me.track(&change);
+                        if !me.send(change).await? {
+                            break;
+                        }
+                    }
+                    SourceEvent::KeepAlive { wal_end } => {
+                        if let Some(marker) = me.idle(wal_end) {
+                            if !me.send(marker).await? {
+                                break;
+                            }
+                        }
+                        if until.is_some_and(|until| wal_end >= until) && !me.in_transaction {
+                            debug!(wal_end = %lsn(wal_end), "target reached");
+                            break;
+                        }
+                    }
+                }
+            }
+            changed = me.durable.changed() => {
+                changed.map_err(|_| PeerStopped)?;
+                me.report();
+            }
+            _ = me.stop.changed() => {
+                debug!("stop requested");
+                break;
+            }
+        }
+    }
+
+    // Closing the mailbox lets the Sink Actor store what it has and stop.
+    let ReceiverActor {
+        source,
+        changes,
+        mut durable,
+        ..
+    } = me;
+    drop(changes);
+    while durable.changed().await.is_ok() {}
+    let last = *durable.borrow();
+    source.close(last).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_marker_rules() {
+        let long_ago = Some(IDLE_INTERVAL);
+        assert!(idle_due(false, 200, 100, None));
+        assert!(idle_due(false, 200, 100, long_ago));
+        // inside a transaction, nothing new on the server, or too soon after the last marker
+        assert!(!idle_due(true, 200, 100, None));
+        assert!(!idle_due(false, 100, 100, None));
+        assert!(!idle_due(false, 200, 100, Some(Duration::from_secs(9))));
+    }
+}

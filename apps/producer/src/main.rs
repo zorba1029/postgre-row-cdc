@@ -9,9 +9,16 @@ pub fn create_order(db: &mut Client, customer: &str, cents: i64) -> Result<i64, 
 }
 
 use anyhow::{bail, ensure, Result};
-use pg_row_cdc::{connect, logging};
+use cdc_telemetry as logging;
+use postgres::NoTls;
 use std::{env, process::ExitCode, thread::sleep, time::Duration};
 use tracing::{error, info};
+
+fn connect() -> Result<Client, postgres::Error> {
+    let url = env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgresql://postgres:local_only@127.0.0.1:55432/row_lab".into());
+    Client::connect(&url, NoTls)
+}
 
 fn demo(db: &mut Client, delay: Duration) -> Result<()> {
     loop {

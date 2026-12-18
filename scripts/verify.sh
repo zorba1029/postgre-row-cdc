@@ -36,7 +36,7 @@ pg_start() {
   docker run -d --rm --name $C -p 127.0.0.1:55433:5432 -e POSTGRES_PASSWORD=local_only \
     -e POSTGRES_DB=row_lab postgres:17-alpine postgres -c wal_level=logical "$@" >/dev/null
   pg_wait
-  "$bin/consumer" setup
+  "$bin/cdc" setup
   q "CREATE TABLE other(x int)"
 }
 pg_wait() {
@@ -49,7 +49,7 @@ pg_wait() {
 consumer_start() { # name [args]
   name=$1
   shift
-  "$bin/consumer" "$@" >"$logs/$name" 2>&1 &
+  "$bin/cdc" "$@" >"$logs/$name" 2>&1 &
   cp=$!
   pids="$pids $cp"
 }
@@ -142,7 +142,7 @@ c3() { # no loss, duplicate or reordering whatever the moment of death
         wait "$cp" 2>/dev/null || :
       else
         rc=0
-        "$bin/consumer" --crash-at "$point" >"$logs/crash$i" 2>&1 || rc=$?
+        "$bin/cdc" --crash-at "$point" >"$logs/crash$i" 2>&1 || rc=$?
         [ "$rc" = 86 ] || fail "3 --crash-at $point exited with $rc"
       fi
       q "INSERT INTO orders(customer,total_cents) SELECT 'burst$i', g FROM generate_series(1,200) g"
@@ -150,7 +150,7 @@ c3() { # no loss, duplicate or reordering whatever the moment of death
   done
   kill "$load1" "$load2"
   wait "$load1" "$load2" 2>/dev/null || :
-  "$bin/consumer" --once >"$logs/final" 2>&1 || fail "3 final run failed"
+  "$bin/cdc" --once >"$logs/final" 2>&1 || fail "3 final run failed"
   state_ok || fail "3 state differs after $ROUNDS crashes"
   flush_is_checkpoint || fail "3 slot and checkpoint differ"
   pass "3 crash safety: $ROUNDS crashes under load, $(events) events, state identical"
@@ -159,7 +159,7 @@ c3() { # no loss, duplicate or reordering whatever the moment of death
 c9() { # one large transaction does not grow memory
   n=$(events)
   q "INSERT INTO orders(customer,total_cents) SELECT 'big', g FROM generate_series(1,$BIG_ROWS) g"
-  RUST_LOG=warn "$bin/consumer" --once >"$logs/big" 2>&1 & # a million event lines are not written
+  RUST_LOG=warn "$bin/cdc" --once >"$logs/big" 2>&1 & # a million event lines are not written
   cp=$!
   pids="$pids $cp"
   max=0
@@ -180,7 +180,7 @@ c8() { # refuses to start when the slot is ahead of the checkpoint
   "$bin/producer" create skipped 1 >/dev/null
   q "SELECT pg_replication_slot_advance('row_lab_slot', pg_current_wal_lsn())" >/dev/null
   rc=0
-  "$bin/consumer" --once >"$logs/ahead" 2>&1 || rc=$?
+  "$bin/cdc" --once >"$logs/ahead" 2>&1 || rc=$?
   [ "$rc" != 0 ] && [ "$rc" != 86 ] || fail "8 started although the slot is ahead"
   grep -q "ahead of the sink checkpoint" "$logs/ahead" || fail "8 wrong message"
   [ "$(restarts ahead)" = 0 ] || fail "8 retried"
@@ -210,7 +210,7 @@ c7() { # an invalidated slot ends the process instead of a retry loop
   [ "$rc" != 0 ] || fail "7 exit code 0"
   grep -q "invalidated" "$logs/lost" || fail "7 wrong message"
   rc=0
-  "$bin/consumer" --once >"$logs/lost2" 2>&1 || rc=$?
+  "$bin/cdc" --once >"$logs/lost2" 2>&1 || rc=$?
   [ "$rc" != 0 ] && grep -q "invalidated" "$logs/lost2" || fail "7 restart was not refused"
   pass "7 slot invalidation: running consumer exited with $rc, restart refused"
 }
