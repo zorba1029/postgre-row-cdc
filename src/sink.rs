@@ -2,13 +2,15 @@
 //!
 //! Mailbox: the bounded `Change` channel. Sends: `Durable` on a watch channel, after each
 //! committed sink transaction. Events and checkpoint are stored in one transaction, so the
-//! checkpoint never points past what is stored.
+//! checkpoint never points past what is stored. Rows are sent in multi-row INSERTs: one
+//! round trip per row limited the Sink to about 10,000 rows/s (notes/measurement.md).
 use crate::{
     event, lsn, now_ms,
     pgoutput::{Change, Lsn},
     CrashAt, SLOT,
 };
 use anyhow::{bail, ensure, Context, Result};
+use serde_json::Value;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tokio_postgres::{Client, NoTls, Statement};
@@ -17,6 +19,8 @@ use tokio_postgres::{Client, NoTls, Statement};
 const BATCH_ROWS: usize = 1000;
 /// or has been open this long, or the mailbox is empty.
 const BATCH_AGE: Duration = Duration::from_millis(50);
+/// Rows held in memory before they are sent as one INSERT.
+const INSERT_ROWS: usize = 500;
 
 /// What the Sink has made durable. Every change at or before `lsn` is stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,7 +35,16 @@ struct Source {
     xid: u32,
     commit_lsn: Lsn,
     events: usize,
-    inserted: u64,
+    inserted: i64,
+}
+
+/// Rows received but not yet sent, one column per vector as the INSERT takes them.
+#[derive(Default)]
+struct Buffer {
+    commit_lsn: Vec<String>,
+    index: Vec<i32>,
+    xid: Vec<i64>,
+    event: Vec<Value>,
 }
 
 struct Sink {
@@ -46,8 +59,13 @@ struct Sink {
     done: Vec<Source>,
     /// Checkpoint the open sink transaction will store.
     pending: Option<Lsn>,
-    opened: Option<Instant>,
+    /// When the first row of the open batch arrived.
+    since: Option<Instant>,
+    /// The sink transaction has been started on the server.
+    begun: bool,
+    /// Rows received for the open sink transaction, sent or not.
     rows: usize,
+    buffer: Buffer,
 }
 
 impl Sink {
@@ -58,9 +76,42 @@ impl Sink {
     }
 
     async fn open(&mut self) -> Result<()> {
-        if self.opened.is_none() {
+        if !self.begun {
             self.db.batch_execute("BEGIN").await?;
-            self.opened = Some(Instant::now());
+            self.begun = true;
+        }
+        Ok(())
+    }
+
+    /// Sends the buffered rows and credits each source transaction with what was new.
+    async fn flush(&mut self) -> Result<()> {
+        if self.buffer.event.is_empty() {
+            return Ok(());
+        }
+        self.open().await?;
+        let b = std::mem::take(&mut self.buffer);
+        let stored = self
+            .db
+            .query(&self.insert, &[&b.commit_lsn, &b.index, &b.xid, &b.event])
+            .await?;
+        for row in stored {
+            let (at, count): (i64, i64) = (row.try_get(0)?, row.try_get(1)?);
+            let source = self
+                .done
+                .iter_mut()
+                .chain(self.current.as_mut())
+                .find(|s| i64::try_from(s.commit_lsn).is_ok_and(|l| l == at))
+                .context("stored a row of an unknown transaction")?;
+            source.inserted += count;
+        }
+        let now = now_ms();
+        for ((pos, index), json) in b.commit_lsn.iter().zip(&b.index).zip(&b.event) {
+            println!(
+                "{now} consumer {} commit={pos} #{index} before={} after={}",
+                json["op"].as_str().unwrap_or("?"),
+                json["before"],
+                json["after"]
+            );
         }
         Ok(())
     }
@@ -71,6 +122,7 @@ impl Sink {
             return Ok(());
         };
         let with_events = self.rows > 0;
+        self.flush().await?;
         self.open().await?;
         self.db
             .execute(&self.checkpoint, &[&SLOT, &lsn(end)])
@@ -79,7 +131,8 @@ impl Sink {
             self.crash(CrashAt::MidSink);
         }
         self.db.batch_execute("COMMIT").await?;
-        self.opened = None;
+        self.begun = false;
+        self.since = None;
         self.rows = 0;
         for source in self.done.drain(..) {
             println!(
@@ -119,23 +172,17 @@ impl Sink {
             } => {
                 let json = event::to_json(&relation, op, before.as_ref(), after.as_ref())?;
                 self.crash(CrashAt::BeforeSink);
-                self.open().await?;
                 let source = self.current.as_mut().context("row outside transaction")?;
-                let pos = lsn(source.commit_lsn);
-                let index = i32::try_from(source.events)?;
-                source.inserted += self
-                    .db
-                    .execute(&self.insert, &[&pos, &index, &i64::from(source.xid), &json])
-                    .await?;
-                println!(
-                    "{} consumer {} commit={pos} #{index} before={} after={}",
-                    now_ms(),
-                    json["op"].as_str().unwrap_or("?"),
-                    json["before"],
-                    json["after"]
-                );
+                self.buffer.commit_lsn.push(lsn(source.commit_lsn));
+                self.buffer.index.push(i32::try_from(source.events)?);
+                self.buffer.xid.push(i64::from(source.xid));
+                self.buffer.event.push(json);
                 source.events += 1;
                 self.rows += 1;
+                self.since.get_or_insert_with(Instant::now);
+                if self.buffer.event.len() >= INSERT_ROWS {
+                    self.flush().await?;
+                }
             }
             Change::Commit {
                 commit_lsn,
@@ -150,7 +197,7 @@ impl Sink {
                 );
                 self.done.push(source);
                 self.pending = Some(end_lsn);
-                let aged = self.opened.is_some_and(|t| t.elapsed() >= BATCH_AGE);
+                let aged = self.since.is_some_and(|t| t.elapsed() >= BATCH_AGE);
                 if mailbox_empty || aged || self.rows >= BATCH_ROWS {
                     self.close().await?;
                 }
@@ -180,8 +227,11 @@ pub async fn run(
     let connection = tokio::spawn(connection);
     let insert = db
         .prepare(
-            "INSERT INTO public.row_events(commit_lsn,event_index,xid,event)
- VALUES ($1::text::pg_lsn,$2,$3,$4) ON CONFLICT (commit_lsn,event_index) DO NOTHING",
+            "WITH stored AS (
+ INSERT INTO public.row_events(commit_lsn,event_index,xid,event)
+ SELECT * FROM unnest($1::text[]::pg_lsn[],$2::int4[],$3::int8[],$4::jsonb[])
+ ON CONFLICT (commit_lsn,event_index) DO NOTHING RETURNING commit_lsn)
+ SELECT (commit_lsn - '0/0')::int8, count(*) FROM stored GROUP BY 1",
         )
         .await?;
     let checkpoint = db
@@ -199,8 +249,10 @@ pub async fn run(
         current: None,
         done: vec![],
         pending: None,
-        opened: None,
+        since: None,
+        begun: false,
         rows: 0,
+        buffer: Buffer::default(),
     };
 
     while let Some(change) = mailbox.recv().await {
@@ -211,7 +263,9 @@ pub async fn run(
     if sink.current.is_some() {
         // The rows of the unfinished source transaction share the sink transaction with
         // completed ones, so the whole sink transaction goes.
-        sink.db.batch_execute("ROLLBACK").await?;
+        if sink.begun {
+            sink.db.batch_execute("ROLLBACK").await?;
+        }
     } else {
         sink.close().await?;
     }

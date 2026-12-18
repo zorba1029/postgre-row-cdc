@@ -1,6 +1,8 @@
-.PHONY: check build up smoke live verify down
+.PHONY: check build up smoke live verify bench down
 
 MODE ?= streaming
+BIG_ROWS ?= 1000000
+ROUNDS ?= 12
 
 # Needs no database.
 check:
@@ -25,7 +27,13 @@ live: build up
 # Completion conditions 2-9 of notes/v0.2-spec.md, in a throw-away container on port 55433.
 # The lab database is not used. BIG_ROWS and ROUNDS shorten or lengthen the run.
 verify: build
-	sh verify.sh
+	BIG_ROWS=$(BIG_ROWS) ROUNDS=$(ROUNDS) sh verify.sh
+
+# Polling against streaming with release binaries, in a throw-away container on port 55434.
+# Results of the last recorded run: notes/measurement.md.
+bench:
+	cargo build --release --locked --bins
+	sh bench.sh
 
 down:
 	docker compose stop

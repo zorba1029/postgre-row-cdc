@@ -2,6 +2,7 @@
 name = "pg-row-cdc"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.88"
 
 [dependencies]
 postgres = {version="0.19", features=["with-serde_json-1"]}
