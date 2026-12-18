@@ -4,10 +4,11 @@ mod tap;
 
 use anyhow::ensure;
 use anyhow::{bail, Context, Result};
-use cdc_core::CrashAt;
+use cdc_core::{NoProbe, Point, Probe};
 use cdc_engine::supervisor;
 use cdc_telemetry as logging;
 use postgres::{Client, NoTls};
+use std::sync::Arc;
 use std::{
     env,
     process::ExitCode,
@@ -56,12 +57,28 @@ async fn stop_requested() {
 }
 
 /// The streaming pipeline. Its connector holds the advisory lock on its own connection.
-fn stream(once: bool, crash_at: Option<CrashAt>) -> Result<()> {
+/// `--crash-at`: ends the process with code 86 at one point, to test replay.
+struct CrashProbe(Point);
+
+impl Probe for CrashProbe {
+    fn reached(&self, point: Point) {
+        if point == self.0 {
+            tracing::warn!(?point, "crash injected; exiting with code 86");
+            std::process::exit(86)
+        }
+    }
+}
+
+fn stream(once: bool, crash_at: Option<Point>) -> Result<()> {
     let seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as u64;
-    let mut connector = connector::PgConnector::new(database_url(), crash_at);
+    let probe: Arc<dyn Probe> = match crash_at {
+        Some(point) => Arc::new(CrashProbe(point)),
+        None => Arc::new(NoProbe),
+    };
+    let mut connector = connector::PgConnector::new(database_url(), probe);
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -111,7 +128,7 @@ fn inspect(db: &mut Client) -> Result<()> {
 struct Options {
     streaming: bool,
     once: bool,
-    crash_at: Option<CrashAt>,
+    crash_at: Option<Point>,
 }
 
 fn parse(args: &[String]) -> Result<Options> {
@@ -133,10 +150,14 @@ fn parse(args: &[String]) -> Result<Options> {
             }
             "--crash-at" => {
                 let point = args.next().context(USAGE)?;
-                options.crash_at = Some(point.parse().map_err(anyhow::Error::msg)?)
+                options.crash_at = Some(
+                    point
+                        .parse()
+                        .map_err(|e: String| anyhow::anyhow!("--crash-at takes {e}"))?,
+                )
             }
             // v0.1 spelling, still used by smoke.sh
-            "--crash-after-sink" => options.crash_at = Some(CrashAt::AfterSink),
+            "--crash-after-sink" => options.crash_at = Some(Point::AfterSink),
             _ => bail!(USAGE),
         }
     }
@@ -230,12 +251,12 @@ mod tests {
             Options {
                 streaming: false,
                 once: true,
-                crash_at: Some(CrashAt::MidSink)
+                crash_at: Some(Point::MidSink)
             }
         );
         assert_eq!(
             parse(&args("--once --crash-after-sink")).unwrap().crash_at,
-            Some(CrashAt::AfterSink)
+            Some(Point::AfterSink)
         );
     }
 

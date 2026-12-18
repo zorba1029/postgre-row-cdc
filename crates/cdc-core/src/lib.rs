@@ -85,10 +85,10 @@ pub fn parse_lsn(text: &str) -> Option<Lsn> {
     Some(u64::from(high) << 32 | u64::from(low))
 }
 
-/// Where `--crash-at` makes the consumer exit with code 86, to test replay.
-/// It only fires for a transaction that carried events.
+/// A named point on the way of a transaction that carried events, in the order they are
+/// passed. A [`Probe`] is told when one is reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CrashAt {
+pub enum Point {
     /// Events received, sink transaction not started.
     BeforeSink,
     /// Events and checkpoint written, sink transaction not committed.
@@ -99,7 +99,21 @@ pub enum CrashAt {
     AfterFeedback,
 }
 
-impl FromStr for CrashAt {
+/// Observes the points a source and a sink pass. Fault injection is an implementation of
+/// this; the source and the sink themselves never end the process.
+pub trait Probe: Send + Sync + 'static {
+    fn reached(&self, point: Point);
+}
+
+/// The probe of a normal run.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoProbe;
+
+impl Probe for NoProbe {
+    fn reached(&self, _: Point) {}
+}
+
+impl FromStr for Point {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, String> {
@@ -108,11 +122,7 @@ impl FromStr for CrashAt {
             "mid-sink" => Self::MidSink,
             "after-sink" => Self::AfterSink,
             "after-feedback" => Self::AfterFeedback,
-            _ => {
-                return Err(
-                    "--crash-at takes before-sink | mid-sink | after-sink | after-feedback".into(),
-                )
-            }
+            _ => return Err("before-sink | mid-sink | after-sink | after-feedback".into()),
         })
     }
 }
@@ -147,7 +157,7 @@ mod tests {
 
     #[test]
     fn parses_crash_points() {
-        assert_eq!("mid-sink".parse::<CrashAt>().unwrap(), CrashAt::MidSink);
-        assert!("later".parse::<CrashAt>().is_err());
+        assert_eq!("mid-sink".parse::<Point>().unwrap(), Point::MidSink);
+        assert!("later".parse::<Point>().is_err());
     }
 }

@@ -1,24 +1,25 @@
 //! Puts the PostgreSQL source and the PostgreSQL sink together. Both use the same database
 //! for now (notes/pg-row-dev-plan-spec.md, Phase 4 separates them).
-use cdc_core::{Connector, CrashAt, Error, Lsn, StartState};
+use cdc_core::{Connector, Error, Lsn, Probe, StartState};
 use sink_postgres::PgSink;
 use source_postgres::PgSource;
+use std::sync::Arc;
 use tokio_postgres::Client;
 use tracing::debug;
 
 pub struct PgConnector {
     url: String,
-    crash_at: Option<CrashAt>,
+    probe: Arc<dyn Probe>,
     /// SQL connection for the start check. It holds the advisory lock that allows one
     /// pipeline per slot; if it is lost, both are taken again before the next run.
     control: Option<Client>,
 }
 
 impl PgConnector {
-    pub fn new(url: String, crash_at: Option<CrashAt>) -> Self {
+    pub fn new(url: String, probe: Arc<dyn Probe>) -> Self {
         Self {
             url,
-            crash_at,
+            probe,
             control: None,
         }
     }
@@ -46,8 +47,8 @@ impl Connector for PgConnector {
     }
 
     async fn open(&mut self, start: Lsn) -> Result<(PgSource, PgSink), Error> {
-        let sink = PgSink::connect(&self.url, self.crash_at).await?;
-        let source = PgSource::connect(&self.url, start, self.crash_at).await?;
+        let sink = PgSink::connect(&self.url, self.probe.clone()).await?;
+        let source = PgSource::connect(&self.url, start, self.probe.clone()).await?;
         Ok((source, sink))
     }
 }

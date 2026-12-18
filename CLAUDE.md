@@ -12,7 +12,7 @@ The work follows written specs. Before changing structure or behaviour, read the
 - `notes/v0.3-spec.md` — the current phase (branch `v0.3-restructure`): workspace split, `Source`/`Sink`/`Connector` interfaces, deterministic simulation. Section 8 lists the steps; `notes/dev-log-v0.3.md` records each finished step with what was verified.
 - `notes/v0.2-spec.md` — the streaming design and the completion conditions 2–9 that `make verify` checks.
 
-The spec describes the target; parts of it do not exist yet (`Probe`, decoder property tests). Check the dev-log and the code for what is actually there, and do not document or call planned things as if they existed.
+The spec describes the target; parts of it do not exist yet (decoder property tests). Check the dev-log and the code for what is actually there, and do not document or call planned things as if they existed.
 
 ## Commands
 
@@ -42,7 +42,7 @@ Running by hand: `./target/debug/cdc setup`, then `./target/debug/cdc` (`--once`
 Cargo workspace (`crates/*`, `apps/*`); dependency versions live in the root `Cargo.toml`.
 
 ```
-cdc-core         shared types (Change, Relation, Lsn, CrashAt), the Source/Sink/Connector traits, Error
+cdc-core         shared types (Change, Relation, Lsn, Point), the Source/Sink/Connector/Probe traits, Error
 cdc-engine       Receiver Actor, Sink Actor, Supervisor            -> cdc-core, tokio, tracing
 source-postgres  replication connection, pgoutput Decoder, slot queries   -> cdc-core
 cdc-testkit      in-memory Source/Sink with faults, invariant checker, simulation (tests/simulation.rs)
@@ -73,7 +73,7 @@ Supervisor: opens Source and Sink through the Connector, runs both actors, resta
 - **Idle advance.** While the published table is quiet, keepalives become `Change::Idle` markers (at most one per 10 s) so the checkpoint and the slot still move.
 - **Supervision is one-for-all.** When one actor stops, the other is stopped and both restart from the checkpoint. Only errors the source or sink classified as transient (`cdc_core::Error::transient`: connection-level SQLSTATEs, I/O) are retried, with backoff 1 s … 30 s; everything else ends the process. Classification happens in `source-postgres` / `sink-postgres`, never in the engine.
 - **Start check.** The run is refused when the slot is missing, invalidated (`wal_status=lost`), or ahead of the sink checkpoint, because changes may have been lost. These are fatal by design; do not turn them into retries.
-- **Crash injection.** `--crash-at` exits with code 86 at a named point and only for a transaction that carried events. `smoke.sh` and `verify.sh` depend on the code and on replay afterwards.
+- **Crash injection.** The source and the sink tell a `Probe` when they pass a named `Point`, only for a transaction that carried events. `--crash-at` installs `CrashProbe` (`apps/cdc`), which exits with code 86 there; library crates never end the process (`check-deps.sh` checks it). `smoke.sh` and `verify.sh` depend on the code and on replay afterwards.
 
 ### Rules for `cdc-engine` (v0.3-spec 3.4)
 
@@ -85,7 +85,7 @@ Both binaries log through `tracing` to **stderr**; stdout carries only command r
 
 - `RUST_LOG` selects levels (default `info`). Targets are crate names: `cdc`, `cdc_engine`, `source_postgres`, `sink_postgres`. `RUST_LOG=debug` also shows the drivers' SQL.
 - `stream{run=N}` is the span of the N-th life of the two actors.
-- Scripts parse log lines: `live-test.sh` matches ` event op=DELETE ` and ` order op=INSERT id=`; `verify.sh` greps `restarting`, `invalidated`, and `ahead of the sink checkpoint`. Changing those messages, their fields or their level means changing the scripts in the same change.
+- Scripts parse log lines: `live-test.sh` matches ` event op=DELETE ` (a debug line; the script sets `RUST_LOG=info,sink_postgres=debug`) and ` order op=INSERT id=`; `verify.sh` greps `restarting`, `invalidated`, and `ahead of the sink checkpoint`. Changing those messages, their fields or their level means changing the scripts in the same change.
 - Use `%` for string fields (`op = %"INSERT"`); without it the value is quoted and the scripts' patterns no longer match.
 
 ## Scope and limits

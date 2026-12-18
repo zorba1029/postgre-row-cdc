@@ -1,6 +1,6 @@
 //! v0.1 collection mode, kept as the baseline: peek with a SQL function, store, then advance the slot.
 use anyhow::{bail, ensure, Context, Result};
-use cdc_core::{lsn, Change, CrashAt, Lsn};
+use cdc_core::{lsn, Change, Lsn, Point};
 use postgres::Client;
 use serde_json::Value;
 use sink_postgres::event;
@@ -15,17 +15,17 @@ struct Commit {
     end: Lsn,
 }
 
-fn crash(at: Option<CrashAt>, point: CrashAt, c: &Commit) {
+fn crash(at: Option<Point>, point: Point, c: &Commit) {
     if at == Some(point) && !c.events.is_empty() {
         warn!(?point, commit = %lsn(c.lsn), "crash injected; exiting with code 86");
         std::process::exit(86)
     }
 }
 
-fn persist(db: &mut Client, c: Commit, crash_at: Option<CrashAt>) -> Result<()> {
+fn persist(db: &mut Client, c: Commit, crash_at: Option<Point>) -> Result<()> {
     let pos = lsn(c.lsn);
     let end = lsn(c.end);
-    crash(crash_at, CrashAt::BeforeSink, &c);
+    crash(crash_at, Point::BeforeSink, &c);
     let mut tx = db.transaction()?;
     let mut inserted = 0;
 
@@ -43,11 +43,11 @@ fn persist(db: &mut Client, c: Commit, crash_at: Option<CrashAt>) -> Result<()> 
         &[&end],
     )?;
 
-    crash(crash_at, CrashAt::MidSink, &c);
+    crash(crash_at, Point::MidSink, &c);
     tx.commit()?;
 
     for (i, event) in c.events.iter().enumerate() {
-        info!(
+        debug!(
             op = %event["op"].as_str().unwrap_or("?"),
             commit = %pos,
             index = i,
@@ -58,7 +58,7 @@ fn persist(db: &mut Client, c: Commit, crash_at: Option<CrashAt>) -> Result<()> 
     }
 
     info!(commit = %pos, xid = c.xid, events = c.events.len(), inserted, "stored");
-    crash(crash_at, CrashAt::AfterSink, &c);
+    crash(crash_at, Point::AfterSink, &c);
 
     // Never acknowledge an uncommitted sink transaction.
     db.query_one(
@@ -66,11 +66,11 @@ fn persist(db: &mut Client, c: Commit, crash_at: Option<CrashAt>) -> Result<()> 
         &[&end],
     )?;
     debug!(end = %end, "slot advanced");
-    crash(crash_at, CrashAt::AfterFeedback, &c);
+    crash(crash_at, Point::AfterFeedback, &c);
     Ok(())
 }
 
-pub fn run(db: &mut Client, once: bool, crash_at: Option<CrashAt>) -> Result<()> {
+pub fn run(db: &mut Client, once: bool, crash_at: Option<Point>) -> Result<()> {
     info!(
         mode = %"polling",
         poll_ms = 500,

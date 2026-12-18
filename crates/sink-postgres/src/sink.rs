@@ -5,11 +5,12 @@
 //! sink to about 10,000 rows/s (notes/measurement.md).
 use crate::event;
 use anyhow::{bail, Context, Result};
-use cdc_core::{lsn, parse_lsn, CrashAt, Error, Lsn, RowEvent, Sink, SLOT};
+use cdc_core::{lsn, parse_lsn, Error, Lsn, Point, Probe, RowEvent, Sink, SLOT};
 use serde_json::Value;
+use std::sync::Arc;
 use tokio::task::JoinHandle;
 use tokio_postgres::{Client, NoTls, Statement};
-use tracing::{debug, info, trace, warn};
+use tracing::{debug, info, trace};
 
 /// Rows held in memory before they are sent as one INSERT.
 const INSERT_ROWS: usize = 500;
@@ -78,7 +79,7 @@ pub struct PgSink {
     connection: JoinHandle<Result<(), tokio_postgres::Error>>,
     insert: Statement,
     checkpoint: Statement,
-    crash_at: Option<CrashAt>,
+    probe: Arc<dyn Probe>,
     /// Source transactions with rows in the open sink transaction, in arrival order.
     sources: Vec<Source>,
     /// The sink transaction has been started on the server.
@@ -87,11 +88,11 @@ pub struct PgSink {
 }
 
 impl PgSink {
-    pub async fn connect(url: &str, crash_at: Option<CrashAt>) -> Result<Self, Error> {
-        Self::start(url, crash_at).await.map_err(classify)
+    pub async fn connect(url: &str, probe: Arc<dyn Probe>) -> Result<Self, Error> {
+        Self::start(url, probe).await.map_err(classify)
     }
 
-    async fn start(url: &str, crash_at: Option<CrashAt>) -> Result<Self> {
+    async fn start(url: &str, probe: Arc<dyn Probe>) -> Result<Self> {
         let mut config: tokio_postgres::Config = url.parse()?;
         config.application_name("pg-row-cdc-sink");
         let (db, connection) = config.connect(NoTls).await?;
@@ -117,18 +118,11 @@ impl PgSink {
             connection,
             insert,
             checkpoint,
-            crash_at,
+            probe,
             sources: vec![],
             begun: false,
             buffer: Buffer::default(),
         })
-    }
-
-    fn crash(&self, point: CrashAt) {
-        if self.crash_at == Some(point) {
-            warn!(?point, "crash injected; exiting with code 86");
-            std::process::exit(86)
-        }
     }
 
     async fn open(&mut self) -> Result<()> {
@@ -162,7 +156,8 @@ impl PgSink {
         }
         debug!(rows = b.event.len(), "rows sent");
         for ((pos, index), json) in b.commit_lsn.iter().zip(&b.index).zip(&b.event) {
-            info!(
+            // One line per row: for following single rows by eye, not for normal runs.
+            debug!(
                 op = %json["op"].as_str().unwrap_or("?"),
                 commit = %pos,
                 index,
@@ -181,7 +176,7 @@ impl PgSink {
             row.before.as_ref(),
             row.after.as_ref(),
         )?;
-        self.crash(CrashAt::BeforeSink);
+        self.probe.reached(Point::BeforeSink);
         if self
             .sources
             .last()
@@ -216,7 +211,7 @@ impl PgSink {
             .execute(&self.checkpoint, &[&SLOT, &lsn(position)])
             .await?;
         if with_events {
-            self.crash(CrashAt::MidSink);
+            self.probe.reached(Point::MidSink);
         }
         self.db.batch_execute("COMMIT").await?;
         self.begun = false;
@@ -230,7 +225,7 @@ impl PgSink {
             );
         }
         if with_events {
-            self.crash(CrashAt::AfterSink);
+            self.probe.reached(Point::AfterSink);
         }
         Ok(())
     }

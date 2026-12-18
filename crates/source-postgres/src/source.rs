@@ -1,7 +1,7 @@
 //! The replication connection as a [`Source`]: receives, decodes and reports positions.
 use crate::{classify, pgoutput::Decoder, streaming::replication_config};
 use anyhow::{bail, Result};
-use cdc_core::{CrashAt, Durable, Error, Source, SourceEvent};
+use cdc_core::{Durable, Error, Point, Probe, Source, SourceEvent};
 use pgwire_replication::{FeedbackObserver, Lsn, ReplicationClient, ReplicationEvent};
 use std::{
     sync::{
@@ -28,25 +28,22 @@ pub struct PgSource {
 
 impl PgSource {
     /// Starts replication at `start`; 0 means the slot's own position.
-    pub async fn connect(url: &str, start: u64, crash_at: Option<CrashAt>) -> Result<Self, Error> {
-        Self::start(url, start, crash_at).await.map_err(classify)
+    pub async fn connect(url: &str, start: u64, probe: Arc<dyn Probe>) -> Result<Self, Error> {
+        Self::start(url, start, probe).await.map_err(classify)
     }
 
-    async fn start(url: &str, start: u64, crash_at: Option<CrashAt>) -> Result<Self> {
+    async fn start(url: &str, start: u64, probe: Arc<dyn Probe>) -> Result<Self> {
         let events_acked = Arc::new(AtomicBool::new(false));
-        let mut config = replication_config(url, Lsn(start))?
+        let acked = events_acked.clone();
+        let config = replication_config(url, Lsn(start))?
             .with_status_interval(STATUS_INTERVAL)
-            .with_buffer_size(CLIENT_BUFFER);
-        if crash_at == Some(CrashAt::AfterFeedback) {
-            let acked = events_acked.clone();
+            .with_buffer_size(CLIENT_BUFFER)
             // Called after a status update that advanced the reported position was written.
-            config = config.with_feedback_observer(FeedbackObserver::new(move |_| {
+            .with_feedback_observer(FeedbackObserver::new(move |_| {
                 if acked.load(Ordering::Relaxed) {
-                    warn!(point = ?CrashAt::AfterFeedback, "crash injected; exiting with code 86");
-                    std::process::exit(86)
+                    probe.reached(Point::AfterFeedback);
                 }
             }));
-        }
         let mut client = ReplicationClient::connect(config).await?;
         client.wait_started().await?;
         debug!(start = %Lsn(start), "replication started");

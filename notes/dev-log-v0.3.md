@@ -9,7 +9,7 @@ Phase 3의 Step별 기록이다. Step의 정의는 [v0.3-spec.md](v0.3-spec.md) 
 | 3 | 인터페이스 도입 | 완료 | 2026-12-19 |
 | 4 | `cdc-testkit` | 완료 | 2026-12-19 |
 | 5 | 시뮬레이션 실행기, `make sim`, CI | 완료 | 2026-12-19 |
-| 6 | 고장 지점을 `Probe`로, `event` 로그를 `debug`로 | 예정 | |
+| 6 | 고장 지점을 `Probe`로, `event` 로그를 `debug`로 | 완료 | 2026-12-19 |
 | 7 | 디코더의 속성 테스트 | 예정 | |
 
 ## Step 1: Phase 3 스펙 (2026-12-19)
@@ -211,3 +211,33 @@ Phase 3의 Step별 기록이다. Step의 정의는 [v0.3-spec.md](v0.3-spec.md) 
 - 가짜 소스는 PostgreSQL의 동작 중 스펙 3.5에 적은 것만 흉내 낸다. 복제 클라이언트 내부(피드백 타이머)와 실제 드라이버는 시뮬레이션 밖이다(스펙 7장).
 - CI의 `sim` 작업이 GitHub에서 실제로 도는 것은 푸시 뒤에 확인해야 한다.
 - 우편함이 가득 차는 시드의 비율이 낮다(300개 중 5개 이상을 요구). 큰 트랜잭션과 느린 Sink가 겹쳐야 하기 때문이다.
+
+## Step 6: 고장 지점의 인터페이스화와 로그 수준 (2026-12-19)
+
+### 구현 내용
+
+- **`cdc-core`에 `Point`와 `Probe`를 뒀다.** `CrashAt`을 `Point`로 이름을 바꿨다(지점의 이름이며, 중단은 그 지점에서 할 수 있는 일 중 하나다). `Probe`는 `reached(point)` 하나를 가진 트레이트이고, 기본 구현 `NoProbe`는 아무 일도 하지 않는다.
+- **종료 호출을 라이브러리에서 없앴다.** `PgSink`와 `PgSource`는 `Arc<dyn Probe>`를 받아 지점에 도달하면 알리기만 한다. 종료 코드 86으로 끝내는 `CrashProbe`는 `apps/cdc`에 있고 `--crash-at`이 있을 때만 넣는다. "이벤트가 있던 트랜잭션에서만 발동한다"는 조건은 호출하는 쪽에 그대로 있다.
+- `after-feedback` 지점은 복제 클라이언트의 피드백 관찰자에서 알린다. 이전에는 `--crash-at after-feedback`일 때만 관찰자를 달았으나 이제 항상 단다(상태 보고마다 원자 변수 하나를 읽는다).
+- **검사 추가.** `scripts/check-deps.sh`가 `crates/` 아래에 `process::exit`, `process::abort`가 있으면 실패한다.
+- **행별 `event` 줄을 `debug`로 내렸다**(`sink-postgres`, 폴링 모드). `stored` 줄(소스 트랜잭션당 하나)은 `info`에 둔다. `tap`의 `event` 줄은 그 명령의 출력이므로 `info`에 뒀다.
+- `live-test.sh`는 `RUST_LOG=info,sink_postgres=debug,cdc::polling=debug`로 Consumer를 실행한다. `verify.sh`의 조건 9에서 `RUST_LOG=warn`을 없앴다. 기본 수준에서 100만 행 트랜잭션의 로그가 한 줄이기 때문이다.
+- README의 로그 표와 예시, CLAUDE.md를 고쳤다.
+
+### 검증 결과
+
+- 완료 조건 7: `cdc-engine`, `sink-postgres`, `source-postgres`에 프로세스 종료 호출이 없다(`check-deps.sh`). `make verify`의 조건 3(네 지점에서 강제 종료 12회, 32,762건, 상태 일치)이 통과했다.
+- `make check` 통과(시뮬레이션 시드 200개 포함).
+- `make verify` 전 항목 통과: 4, 6(재시작 3회), 5, 정상 종료, 3, 9(기본 로그 수준, 28초, 11 MB), 8, 7. 이 실행의 로그 전체에 `event` 줄은 0개다.
+- `live-test.sh`를 임시 컨테이너(포트 55435)에서 스트리밍과 폴링 두 모드로 실행해 통과했다. 스크립트의 `unset DATABASE_URL` 줄만 뺀 사본을 썼다. 실습 DB(55432)는 쓰지 않았다.
+
+### 스펙과 다르게 한 것
+
+- 스펙 3.2는 "시뮬레이션은 실행을 중단시키는 `Probe` 구현을 넣는다"고 했으나 넣지 않았다. Step 5에서 시뮬레이션의 중단을 호출 횟수로 지정하게 했고, 이 방식이 네 지점을 포함해 모든 호출 사이를 다루기 때문이다. `Probe`는 실제 시스템의 고장 주입에만 쓰인다.
+
+### 남은 것
+
+- `smoke.sh`는 실습 DB(`docker compose exec`)에 묶여 있어 실행하지 않았다. 스크립트는 바뀌지 않았고, 그것이 쓰는 `--crash-at after-sink`와 종료 코드 86은 `verify`의 조건 3에서 확인됐다.
+- 로그 수준 변경이 처리량에 준 영향은 측정하지 않았다(`make bench`를 다시 돌리지 않았다). `measurement.md`의 값은 이 변경 이전의 것이다.
+- 폴링 모드의 종료 호출은 `apps/cdc`에 그대로 있다. Phase 4에서 폴링 모드와 함께 없어진다.
+

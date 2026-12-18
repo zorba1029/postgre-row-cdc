@@ -44,17 +44,17 @@ consumer ready가 보이면 두 번째 터미널에서 주문을 발생시킨다
 ~~~
 
 두 프로세스의 로그는 stderr에 한 줄씩 나오며, 줄 앞의 시각(로컬 시간, 밀리초)과 주문 ID로 비교한다.
-Consumer는 커밋 후 before와 after를 JSON으로 기록한다. 재처리 때도 event 줄은 나오며
+Consumer를 `RUST_LOG=info,sink_postgres=debug`로 실행하면 행마다 before와 after를 JSON으로 기록한다(기본 수준에서는 `stored` 줄만 나온다). 재처리 때도 event 줄은 나오며
 inserted=0이면 결과 테이블에 추가된 행이 없다. 실습 로그에 주문 정보가 포함된다.
 
 ~~~text
 2026-12-18 23:14:34.975  INFO producer: order op=INSERT id=5 status=created
-2026-12-18 23:14:34.978  INFO stream{run=1}: sink_postgres::sink: event op=INSERT commit=0/1ACB110 index=0 before=null after={"id":"5","status":"created",...}
+2026-12-18 23:14:34.978 DEBUG stream{run=1}: sink_postgres::sink: event op=INSERT commit=0/1ACB110 index=0 before=null after={"id":"5","status":"created",...}
 2026-12-18 23:14:34.980  INFO stream{run=1}: sink_postgres::sink: stored commit=0/1ACB110 xid=2105 events=1 inserted=1
 2026-12-18 23:14:35.992  INFO producer: order op=UPDATE id=5 status=paid
-2026-12-18 23:14:35.995  INFO stream{run=1}: sink_postgres::sink: event op=UPDATE ... before={"status":"created",...} after={"status":"paid",...}
+2026-12-18 23:14:35.995 DEBUG stream{run=1}: sink_postgres::sink: event op=UPDATE ... before={"status":"created",...} after={"status":"paid",...}
 2026-12-18 23:14:37.007  INFO producer: order op=DELETE id=5
-2026-12-18 23:14:37.010  INFO stream{run=1}: sink_postgres::sink: event op=DELETE ... before={"id":"5","status":"paid",...} after=null
+2026-12-18 23:14:37.010 DEBUG stream{run=1}: sink_postgres::sink: event op=DELETE ... before={"id":"5","status":"paid",...} after=null
 ~~~
 
 줄의 구성은 `시각 레벨 [스팬:] 모듈: 메시지 필드=값 ...`이다. `stream{run=N}`은 Receiver와 Sink의
@@ -62,8 +62,9 @@ N번째 실행을 뜻하며 재연결할 때마다 1씩 늘어난다. 표시할 
 
 | 설정 | 보이는 것 |
 |---|---|
-| `RUST_LOG=warn` | 재시작, 종료 지연, 고장 주입, 오류만. event 줄을 쓰지 않으므로 대량 적재에 쓴다 |
-| `RUST_LOG=info` (기본) | 시작과 종료, 행 이벤트(`event`), 저장된 트랜잭션(`stored`) |
+| `RUST_LOG=warn` | 재시작, 종료 지연, 고장 주입, 오류만 |
+| `RUST_LOG=info` (기본) | 시작과 종료, 저장된 트랜잭션(`stored`, 소스 트랜잭션당 한 줄) |
+| `RUST_LOG=info,sink_postgres=debug` | 추가로 행 이벤트(`event`, 행마다 한 줄. before와 after 포함), INSERT 묶음, 커밋과 체크포인트 |
 | `RUST_LOG=cdc=debug,cdc_engine=debug,source_postgres=debug,sink_postgres=debug` | 추가로 시작 검사, 연결, INSERT 묶음, sink 트랜잭션 커밋과 체크포인트, 유휴 전진, 최종 위치 보고 |
 | 위 설정에서 `debug`를 `trace`로 | 추가로 받은 복제 메시지 전체와 서버에 보고할 위치 |
 | `RUST_LOG=debug` | 추가로 의존 크레이트의 로그(실행한 SQL과 인자 포함) |

@@ -18,4 +18,11 @@ if [ -n "$drivers" ]; then
   echo "$drivers" | sort -u >&2
   exit 1
 fi
+# Only a program decides to end the process. Fault injection reaches the libraries as a Probe.
+exits=$(grep -rn 'process::exit\|process::abort' crates --include='*.rs' || :)
+if [ -n "$exits" ]; then
+  echo "library crates must not end the process:" >&2
+  echo "$exits" >&2
+  exit 1
+fi
 echo "dependency rules hold"

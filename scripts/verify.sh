@@ -159,7 +159,7 @@ c3() { # no loss, duplicate or reordering whatever the moment of death
 c9() { # one large transaction does not grow memory
   n=$(events)
   q "INSERT INTO orders(customer,total_cents) SELECT 'big', g FROM generate_series(1,$BIG_ROWS) g"
-  RUST_LOG=warn "$bin/cdc" --once >"$logs/big" 2>&1 & # a million event lines are not written
+  "$bin/cdc" --once >"$logs/big" 2>&1 & # default log level: one line for the transaction
   cp=$!
   pids="$pids $cp"
   max=0
