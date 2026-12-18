@@ -63,7 +63,7 @@ wait_events() { # count seconds
   return 1
 }
 # Condition 2: replaying row_events gives exactly the rows of public.orders.
-state_ok() { [ -z "$(docker exec -i $C psql -XAtq -U postgres -d row_lab <state-check.sql)" ]; }
+state_ok() { [ -z "$(docker exec -i $C psql -XAtq -U postgres -d row_lab <sql/state-check.sql)" ]; }
 flush_is_checkpoint() {
   [ "$(q "SELECT confirmed_flush_lsn = end_lsn FROM pg_replication_slots JOIN row_checkpoint USING(slot_name)")" = t ]
 }

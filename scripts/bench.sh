@@ -123,6 +123,6 @@ for mode in $MODES; do
   q "INSERT INTO orders(customer,total_cents) SELECT 'big', g FROM generate_series(1,$BIG_ROWS) g"
   drain "$mode" "one transaction of $BIG_ROWS rows:" "$BIG_ROWS"
 
-  [ -z "$(docker exec -i $C psql -XAtq -U postgres -d row_lab <state-check.sql)" ] || die "$mode: state differs"
+  [ -z "$(docker exec -i $C psql -XAtq -U postgres -d row_lab <sql/state-check.sql)" ] || die "$mode: state differs"
 done
 echo DONE

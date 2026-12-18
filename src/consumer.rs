@@ -8,7 +8,7 @@ consumer tap [--once]      print the replication stream, store nothing
 consumer [--mode polling|streaming] [--once] [--crash-at before-sink|mid-sink|after-sink|after-feedback]";
 
 fn setup(db: &mut Client) -> Result<()> {
-    db.batch_execute(include_str!("../schema.sql"))?;
+    db.batch_execute(include_str!("../sql/schema.sql"))?;
     if db
         .query_opt(
             "SELECT 1 FROM pg_replication_slots WHERE slot_name='row_lab_slot'",

@@ -19,21 +19,21 @@ up:
 # MODE=streaming (default) or MODE=polling, e.g. `make smoke MODE=polling`.
 # The two scripts below write to the lab database; stop any running consumer and producer first.
 smoke: build up
-	MODE=$(MODE) sh smoke.sh
+	MODE=$(MODE) sh scripts/smoke.sh
 
 live: build up
-	MODE=$(MODE) sh live-test.sh
+	MODE=$(MODE) sh scripts/live-test.sh
 
 # Completion conditions 2-9 of notes/v0.2-spec.md, in a throw-away container on port 55433.
 # The lab database is not used. BIG_ROWS and ROUNDS shorten or lengthen the run.
 verify: build
-	BIG_ROWS=$(BIG_ROWS) ROUNDS=$(ROUNDS) sh verify.sh
+	BIG_ROWS=$(BIG_ROWS) ROUNDS=$(ROUNDS) sh scripts/verify.sh
 
 # Polling against streaming with release binaries, in a throw-away container on port 55434.
 # Results of the last recorded run: notes/measurement.md.
 bench:
 	cargo build --release --locked --bins
-	sh bench.sh
+	sh scripts/bench.sh
 
 down:
 	docker compose stop
