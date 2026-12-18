@@ -1,6 +1,7 @@
 #!/bin/sh
-# Checks completion conditions 2-9 of notes/v0.2-spec.md in streaming mode.
-# Uses its own throw-away PostgreSQL container on port 55433; the lab database is not touched.
+# Checks completion conditions 2-9 of notes/v0.2-spec.md with source and sink in different
+# PostgreSQL servers, and that nothing of the pipeline is stored in the source.
+# Uses its own throw-away containers on ports 55433 (source) and 55443 (sink); the lab is not touched.
 #   BIG_ROWS=1000000  rows of the single large transaction (condition 9)
 #   ROUNDS=12         crash rounds (condition 3)
 #   RSS_LIMIT_MB=100  memory bound for condition 9
@@ -11,12 +12,13 @@ BIG_ROWS=${BIG_ROWS:-1000000}
 ROUNDS=${ROUNDS:-12}
 RSS_LIMIT_MB=${RSS_LIMIT_MB:-100}
 ONLY=${ONLY:-"4 6 5 stop 3 9 8 7"}
-export DATABASE_URL=postgresql://postgres:local_only@127.0.0.1:55433/row_lab
+SOURCE_PORT=55433
+SINK_PORT=55443
 bin=./target/debug
+. scripts/pair.sh
 logs=$(mktemp -d)
 pids=""
 
-q() { docker exec -i $C psql -XAtq -v ON_ERROR_STOP=1 -U postgres -d row_lab -c "$1"; }
 pass() { echo "PASS  $*"; }
 fail() {
   echo "FAIL  $*"
@@ -25,26 +27,15 @@ fail() {
 }
 cleanup() {
   for p in $pids; do kill -9 "$p" 2>/dev/null || :; done
-  docker stop $C >/dev/null 2>&1 || :
+  pair_stop
   rm -rf "$logs"
 }
 trap cleanup EXIT
 
-# Starts a fresh database; arguments are extra server settings.
+# Starts a fresh source and sink; arguments are extra server settings of the source.
 pg_start() {
-  docker stop $C >/dev/null 2>&1 || :
-  docker run -d --rm --name $C -p 127.0.0.1:55433:5432 -e POSTGRES_PASSWORD=local_only \
-    -e POSTGRES_DB=row_lab postgres:17-alpine postgres -c wal_level=logical "$@" >/dev/null
-  pg_wait
-  "$bin/cdc" setup
+  pair_start "$@" || fail "databases did not start"
   q "CREATE TABLE other(x int)"
-}
-pg_wait() {
-  for _ in $(seq 1 60); do
-    if q "SELECT 1" >/dev/null 2>&1; then sleep 1; q "SELECT 1" >/dev/null 2>&1 && return 0; fi
-    sleep 1
-  done
-  fail "database did not start"
 }
 consumer_start() { # name [args]
   name=$1
@@ -54,7 +45,7 @@ consumer_start() { # name [args]
   pids="$pids $cp"
 }
 alive() { kill -0 "$cp" 2>/dev/null; }
-events() { q "SELECT count(*) FROM row_events"; }
+events() { qs "SELECT count(*) FROM row_events"; }
 wait_events() { # count seconds
   for _ in $(seq 1 "$2"); do
     [ "$(events)" -ge "$1" ] && return 0
@@ -62,10 +53,15 @@ wait_events() { # count seconds
   done
   return 1
 }
-# Condition 2: replaying row_events gives exactly the rows of public.orders.
-state_ok() { [ -z "$(docker exec -i $C psql -XAtq -U postgres -d row_lab <sql/state-check.sql)" ]; }
+# Condition 2: the table rebuilt from the sink's row_events equals the source's public.orders.
+state_ok() { "$bin/verifier" state >"$logs/state" 2>&1; }
 flush_is_checkpoint() {
-  [ "$(q "SELECT confirmed_flush_lsn = end_lsn FROM pg_replication_slots JOIN row_checkpoint USING(slot_name)")" = t ]
+  [ "$(q "SELECT confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name='row_lab_slot'")" = \
+    "$(qs "SELECT end_lsn FROM row_checkpoint WHERE slot_name='row_lab_slot'")" ]
+}
+# The pipeline stores nothing in the source (notes/v0.4-spec.md, condition 1).
+source_is_clean() {
+  [ "$(q "SELECT count(*) FROM pg_class WHERE relname IN ('row_events','row_checkpoint')")" = 0 ]
 }
 walsender() { q "SELECT pid FROM pg_stat_replication WHERE application_name='pg-row-cdc'"; }
 restarts() { grep -c restarting "$logs/$1" || :; }
@@ -85,17 +81,22 @@ c6() { # recovery after a lost connection
   q "SELECT pg_terminate_backend($(walsender))" >/dev/null
   "$bin/producer" create after-walsender 1 >/dev/null
   wait_events $((n + 1)) 15 || fail "6 no recovery after walsender termination"
-  q "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name='pg-row-cdc-sink'" >/dev/null
+  qs "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name='pg-row-cdc-sink'" >/dev/null
   "$bin/producer" create after-sink 1 >/dev/null
   wait_events $((n + 2)) 15 || fail "6 no recovery after sink termination"
-  docker restart -t 5 $C >/dev/null
-  pg_wait
+  docker restart -t 5 "$C" >/dev/null
+  pg_wait "$C" row_lab || fail "6 source did not come back"
   "$bin/producer" create after-restart 1 >/dev/null
-  wait_events $((n + 3)) 40 || fail "6 no recovery after database restart"
+  wait_events $((n + 3)) 40 || fail "6 no recovery after source restart"
+  # Only the sink goes away; the source keeps running and keeps the WAL.
+  docker restart -t 5 "$S" >/dev/null
+  "$bin/producer" create during-sink-restart 1 >/dev/null
+  pg_wait "$S" row_sink || fail "6 sink did not come back"
+  wait_events $((n + 4)) 40 || fail "6 no recovery after sink restart"
   alive || fail "6 consumer exited"
-  [ "$(restarts main)" -ge 3 ] || fail "6 expected three restarts"
+  [ "$(restarts main)" -ge 4 ] || fail "6 expected four restarts"
   state_ok || fail "6 state differs"
-  pass "6 reconnect: recovered from walsender, sink and database restart ($(restarts main) restarts)"
+  pass "6 reconnect: recovered from walsender, sink connection, source restart and sink restart ($(restarts main) restarts)"
 }
 
 c5() { # the connection survives a sink that is stuck longer than wal_sender_timeout (5 s)
@@ -103,7 +104,7 @@ c5() { # the connection survives a sink that is stuck longer than wal_sender_tim
   sender=$(walsender)
   r=$(restarts main)
   echo "BEGIN; LOCK TABLE row_events IN SHARE MODE; SELECT pg_sleep(15); COMMIT;" |
-    docker exec -i $C psql -Xq -U postgres -d row_lab >/dev/null 2>&1 &
+    docker exec -i "$S" psql -Xq -U postgres -d row_sink >/dev/null 2>&1 &
   sleep 1
   q "INSERT INTO orders(customer,total_cents) SELECT 'backpressure', g FROM generate_series(1,30000) g"
   sleep 11
@@ -193,7 +194,7 @@ c7() { # an invalidated slot ends the process instead of a retry loop
   sleep 2
   # Hold the sink so the slot cannot advance, then produce more WAL than the slot may keep.
   echo "BEGIN; LOCK TABLE row_events, row_checkpoint IN SHARE MODE; SELECT pg_sleep(20); COMMIT;" |
-    docker exec -i $C psql -Xq -U postgres -d row_lab >/dev/null 2>&1 &
+    docker exec -i "$S" psql -Xq -U postgres -d row_sink >/dev/null 2>&1 &
   sleep 1
   "$bin/producer" create stuck 1 >/dev/null
   q "INSERT INTO other SELECT generate_series(1,600000)"
@@ -226,7 +227,12 @@ if wants stop; then cstop; else
   kill -TERM "$cp"
   wait "$cp" || :
 fi
-for c in 3 9 8 7; do
+for c in 3 9; do
+  if wants $c; then c$c; fi
+done
+source_is_clean || fail "the source holds tables of the pipeline"
+pass "separation: no row_events or row_checkpoint in the source"
+for c in 8 7; do
   if wants $c; then c$c; fi
 done
 echo "ALL PASS: $ONLY"

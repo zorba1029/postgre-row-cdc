@@ -15,7 +15,8 @@ use std::{env, process::ExitCode, thread::sleep, time::Duration};
 use tracing::{error, info};
 
 fn connect() -> Result<Client, postgres::Error> {
-    let url = env::var("DATABASE_URL")
+    // The producer writes to the source; the pipeline's own account must not be able to.
+    let url = env::var("CDC_SOURCE_ADMIN_URL")
         .unwrap_or_else(|_| "postgresql://postgres:local_only@127.0.0.1:55432/row_lab".into());
     Client::connect(&url, NoTls)
 }

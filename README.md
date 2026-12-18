@@ -91,7 +91,8 @@ Cargo 워크스페이스다. 실행 파일은 `cdc`(v0.2까지의 이름은 `con
 | `crates/cdc-testkit` | 시험용: 가짜 소스, 메모리 Sink, 고장 주입, 불변식 검사기. DB 없이 엔진을 실행한다 |
 | `apps/cdc` | CLI, 소스와 Sink의 조합(`PgConnector`), 폴링 모드, `tap` |
 | `apps/producer` | 주문 생성기 |
-| `sql/` | `source.sql`(원본 테이블과 Publication), `sink.sql`(결과 테이블과 체크포인트), `state-check.sql` |
+| `apps/verifier` | 저장된 이벤트로 테이블을 복원해 원본과 비교한다. 엔진의 코드를 쓰지 않는다 |
+| `sql/` | `source.sql`(원본 테이블과 Publication), `sink.sql`(결과 테이블과 체크포인트) |
 
 구조 재편은 진행 중이며 계획은 [notes/v0.3-spec.md](notes/v0.3-spec.md)에 있다.
 

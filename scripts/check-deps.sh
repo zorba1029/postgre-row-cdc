@@ -1,5 +1,5 @@
 #!/bin/sh
-# Dependency rules of notes/v0.3-spec.md 3.1, checked on the resolved dependency graph.
+# Dependency rules of notes/v0.3-spec.md 3.1 and notes/v0.4-spec.md 3.7, checked on the resolved dependency graph.
 set -eu
 
 # cdc-core depends on the standard library only.
@@ -16,6 +16,14 @@ drivers=$(cargo tree --locked -p cdc-engine -e normal --prefix none |
 if [ -n "$drivers" ]; then
   echo "cdc-engine must not depend on:" >&2
   echo "$drivers" | sort -u >&2
+  exit 1
+fi
+# The verifier shares no code with what it checks.
+shared=$(cargo tree --locked -p verifier -e normal --prefix none |
+  grep -E '^(cdc-core|cdc-engine|source-postgres|sink-postgres|pgwire-replication) ' || :)
+if [ -n "$shared" ]; then
+  echo "verifier must not depend on:" >&2
+  echo "$shared" | sort -u >&2
   exit 1
 fi
 # Only a program decides to end the process. Fault injection reaches the libraries as a Probe.

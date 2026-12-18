@@ -1,7 +1,7 @@
-//! `cdc tap`: shows what the server sends and stores nothing. It never reports a newer
-//! position, so the slot stays where the sink checkpoint is and a later run receives the
-//! same transactions again.
-use crate::database_url;
+//! `cdc tap`: shows what the server sends and stores nothing. It starts at the slot's own
+//! position and never reports a newer one, so a later run receives the same transactions
+//! again. It needs the source only.
+use crate::source_url;
 use anyhow::{anyhow, bail, Result};
 use cdc_core::{lsn, Change, SLOT};
 use pgwire_replication::{Lsn, ReplicationClient, ReplicationEvent};
@@ -10,29 +10,17 @@ use sink_postgres::event;
 use source_postgres::{pgoutput::Decoder, streaming::replication_config};
 use tracing::info;
 
-/// The sink checkpoint, or `Lsn::ZERO` when nothing was stored yet; the server then starts
-/// at the slot's own position.
-fn durable_lsn(db: &mut Client) -> Result<Lsn> {
-    let row = db.query_opt(
-        "SELECT end_lsn::text FROM public.row_checkpoint WHERE slot_name=$1",
-        &[&SLOT],
-    )?;
-    match row {
-        Some(row) => Lsn::parse(row.get(0)).map_err(|e| anyhow!("checkpoint: {e:?}")),
-        None => Ok(Lsn::ZERO),
-    }
-}
-
 /// Prints the replication stream. With `once`, stops when the server reports that it has
 /// sent everything that existed when `tap` started.
 pub fn run(db: &mut Client, once: bool) -> Result<()> {
-    let start = durable_lsn(db)?;
+    // Zero: the server starts at the slot's confirmed position.
+    let start = Lsn::ZERO;
     let target: String = db
         .query_one("SELECT pg_current_wal_lsn()::text", &[])?
         .get(0);
     let target = Lsn::parse(&target).map_err(|e| anyhow!("wal lsn: {e:?}"))?;
-    let config = replication_config(&database_url(), start)?;
-    info!(slot = %SLOT, %start, server_wal = %target, "tap ready (nothing is stored)");
+    let config = replication_config(&source_url(), start)?;
+    info!(slot = %SLOT, server_wal = %target, "tap ready (nothing is stored)");
 
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

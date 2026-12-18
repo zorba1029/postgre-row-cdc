@@ -1,7 +1,11 @@
 #!/bin/sh
-# Run against the dedicated Compose DB with no other writers.
+# cdc and producer together: the INSERT, UPDATE and DELETE of one order arrive in order.
+# Run against the lab databases with no other writers. SOURCE_PORT and SINK_PORT select
+# another lab than the default one of compose.yaml.
 set -eu
-unset DATABASE_URL
+export CDC_SOURCE_URL=postgresql://postgres:local_only@127.0.0.1:${SOURCE_PORT:-55432}/row_lab
+export CDC_SOURCE_ADMIN_URL=$CDC_SOURCE_URL
+export CDC_SINK_URL=postgresql://postgres:local_only@127.0.0.1:${SINK_PORT:-55436}/row_sink
 bin=./target/debug
 logs=$(mktemp -d)
 cleanup() {
@@ -14,10 +18,9 @@ cleanup() {
 }
 trap cleanup EXIT
 "$bin/cdc" setup
-"$bin/cdc" --mode "${MODE:-streaming}" --once
+"$bin/cdc" --once
 # The per-row `event` lines are logged at debug.
-RUST_LOG=info,sink_postgres=debug,cdc::polling=debug \
-  "$bin/cdc" --mode "${MODE:-streaming}" 2>"$logs/consumer" &
+RUST_LOG=info,sink_postgres=debug "$bin/cdc" 2>"$logs/consumer" &
 consumer=$!
 "$bin/producer" demo 1000 2>"$logs/producer" &
 producer=$!

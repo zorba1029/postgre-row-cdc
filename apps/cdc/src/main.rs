@@ -1,13 +1,11 @@
 mod connector;
-mod polling;
 mod tap;
 
-use anyhow::ensure;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use cdc_core::{NoProbe, Point, Probe};
 use cdc_engine::supervisor;
 use cdc_telemetry as logging;
-use postgres::{Client, NoTls};
+use postgres::{config::Host, Client, NoTls};
 use std::sync::Arc;
 use std::{
     env,
@@ -16,20 +14,59 @@ use std::{
 };
 use tracing::{error, info};
 
-const USAGE: &str = "cdc setup | inspect
+const USAGE: &str = "cdc setup             create the table, publication and slot on the source and the tables on the sink
+cdc inspect           print the events stored in the sink
 cdc tap [--once]      print the replication stream, store nothing
-cdc [--mode polling|streaming] [--once] [--crash-at before-sink|mid-sink|after-sink|after-feedback]";
+cdc [--once] [--crash-at before-sink|mid-sink|after-sink|after-feedback]
 
-pub fn database_url() -> String {
-    env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgresql://postgres:local_only@127.0.0.1:55432/row_lab".into())
+  CDC_SOURCE_URL        the database changes are read from
+  CDC_SINK_URL          the database events and the checkpoint are stored in
+  CDC_SOURCE_ADMIN_URL  used by `setup` only: creates objects on the source
+Without them the lab databases of compose.yaml are used.";
+
+const LAB_SOURCE: &str = "postgresql://postgres:local_only@127.0.0.1:55432/row_lab";
+const LAB_SINK: &str = "postgresql://postgres:local_only@127.0.0.1:55436/row_sink";
+
+/// Where changes are read from.
+pub fn source_url() -> String {
+    env::var("CDC_SOURCE_URL").unwrap_or_else(|_| LAB_SOURCE.into())
 }
 
-fn connect() -> Result<Client, postgres::Error> {
-    Client::connect(&database_url(), NoTls)
+/// Where events and the checkpoint are stored.
+fn sink_url() -> String {
+    env::var("CDC_SINK_URL").unwrap_or_else(|_| LAB_SINK.into())
 }
 
-/// One consumer per slot: every mode shares the slot and the sink tables.
+/// The connection `setup` creates the source's objects with.
+fn source_admin_url() -> String {
+    env::var("CDC_SOURCE_ADMIN_URL").unwrap_or_else(|_| LAB_SOURCE.into())
+}
+
+fn connect(url: &str, what: &str) -> Result<Client> {
+    Client::connect(url, NoTls).with_context(|| format!("connecting to the {what}"))
+}
+
+/// Host, port and database a URL points at.
+fn target(url: &str) -> Result<(Vec<Host>, Vec<u16>, Option<String>)> {
+    let config: postgres::Config = url.parse().context("invalid connection URL")?;
+    Ok((
+        config.get_hosts().to_vec(),
+        config.get_ports().to_vec(),
+        config.get_dbname().map(String::from),
+    ))
+}
+
+/// The pipeline exists to take changes out of the source. Storing them in the database
+/// they came from would put the write load, and a feedback loop through the WAL, back on it.
+fn ensure_separate(source: &str, sink: &str) -> Result<()> {
+    ensure!(
+        target(source)? != target(sink)?,
+        "CDC_SOURCE_URL and CDC_SINK_URL point at the same database; the sink must be a different one"
+    );
+    Ok(())
+}
+
+/// One consumer per slot: `tap` reads the slot the pipeline reads.
 /// The lock lives as long as this connection.
 fn lock(db: &mut Client) -> Result<()> {
     ensure!(
@@ -78,7 +115,9 @@ fn stream(once: bool, crash_at: Option<Point>) -> Result<()> {
         Some(point) => Arc::new(CrashProbe(point)),
         None => Arc::new(NoProbe),
     };
-    let mut connector = connector::PgConnector::new(database_url(), probe);
+    let (source, sink) = (source_url(), sink_url());
+    ensure_separate(&source, &sink)?;
+    let mut connector = connector::PgConnector::new(source, sink, probe);
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -90,9 +129,11 @@ fn stream(once: bool, crash_at: Option<Point>) -> Result<()> {
         ))
 }
 
-fn setup(db: &mut Client) -> Result<()> {
+fn setup() -> Result<()> {
+    let (source, sink) = (source_admin_url(), sink_url());
+    ensure_separate(&source, &sink)?;
+    let mut db = connect(&source, "source")?;
     db.batch_execute(include_str!("../../../sql/source.sql"))?;
-    db.batch_execute(include_str!("../../../sql/sink.sql"))?;
     if db
         .query_opt(
             "SELECT 1 FROM pg_replication_slots WHERE slot_name='row_lab_slot'",
@@ -105,6 +146,7 @@ fn setup(db: &mut Client) -> Result<()> {
             &[],
         )?;
     }
+    connect(&sink, "sink")?.batch_execute(include_str!("../../../sql/sink.sql"))?;
     Ok(())
 }
 
@@ -126,14 +168,12 @@ fn inspect(db: &mut Client) -> Result<()> {
 
 #[derive(Debug, PartialEq)]
 struct Options {
-    streaming: bool,
     once: bool,
     crash_at: Option<Point>,
 }
 
 fn parse(args: &[String]) -> Result<Options> {
     let mut options = Options {
-        streaming: true,
         once: false,
         crash_at: None,
     };
@@ -141,13 +181,6 @@ fn parse(args: &[String]) -> Result<Options> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--once" => options.once = true,
-            "--mode" => {
-                options.streaming = match args.next().map(String::as_str) {
-                    Some("polling") => false,
-                    Some("streaming") => true,
-                    _ => bail!("--mode takes polling | streaming"),
-                }
-            }
             "--crash-at" => {
                 let point = args.next().context(USAGE)?;
                 options.crash_at = Some(
@@ -156,8 +189,6 @@ fn parse(args: &[String]) -> Result<Options> {
                         .map_err(|e: String| anyhow::anyhow!("--crash-at takes {e}"))?,
                 )
             }
-            // v0.1 spelling, still used by smoke.sh
-            "--crash-after-sink" => options.crash_at = Some(Point::AfterSink),
             _ => bail!(USAGE),
         }
     }
@@ -189,22 +220,17 @@ fn command(args: &[String]) -> Result<Command> {
 fn execute(command: Command) -> Result<()> {
     match command {
         Command::Setup => {
-            setup(&mut connect()?)?;
-            info!("setup done: schema, publication and replication slot exist");
+            setup()?;
+            info!("setup done: table, publication and slot on the source, tables on the sink");
             Ok(())
         }
-        Command::Inspect => inspect(&mut connect()?),
+        Command::Inspect => inspect(&mut connect(&sink_url(), "sink")?),
         Command::Tap { once } => {
-            let mut db = connect()?;
+            let mut db = connect(&source_url(), "source")?;
             lock(&mut db)?;
             tap::run(&mut db, once)
         }
-        Command::Run(options) if options.streaming => stream(options.once, options.crash_at),
-        Command::Run(options) => {
-            let mut db = connect()?;
-            lock(&mut db)?;
-            polling::run(&mut db, options.once, options.crash_at)
-        }
+        Command::Run(options) => stream(options.once, options.crash_at),
     }
 }
 
@@ -241,30 +267,40 @@ mod tests {
         assert_eq!(
             parse(&args("")).unwrap(),
             Options {
-                streaming: true,
                 once: false,
                 crash_at: None
             }
         );
         assert_eq!(
-            parse(&args("--mode polling --once --crash-at mid-sink")).unwrap(),
+            parse(&args("--once --crash-at mid-sink")).unwrap(),
             Options {
-                streaming: false,
                 once: true,
                 crash_at: Some(Point::MidSink)
             }
         );
-        assert_eq!(
-            parse(&args("--once --crash-after-sink")).unwrap().crash_at,
-            Some(Point::AfterSink)
-        );
+    }
+
+    #[test]
+    fn source_and_sink_must_differ() {
+        let lab = "postgresql://postgres:local_only@127.0.0.1:55432/row_lab";
+        assert!(ensure_separate(LAB_SOURCE, LAB_SINK).is_ok());
+        assert!(ensure_separate(lab, lab).is_err());
+        // Another user of the same database is still the same database.
+        assert!(ensure_separate(lab, "postgresql://other:x@127.0.0.1:55432/row_lab").is_err());
+        // Another database of the same server is allowed.
+        assert!(ensure_separate(
+            lab,
+            "postgresql://postgres:local_only@127.0.0.1:55432/row_sink"
+        )
+        .is_ok());
+        assert!(ensure_separate("not a url", lab).is_err());
     }
 
     #[test]
     fn rejects_unknown_arguments() {
         for bad in [
-            "--mode",
-            "--mode kafka",
+            "--mode polling",
+            "--crash-after-sink",
             "--crash-at",
             "--crash-at later",
             "--fast",

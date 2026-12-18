@@ -38,6 +38,18 @@ fn classify(error: anyhow::Error) -> Error {
     }
 }
 
+/// SQL connection for the start check.
+pub async fn connect(url: &str) -> Result<Client, Error> {
+    let opened = async {
+        let mut config: tokio_postgres::Config = url.parse()?;
+        config.application_name("pg-row-cdc-sink-control");
+        let (db, connection) = config.connect(NoTls).await?;
+        tokio::spawn(connection);
+        Ok(db)
+    };
+    opened.await.map_err(classify)
+}
+
 /// The position the sink recorded: every transaction ending at or before it is stored.
 /// `None` when nothing was stored yet.
 pub async fn checkpoint(db: &Client) -> Result<Option<Lsn>, Error> {

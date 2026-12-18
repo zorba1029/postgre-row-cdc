@@ -5,8 +5,8 @@ Phase 4의 Step별 기록이다. Step의 정의는 [v0.4-spec.md](v0.4-spec.md) 
 | Step | 내용 | 상태 | 날짜 |
 |---:|---|---|---|
 | 1 | Phase 4 스펙의 확정 | 완료 | 2026-12-19 |
-| 2 | `verifier` 최종 상태 대조 | 예정 | |
-| 3 | 접속 분리, Sink 인스턴스, 폴링 모드 삭제 | 예정 | |
+| 2 | `verifier` 최종 상태 대조 | 완료 | 2026-12-19 |
+| 3 | 접속 분리, Sink 인스턴스, 폴링 모드 삭제 | 완료 | 2026-12-19 |
 | 4 | Sink 계약의 반영: 시작 상태, 세대 번호, advisory lock 제거, 유휴 전진의 측정 | 예정 | |
 | 5 | Kafka 계약 실험 | 예정 | |
 | 6 | 계정 분리와 권한 축소 | 예정 | |
@@ -64,3 +64,94 @@ Phase 4의 Step별 기록이다. Step의 정의는 [v0.4-spec.md](v0.4-spec.md) 
 
 - `CLAUDE.md`는 Phase 3을 현재 Phase로 적고 있다. 브랜치 `v0.4-separation`에서 코드가 바뀌는 Step 2 이후에 고친다.
 - docx(`pg-row-cdc-plan.docx`)는 2026-12-19의 계획 변경과 Phase 3, 4를 반영하지 않는다.
+
+## Step 2: verifier 최종 상태 대조 (완료 2026-12-19)
+
+### 구현
+
+- `apps/verifier`를 추가했다. `verifier state`는 저장된 이벤트로 테이블을 복원해 원본 테이블과 비교한다. 종료 코드는 일치 0, 불일치 1, 비교 불가 2다. 결과는 stdout에 한 줄(`state source_rows=… events=… rebuilt_rows=… missing=… extra=… different=…`)과 종류별 예 다섯 건까지를 낸다.
+- 접속은 셋으로 나눠 받는다: `VERIFIER_SOURCE_URL`(원본 테이블), `VERIFIER_SINK_URL`(이벤트), `VERIFIER_WORK_URL`(작업 DB). 지금은 셋 다 `DATABASE_URL`로 넘어가 같은 DB를 가리킨다. Step 3에서 갈라진다.
+- 방법: 원본의 행과 이벤트를 COPY로 작업 DB에 옮기고(프로그램의 메모리에 쌓지 않는다), 작업 DB에서 `jsonb_populate_record`로 이벤트의 텍스트 값을 원본의 열 타입으로 되돌려 복원 테이블을 만든 뒤 기본 키로 비교한다. 열 목록과 타입, 기본 키는 원본의 카탈로그에서 읽으므로 `orders`에 열이 추가돼도 고칠 것이 없다.
+- 복원은 집합 연산이다. 이벤트 하나는 before 행의 키(이후 없음)와 after 행의 키(이후 있음)를 차례로 건드리고, 키마다 마지막으로 건드린 것이 그 행의 존재와 내용을 정한다. 기본 키를 바꾸는 UPDATE에서도 성립한다. 예전의 `state-check.sql`은 "id별 마지막 이벤트"여서 그 경우에 틀린다.
+- 작업 DB의 테이블은 스키마 `verifier_work`에 두고 실행마다 다시 만든다. 불일치는 `verifier_work.differences`에 남는다.
+- `verifier`는 `cdc-core`, `cdc-engine`, `source-postgres`, `sink-postgres`, `pgwire-replication`에 의존하지 않는다. `scripts/check-deps.sh`가 검사한다.
+- `scripts/verify.sh`와 `scripts/bench.sh`의 판정을 `verifier state`로 바꾸고 `sql/state-check.sql`을 지웠다.
+- `scripts/verifier-check.sh`와 `make verifier-check`를 추가했다. 임시 컨테이너(포트 55438)에서 이벤트를 일부러 손상시키고 검출되는지 본다. CI의 `verify` 작업에 넣었다.
+- 워크스페이스 버전을 0.4.0으로 올렸다.
+
+### 스펙과 다른 점
+
+- 스펙 3.7은 "양쪽에서 행마다 해시를 구해 기본 키별로 비교"라고 적었다. 구현은 원본의 행 전체를 작업 DB로 복사해 같은 DB 안에서 비교한다. 불일치가 났을 때 양쪽의 값을 그대로 보여 줄 수 있고, 두 서버의 설정 차이가 텍스트 표현에 끼어들지 않는다. 원본 테이블 전체를 한 번 읽는 비용은 해시 방식과 같고, 네트워크로 옮기는 양은 더 많다.
+
+### 검증
+
+| 검사 | 결과 |
+|---|---|
+| `make check` | 통과. `verifier`의 의존 규칙 포함 |
+| `make verifier-check` | 통과. 손상 없음 → 0. 마지막 이벤트의 값 변경 → `different=1`. 마지막 DELETE 삭제 → `extra=1`. INSERT 삭제 → `missing=1`. 마지막 UPDATE 삭제 → `different=1`. 접속 불가 → 코드 2 |
+| `make verify` (기본값: 100만 행, 12회) | ALL PASS. 조건 3: 강제 종료 12회, 이벤트 32,760건. 조건 9: 29초, 12 MB |
+
+시험 데이터에는 NULL, 따옴표와 쉼표가 든 값, 외부 저장되는 크기의 무작위 값이 들어 있다.
+
+### 실행하지 않은 것
+
+- `make bench`. 판정 한 줄만 바뀌었다. Step 11에서 다시 실행한다.
+- CI. push 뒤에 GitHub에서 확인된다.
+
+### 남은 것
+
+- 기본 키를 바꾸는 UPDATE는 복원 논리가 다루지만 시험 데이터에 없다. `orders.id`가 `GENERATED ALWAYS`여서 지금 스키마로는 만들 수 없다. Step 8의 부하 생성기에서 다룬다.
+- `verifier`는 쓰기가 멈췄는지, 엔진이 따라잡았는지를 확인하지 않는다. 호출하는 스크립트가 보장한다. Step 9에서 대조 구간의 끝을 다룰 때 넣는다.
+
+## Step 3: 접속 분리, Sink 인스턴스, 폴링 모드 삭제 (완료 2026-12-19)
+
+### 구현
+
+- 접속 설정을 나눴다. `DATABASE_URL`은 없앴다.
+
+| 변수 | 쓰는 곳 | 기본값(실습 환경) |
+|---|---|---|
+| `CDC_SOURCE_URL` | `cdc`, `cdc tap` | `127.0.0.1:55432/row_lab` |
+| `CDC_SINK_URL` | `cdc`, `cdc inspect`, `cdc setup` | `127.0.0.1:55436/row_sink` |
+| `CDC_SOURCE_ADMIN_URL` | `cdc setup`, `producer` | `127.0.0.1:55432/row_lab` |
+| `VERIFIER_SOURCE_URL`, `VERIFIER_SINK_URL` | `verifier` | 위의 원본, Sink |
+| `VERIFIER_WORK_URL` | `verifier` | `127.0.0.1:55436/row_verify` |
+
+- `cdc setup`은 원본에 테이블, Publication, 슬롯을 만들고 Sink에 `row_events`, `row_checkpoint`를 만든다. 원본에는 엔진의 테이블이 없다.
+- 원본과 Sink의 URL이 같은 서버의 같은 데이터베이스를 가리키면 `cdc`와 `cdc setup`이 거부한다. 호스트, 포트, 데이터베이스 이름을 비교하며 사용자는 보지 않는다. 호스트의 별칭(`localhost`와 `127.0.0.1`)은 구별하지 못한다. Step 4에서 서버의 식별자로 보강한다.
+- `PgConnector`는 시작 검사용 SQL 연결을 원본과 Sink에 하나씩 둔다. `sink-postgres`에 `connect`를 추가했다.
+- `cdc tap`은 원본만 쓴다. 슬롯의 위치에서 시작하고 Sink의 체크포인트를 읽지 않는다. `cdc inspect`는 Sink만 쓴다.
+- 폴링 모드를 지웠다: `apps/cdc/src/polling.rs`, `--mode`, v0.1의 `--crash-after-sink`, Makefile의 `MODE`.
+- Compose: 서비스 `source`(55432)와 `sink`(55436). `SOURCE_PORT`, `SINK_PORT`로 포트를 바꿀 수 있고, `smoke.sh`와 `live-test.sh`가 같은 변수를 읽는다. Sink 서버에는 `verifier`의 작업 DB `row_verify`를 만든다(`sql/sink-instance.sql`).
+- `scripts/pair.sh`: 임시 원본과 Sink 한 쌍을 띄우는 공통 부분. `verify.sh`(55433, 55443), `bench.sh`(55434, 55444), `verifier-check.sh`(55438, 55448)가 쓴다.
+- `verify.sh`: Sink를 막는 잠금과 Sink 연결의 종료는 Sink 서버에서 한다. 조건 6에 "Sink 서버만 재시작"을 추가했다(재시작 4회). 원본에 `row_events`, `row_checkpoint`가 없는지 확인한다.
+- `bench.sh`: 폴링과의 비교를 뺐다. 지연은 Sink의 커밋 시각을 원본으로 가져가 원본의 커밋 시각과 비교한다. 유휴 구간의 원본 WAL 증가량을 함께 낸다.
+
+### 스펙과 다른 점
+
+- 스펙 3.1은 `cdc tap`이 임시 슬롯을 쓴다고 적었다. 구현은 지금처럼 본 슬롯을 읽는다. 임시 슬롯은 만든 시점 이후의 변경만 보여 주므로 `--once`(이미 있는 것을 모두 보여 주고 끝남)가 뜻을 잃는다. 본 슬롯을 읽으므로 `cdc`가 실행 중일 때는 `tap`을 쓸 수 없다. 이 점은 전과 같다.
+
+### 검증
+
+| 검사 | 결과 |
+|---|---|
+| `make check` | 통과 |
+| `make verifier-check` | 통과 |
+| `make verify` (기본값) | ALL PASS. 조건 6: 재시작 4회(walsender, Sink 연결, 원본 재시작, Sink 재시작). 조건 3: 32,775건. 조건 9: 30초, 12 MB. 원본에 엔진의 테이블 없음 |
+| `smoke.sh`, `live-test.sh` | 통과. 별도의 Compose 프로젝트(포트 55452, 55456)에서 실행했다 |
+| `bench.sh` 축소 실행(`LAT_N=40 IDLE_SECS=15 SMALL_TX=2000 BIG_ROWS=20000`) | 끝까지 실행됨. 지연 p50 5.7 ms / p95 9.4 ms. 유휴 15초의 원본 WAL 증가 56바이트. 수치의 기록은 Step 11에서 한다 |
+| 같은 DB를 가리키는 URL | 거부됨 |
+
+### 확인된 사실
+
+- 분리한 뒤 유휴 구간의 원본 WAL 증가가 15초에 56바이트였다. 같은 DB일 때는 유휴 전진이 약 10초마다 Sink 트랜잭션의 WAL을 만들었다(계획 스펙 3.1). 엔진이 없을 때와의 비교는 Step 4에서 한다.
+
+### 실수
+
+- `tap --once`를 접속 변수 없이 한 번 실행해 실습용 원본(55432)에 연결했다. `tap`은 읽기만 하고 위치를 보고하지 않으므로(`reported_flush=0/0`) 슬롯과 데이터는 바뀌지 않았다. 실습 환경은 건드리지 않는다는 규칙에 어긋난 실행이었다.
+
+### 남은 것
+
+- 실습 환경의 Compose 서비스 이름이 `db`에서 `source`로 바뀌었다. 예전 컨테이너(`postgres-row-cdc-db-1`)가 55432를 쓰고 있으면 `make up`이 포트 충돌로 실패한다. 한 번 `docker compose down --remove-orphans`를 실행해야 한다. 예전 컨테이너의 데이터는 없어진다.
+- README와 `CLAUDE.md`는 아직 예전 구성(한 DB, 폴링 모드, `DATABASE_URL`)을 적고 있다. Phase의 끝에서 한 번에 고친다.
+- advisory lock은 그대로다. Step 4에서 없앤다.

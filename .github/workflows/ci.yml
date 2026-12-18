@@ -48,5 +48,7 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
+      - name: The verifier finds damaged events
+        run: make verifier-check
       - name: Verify
         run: make verify BIG_ROWS=100000 ROUNDS=6
