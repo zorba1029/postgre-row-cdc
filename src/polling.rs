@@ -1,6 +1,6 @@
 //! v0.1 collection mode, kept as the baseline: peek with a SQL function, store, then advance the slot.
 use crate::{
-    event, lsn, now_ms,
+    event, lsn,
     pgoutput::{Change, Decoder, Lsn},
     CrashAt,
 };
@@ -8,6 +8,7 @@ use anyhow::{bail, ensure, Context, Result};
 use postgres::Client;
 use serde_json::Value;
 use std::{thread, time::Duration};
+use tracing::{debug, info, trace, warn};
 
 struct Commit {
     xid: u32,
@@ -18,6 +19,7 @@ struct Commit {
 
 fn crash(at: Option<CrashAt>, point: CrashAt, c: &Commit) {
     if at == Some(point) && !c.events.is_empty() {
+        warn!(?point, commit = %lsn(c.lsn), "crash injected; exiting with code 86");
         std::process::exit(86)
     }
 }
@@ -47,16 +49,17 @@ fn persist(db: &mut Client, c: Commit, crash_at: Option<CrashAt>) -> Result<()> 
     tx.commit()?;
 
     for (i, event) in c.events.iter().enumerate() {
-        println!(
-            "{} consumer {} commit={pos} #{i} before={} after={}",
-            now_ms(),
-            event["op"].as_str().unwrap_or("?"),
-            event["before"],
-            event["after"]
+        info!(
+            op = %event["op"].as_str().unwrap_or("?"),
+            commit = %pos,
+            index = i,
+            before = %event["before"],
+            after = %event["after"],
+            "event"
         );
     }
 
-    println!("commit={pos} events={} inserted={inserted}", c.events.len());
+    info!(commit = %pos, xid = c.xid, events = c.events.len(), inserted, "stored");
     crash(crash_at, CrashAt::AfterSink, &c);
 
     // Never acknowledge an uncommitted sink transaction.
@@ -64,18 +67,29 @@ fn persist(db: &mut Client, c: Commit, crash_at: Option<CrashAt>) -> Result<()> 
         "SELECT end_lsn FROM pg_replication_slot_advance('row_lab_slot',$1::text::pg_lsn)",
         &[&end],
     )?;
+    debug!(end = %end, "slot advanced");
     crash(crash_at, CrashAt::AfterFeedback, &c);
     Ok(())
 }
 
 pub fn run(db: &mut Client, once: bool, crash_at: Option<CrashAt>) -> Result<()> {
-    println!("consumer ready: public.orders (poll 500 ms)");
+    info!(
+        mode = %"polling",
+        poll_ms = 500,
+        "consumer ready: public.orders"
+    );
     loop {
         let rows = db.query(
             "SELECT data FROM pg_logical_slot_peek_binary_changes(
  'row_lab_slot', NULL, 1000, 'proto_version','1','publication_names','row_lab_pub')",
             &[],
         )?;
+
+        if rows.is_empty() {
+            trace!("peek returned nothing");
+        } else {
+            debug!(messages = rows.len(), "peeked");
+        }
 
         // Each peek is a fresh decoding session: the server resends Relation messages.
         let mut decoder = Decoder::default();

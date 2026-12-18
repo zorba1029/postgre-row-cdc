@@ -9,27 +9,28 @@ pub fn create_order(db: &mut Client, customer: &str, cents: i64) -> Result<i64, 
 }
 
 use anyhow::{bail, ensure, Result};
-use pg_row_cdc::{connect, now_ms};
-use std::{env, thread::sleep, time::Duration};
+use pg_row_cdc::{connect, logging};
+use std::{env, process::ExitCode, thread::sleep, time::Duration};
+use tracing::{error, info};
 
 fn demo(db: &mut Client, delay: Duration) -> Result<()> {
     loop {
         let id = create_order(db, "demo", 1200)?;
-        println!("{} producer INSERT id={id} status=created", now_ms());
+        info!(op = %"INSERT", id, status = %"created", "order");
         sleep(delay);
         db.query_one(
             "UPDATE public.orders SET status='paid' WHERE id=$1 RETURNING id",
             &[&id],
         )?;
-        println!("{} producer UPDATE id={id} status=paid", now_ms());
+        info!(op = %"UPDATE", id, status = %"paid", "order");
         sleep(delay);
         db.query_one("DELETE FROM public.orders WHERE id=$1 RETURNING id", &[&id])?;
-        println!("{} producer DELETE id={id}", now_ms());
+        info!(op = %"DELETE", id, "order");
         sleep(delay);
     }
 }
 
-fn main() -> Result<()> {
+fn run() -> Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
     match args.as_slice() {
         [cmd, customer, cents] if cmd == "create" => println!(
@@ -39,9 +40,21 @@ fn main() -> Result<()> {
         [cmd, ms] if cmd == "demo" => {
             let ms = ms.parse::<u64>()?;
             ensure!(ms > 0, "interval must be positive");
+            info!(interval_ms = ms, "producer ready: public.orders");
             demo(&mut connect()?, Duration::from_millis(ms))?;
         }
         _ => bail!("producer create CUSTOMER CENTS | producer demo INTERVAL_MS"),
     }
     Ok(())
+}
+
+fn main() -> ExitCode {
+    logging::init();
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            error!("{e:#}");
+            ExitCode::FAILURE
+        }
+    }
 }

@@ -1,4 +1,5 @@
 pub mod event;
+pub mod logging;
 pub mod pgoutput;
 pub mod polling;
 pub mod receiver;

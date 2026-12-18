@@ -15,6 +15,7 @@ use tokio::{
     sync::{mpsc, watch},
     task::JoinError,
 };
+use tracing::{debug, info, info_span, warn, Instrument};
 
 /// Bounds the memory held between the two actors and is where backpressure starts.
 const MAILBOX: usize = 1024;
@@ -127,6 +128,7 @@ fn prepare(db: &mut Client, once: bool) -> Result<(Lsn, Option<Lsn>)> {
     let slot = slot
         .as_ref()
         .map(|row| (row.get::<_, Option<&str>>(0), row.get::<_, Option<&str>>(1)));
+    debug!(checkpoint = %start, slot = ?slot, "start check");
     start_check(start, slot)?;
     let until = if once {
         let now: String = db
@@ -149,10 +151,12 @@ async fn pipeline(start: Lsn, until: Option<Lsn>, crash_at: Option<CrashAt>) -> 
         with_events: false,
     });
     let (stop_tx, stop_rx) = watch::channel(false);
-    let mut sink = tokio::spawn(sink::run(database_url(), changes_rx, durable_tx, crash_at));
-    let mut receiver = tokio::spawn(receiver::run(
-        config, changes_tx, durable_rx, stop_rx, until, crash_at,
-    ));
+    // The actors' lines carry the span of this life (`stream{run=N}`).
+    let mut sink =
+        tokio::spawn(sink::run(database_url(), changes_rx, durable_tx, crash_at).in_current_span());
+    let mut receiver = tokio::spawn(
+        receiver::run(config, changes_tx, durable_rx, stop_rx, until, crash_at).in_current_span(),
+    );
     let (abort_sink, abort_receiver) = (sink.abort_handle(), receiver.abort_handle());
 
     // A clean stop of one actor is followed by a clean stop of the other; an error of one
@@ -184,13 +188,13 @@ async fn pipeline(start: Lsn, until: Option<Lsn>, crash_at: Option<CrashAt>) -> 
     tokio::select! {
         result = &mut both => result,
         _ = stop_requested() => {
-            eprintln!("consumer stopping");
+            info!("stop requested; storing what was received");
             let _ = stop_tx.send(true);
             match tokio::time::timeout(SHUTDOWN_TIMEOUT, &mut both).await {
                 Ok(result) => result,
                 Err(_) => {
                     // What was not stored is received again on the next start.
-                    eprintln!("consumer did not stop in time; aborting");
+                    warn!(timeout_s = SHUTDOWN_TIMEOUT.as_secs(), "did not stop in time; aborting");
                     abort_sink.abort();
                     abort_receiver.abort();
                     Ok(())
@@ -206,14 +210,25 @@ pub fn run(db: &mut Client, once: bool, crash_at: Option<CrashAt>) -> Result<()>
         .enable_all()
         .build()?;
     let mut attempt = 0;
+    let mut life = 0u32;
     loop {
+        life += 1;
+        let span = info_span!("stream", run = life);
         let started = Instant::now();
         let result = prepare(db, once).and_then(|(start, until)| {
-            println!("consumer ready: public.orders (streaming from {start})");
-            runtime.block_on(pipeline(start, until, crash_at))
+            span.in_scope(|| match until {
+                Some(until) => {
+                    info!(mode = %"streaming", %start, %until, "consumer ready: public.orders")
+                }
+                None => info!(mode = %"streaming", %start, "consumer ready: public.orders"),
+            });
+            runtime.block_on(pipeline(start, until, crash_at).instrument(span.clone()))
         });
         let error = match result {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                span.in_scope(|| info!("consumer stopped"));
+                return Ok(());
+            }
             Err(e) if once || !is_transient(&e) => return Err(e),
             Err(e) => e,
         };
@@ -222,10 +237,14 @@ pub fn run(db: &mut Client, once: bool, crash_at: Option<CrashAt>) -> Result<()>
         }
         let wait = backoff(attempt, now_ms() as u64);
         attempt += 1;
-        eprintln!(
-            "consumer: {error:#}; restarting in {:.1}s",
-            wait.as_secs_f32()
-        );
+        span.in_scope(|| {
+            warn!(
+                error = %format_args!("{error:#}"),
+                attempt,
+                "restarting in {:.1}s",
+                wait.as_secs_f32()
+            )
+        });
         let stopped = runtime.block_on(async {
             tokio::select! {
                 _ = tokio::time::sleep(wait) => false,

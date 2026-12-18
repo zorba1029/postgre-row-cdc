@@ -124,9 +124,9 @@ cstop() { # SIGTERM stores what is complete and reports it
 }
 
 c3() { # no loss, duplicate or reordering whatever the moment of death
-  "$bin/producer" demo 20 >/dev/null &
+  "$bin/producer" demo 20 >/dev/null 2>&1 &
   load1=$!
-  "$bin/producer" demo 35 >/dev/null &
+  "$bin/producer" demo 35 >/dev/null 2>&1 &
   load2=$!
   pids="$pids $load1 $load2"
   i=0
@@ -159,7 +159,7 @@ c3() { # no loss, duplicate or reordering whatever the moment of death
 c9() { # one large transaction does not grow memory
   n=$(events)
   q "INSERT INTO orders(customer,total_cents) SELECT 'big', g FROM generate_series(1,$BIG_ROWS) g"
-  "$bin/consumer" --once >/dev/null 2>"$logs/big" & # a million row lines go nowhere
+  RUST_LOG=warn "$bin/consumer" --once >"$logs/big" 2>&1 & # a million event lines are not written
   cp=$!
   pids="$pids $cp"
   max=0

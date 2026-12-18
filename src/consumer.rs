@@ -1,7 +1,8 @@
 use anyhow::{bail, Context, Result};
-use pg_row_cdc::{connect, lock, polling, streaming, supervisor, CrashAt};
+use pg_row_cdc::{connect, lock, logging, polling, streaming, supervisor, CrashAt};
 use postgres::Client;
-use std::env;
+use std::{env, process::ExitCode};
+use tracing::{error, info};
 
 const USAGE: &str = "consumer setup | inspect
 consumer tap [--once]      print the replication stream, store nothing
@@ -73,30 +74,68 @@ fn parse(args: &[String]) -> Result<Options> {
     Ok(options)
 }
 
-fn main() -> Result<()> {
-    let args = env::args().skip(1).collect::<Vec<_>>();
-    match args.as_slice() {
-        [cmd] if cmd == "setup" => setup(&mut connect()?),
-        [cmd] if cmd == "inspect" => inspect(&mut connect()?),
-        [cmd, rest @ ..] if cmd == "tap" => {
-            let once = match rest {
+enum Command {
+    Setup,
+    Inspect,
+    Tap { once: bool },
+    Run(Options),
+}
+
+fn command(args: &[String]) -> Result<Command> {
+    Ok(match args {
+        [cmd] if cmd == "setup" => Command::Setup,
+        [cmd] if cmd == "inspect" => Command::Inspect,
+        [cmd, rest @ ..] if cmd == "tap" => Command::Tap {
+            once: match rest {
                 [] => false,
                 [flag] if flag == "--once" => true,
                 _ => bail!(USAGE),
-            };
-            let mut db = connect()?;
+            },
+        },
+        _ => Command::Run(parse(args)?),
+    })
+}
+
+fn execute(command: Command) -> Result<()> {
+    let mut db = connect()?;
+    match command {
+        Command::Setup => {
+            setup(&mut db)?;
+            info!("setup done: schema, publication and replication slot exist");
+            Ok(())
+        }
+        Command::Inspect => inspect(&mut db),
+        Command::Tap { once } => {
             lock(&mut db)?;
             streaming::tap(&mut db, once)
         }
-        _ => {
-            let options = parse(&args)?;
-            let mut db = connect()?;
+        Command::Run(options) => {
             lock(&mut db)?;
             if options.streaming {
                 supervisor::run(&mut db, options.once, options.crash_at)
             } else {
                 polling::run(&mut db, options.once, options.crash_at)
             }
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let args = env::args().skip(1).collect::<Vec<_>>();
+    // A wrong command line is answered with the usage text, not with a log line.
+    let command = match command(&args) {
+        Ok(command) => command,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    logging::init();
+    match execute(command) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            error!("{e:#}");
+            ExitCode::FAILURE
         }
     }
 }

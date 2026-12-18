@@ -20,6 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, watch};
+use tracing::{debug, trace, warn};
 
 /// Upper bound on how long a durable position waits before the server is told.
 const STATUS_INTERVAL: Duration = Duration::from_secs(1);
@@ -67,6 +68,7 @@ impl Receiver {
         if durable.with_events {
             self.events_acked.store(true, Ordering::Relaxed);
         }
+        trace!(durable = %Lsn(durable.lsn), with_events = durable.with_events, "position handed to the client");
         self.client.update_applied_lsn(Lsn(durable.lsn));
     }
 
@@ -104,6 +106,7 @@ impl Receiver {
         }
         self.position = wal_end;
         self.last_idle = Some(Instant::now());
+        debug!(wal_end = %Lsn(wal_end), "idle marker");
         Some(Change::Idle { wal_end })
     }
 
@@ -152,12 +155,14 @@ pub async fn run(
         // Called after a status update that advanced the reported position was written.
         config = config.with_feedback_observer(FeedbackObserver::new(move |_| {
             if acked.load(Ordering::Relaxed) {
+                warn!(point = ?CrashAt::AfterFeedback, "crash injected; exiting with code 86");
                 std::process::exit(86)
             }
         }));
     }
     let mut client = ReplicationClient::connect(config).await?;
     client.wait_started().await?;
+    debug!(start = %Lsn(position), "replication started");
     let mut me = Receiver {
         client,
         decoder: Decoder::default(),
@@ -172,7 +177,11 @@ pub async fn run(
     loop {
         tokio::select! {
             received = me.client.recv() => {
-                let Some(received) = received? else { break };
+                let Some(received) = received? else {
+                    debug!("stream ended by the server");
+                    break;
+                };
+                trace!(?received, "received");
                 let keepalive = match &received {
                     ReplicationEvent::KeepAlive { wal_end, .. } => Some(wal_end.as_u64()),
                     _ => None,
@@ -188,6 +197,7 @@ pub async fn run(
                 }
                 if let (Some(until), Some(wal_end)) = (until, keepalive) {
                     if wal_end >= until.as_u64() && !me.decoder.in_transaction() {
+                        debug!(wal_end = %Lsn(wal_end), %until, "target reached");
                         break;
                     }
                 }
@@ -196,7 +206,10 @@ pub async fn run(
                 changed.map_err(|_| PeerStopped)?;
                 me.report();
             }
-            _ = me.stop.changed() => break,
+            _ = me.stop.changed() => {
+                debug!("stop requested");
+                break;
+            }
         }
     }
 
@@ -226,7 +239,9 @@ pub async fn run(
         .await
         .is_err()
     {
-        eprintln!("final position was not reported to the server in time");
+        warn!(durable = %Lsn(last.lsn), "final position was not reported to the server in time");
+    } else {
+        debug!(durable = %Lsn(last.lsn), "final position reported");
     }
     client.shutdown().await?;
     Ok(())

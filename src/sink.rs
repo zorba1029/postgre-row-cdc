@@ -5,7 +5,7 @@
 //! checkpoint never points past what is stored. Rows are sent in multi-row INSERTs: one
 //! round trip per row limited the Sink to about 10,000 rows/s (notes/measurement.md).
 use crate::{
-    event, lsn, now_ms,
+    event, lsn,
     pgoutput::{Change, Lsn},
     CrashAt, SLOT,
 };
@@ -14,6 +14,7 @@ use serde_json::Value;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tokio_postgres::{Client, NoTls, Statement};
+use tracing::{debug, info, trace, warn};
 
 /// A sink transaction is closed at a source transaction boundary once it holds this many rows,
 const BATCH_ROWS: usize = 1000;
@@ -71,6 +72,7 @@ struct Sink {
 impl Sink {
     fn crash(&self, point: CrashAt) {
         if self.crash_at == Some(point) {
+            warn!(?point, "crash injected; exiting with code 86");
             std::process::exit(86)
         }
     }
@@ -78,6 +80,7 @@ impl Sink {
     async fn open(&mut self) -> Result<()> {
         if !self.begun {
             self.db.batch_execute("BEGIN").await?;
+            trace!("sink transaction opened");
             self.begun = true;
         }
         Ok(())
@@ -104,13 +107,15 @@ impl Sink {
                 .context("stored a row of an unknown transaction")?;
             source.inserted += count;
         }
-        let now = now_ms();
+        debug!(rows = b.event.len(), "rows sent");
         for ((pos, index), json) in b.commit_lsn.iter().zip(&b.index).zip(&b.event) {
-            println!(
-                "{now} consumer {} commit={pos} #{index} before={} after={}",
-                json["op"].as_str().unwrap_or("?"),
-                json["before"],
-                json["after"]
+            info!(
+                op = %json["op"].as_str().unwrap_or("?"),
+                commit = %pos,
+                index,
+                before = %json["before"],
+                after = %json["after"],
+                "event"
             );
         }
         Ok(())
@@ -121,7 +126,7 @@ impl Sink {
         let Some(end) = self.pending.take() else {
             return Ok(());
         };
-        let with_events = self.rows > 0;
+        let (with_events, rows) = (self.rows > 0, self.rows);
         self.flush().await?;
         self.open().await?;
         self.db
@@ -134,12 +139,19 @@ impl Sink {
         self.begun = false;
         self.since = None;
         self.rows = 0;
+        debug!(
+            checkpoint = %lsn(end),
+            rows,
+            transactions = self.done.len(),
+            "sink transaction committed"
+        );
         for source in self.done.drain(..) {
-            println!(
-                "commit={} events={} inserted={}",
-                lsn(source.commit_lsn),
-                source.events,
-                source.inserted
+            info!(
+                commit = %lsn(source.commit_lsn),
+                xid = source.xid,
+                events = source.events,
+                inserted = source.inserted,
+                "stored"
             );
         }
         if with_events {
@@ -204,6 +216,7 @@ impl Sink {
             }
             Change::Idle { wal_end } => {
                 ensure!(self.current.is_none(), "idle marker inside a transaction");
+                debug!(wal_end = %lsn(wal_end), "idle advance");
                 // Never move the checkpoint backwards within a sink transaction.
                 self.pending = Some(self.pending.map_or(wal_end, |p| p.max(wal_end)));
                 self.close().await?;
@@ -225,6 +238,7 @@ pub async fn run(
     config.application_name("pg-row-cdc-sink");
     let (db, connection) = config.connect(NoTls).await?;
     let connection = tokio::spawn(connection);
+    debug!("sink connected");
     let insert = db
         .prepare(
             "WITH stored AS (
@@ -266,10 +280,12 @@ pub async fn run(
         if sink.begun {
             sink.db.batch_execute("ROLLBACK").await?;
         }
+        debug!("mailbox closed inside a transaction; rolled back");
     } else {
         sink.close().await?;
     }
     drop(sink);
+    debug!("sink stopped");
     match connection.await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => Err(anyhow::Error::from(e).context("sink connection")),

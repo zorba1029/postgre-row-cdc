@@ -4,13 +4,14 @@
 //! reports a newer position, so the slot stays where the sink checkpoint is and a later
 //! consumer run receives the same transactions again.
 use crate::{
-    database_url, event, lsn, now_ms,
+    database_url, event, lsn,
     pgoutput::{Change, Decoder},
     SLOT,
 };
 use anyhow::{bail, Context, Result};
 use pgwire_replication::{Lsn, ReplicationClient, ReplicationConfig, ReplicationEvent, TlsConfig};
 use postgres::{config::Host, Client};
+use tracing::info;
 
 const PUBLICATION: &str = "row_lab_pub";
 
@@ -59,7 +60,7 @@ pub fn tap(db: &mut Client, once: bool) -> Result<()> {
         .get(0);
     let target = Lsn::parse(&target).map_err(|e| anyhow::anyhow!("wal lsn: {e:?}"))?;
     let config = replication_config(&database_url(), start)?;
-    println!("tap ready: slot={SLOT} start={start} server_wal={target} (nothing is stored)");
+    info!(slot = %SLOT, %start, server_wal = %target, "tap ready (nothing is stored)");
 
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -69,17 +70,16 @@ pub fn tap(db: &mut Client, once: bool) -> Result<()> {
             client.wait_started().await?;
             let mut decoder = Decoder::default();
             while let Some(received) = client.recv().await? {
-                let t = now_ms();
                 match received {
                     ReplicationEvent::Begin { xid, final_lsn, .. } => {
                         decoder.begin(xid, final_lsn.as_u64())?;
-                        println!("{t} tap BEGIN xid={xid}");
+                        info!(xid, final_lsn = %final_lsn, "BEGIN");
                     }
                     ReplicationEvent::Commit {
                         lsn: at, end_lsn, ..
                     } => {
                         decoder.commit(at.as_u64(), end_lsn.as_u64())?;
-                        println!("{t} tap COMMIT commit={at} end={end_lsn}");
+                        info!(commit = %at, end = %end_lsn, "COMMIT");
                     }
                     ReplicationEvent::XLogData {
                         wal_start, data, ..
@@ -92,14 +92,15 @@ pub fn tap(db: &mut Client, once: bool) -> Result<()> {
                         }) => {
                             let event =
                                 event::to_json(&relation, op, before.as_ref(), after.as_ref())?;
-                            println!(
-                                "{t} tap {} wal={wal_start} before={} after={}",
-                                event["op"].as_str().unwrap_or("?"),
-                                event["before"],
-                                event["after"]
+                            info!(
+                                op = %event["op"].as_str().unwrap_or("?"),
+                                wal = %wal_start,
+                                before = %event["before"],
+                                after = %event["after"],
+                                "event"
                             );
                         }
-                        None => println!("{t} tap RELATION bytes={}", data.len()),
+                        None => info!(bytes = data.len(), "RELATION"),
                         Some(other) => bail!("unexpected {other:?}"),
                     },
                     ReplicationEvent::KeepAlive {
@@ -107,9 +108,7 @@ pub fn tap(db: &mut Client, once: bool) -> Result<()> {
                         reply_requested,
                         ..
                     } => {
-                        println!(
-                            "{t} tap KEEPALIVE wal_end={wal_end} reply_requested={reply_requested}"
-                        );
+                        info!(%wal_end, reply_requested, "KEEPALIVE");
                         if once && wal_end >= target && !decoder.in_transaction() {
                             break;
                         }
@@ -121,10 +120,10 @@ pub fn tap(db: &mut Client, once: bool) -> Result<()> {
                 }
             }
             let metrics = client.metrics();
-            println!(
-                "tap done: reported_flush={} feedback_sent={}",
-                lsn(metrics.last_applied_lsn().as_u64()),
-                metrics.feedback_sent()
+            info!(
+                reported_flush = %lsn(metrics.last_applied_lsn().as_u64()),
+                feedback_sent = metrics.feedback_sent(),
+                "tap done"
             );
             client.shutdown().await?;
             Ok(())
