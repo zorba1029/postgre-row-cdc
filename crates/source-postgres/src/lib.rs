@@ -8,8 +8,8 @@ pub mod streaming;
 
 pub use source::PgSource;
 
-use anyhow::{anyhow, ensure, Context};
-use cdc_core::{parse_lsn, Error, Lsn, SlotState, SLOT};
+use anyhow::{anyhow, Context};
+use cdc_core::{parse_lsn, Error, Lsn, SlotState, SourceId, SLOT};
 use pgwire_replication::PgWireError;
 use tokio_postgres::{Client, NoTls};
 
@@ -50,24 +50,34 @@ pub(crate) fn classify(error: anyhow::Error) -> Error {
     }
 }
 
-/// SQL connection for the start check, holding the lock that allows one pipeline per slot.
+/// SQL connection for the start check. It only reads: the slot itself allows one reader,
+/// and the sink allows one writer.
 pub async fn connect(url: &str) -> Result<Client, Error> {
     let (db, connection) = tokio_postgres::connect(url, NoTls)
         .await
         .map_err(|e| classify(e.into()))?;
     tokio::spawn(connection);
-    lock(&db).await?;
     Ok(db)
 }
 
-/// One pipeline per slot. The lock lives as long as the connection of `db`.
-async fn lock(db: &Client) -> Result<(), Error> {
-    let locked = async {
-        let row = db.query_one("SELECT pg_try_advisory_lock(7042219)", &[]);
-        ensure!(row.await?.get::<_, bool>(0), "consumer already running");
-        Ok(())
+/// Which server and database `db` is connected to, and the timeline the server is on.
+/// The system identifier is created with the data directory and survives restarts, so a
+/// different value means different data.
+pub async fn identity(db: &Client) -> Result<(SourceId, u32), Error> {
+    let read = async {
+        let row = db
+            .query_one(
+                "SELECT (SELECT system_identifier::text FROM pg_control_system()),
+                        current_database()::text,
+                        (SELECT timeline_id FROM pg_control_checkpoint())",
+                &[],
+            )
+            .await?;
+        let (system, database): (&str, &str) = (row.get(0), row.get(1));
+        let timeline = u32::try_from(row.get::<_, i32>(2)).context("timeline")?;
+        Ok((SourceId::new(system, database), timeline))
     };
-    locked.await.map_err(classify)
+    read.await.map_err(classify)
 }
 
 /// `None` if the slot does not exist.
@@ -75,7 +85,7 @@ pub async fn slot_state(db: &Client) -> Result<Option<SlotState>, Error> {
     let state = async {
         let row = db
             .query_opt(
-                "SELECT confirmed_flush_lsn::text, wal_status FROM pg_replication_slots WHERE slot_name=$1",
+                "SELECT confirmed_flush_lsn::text, wal_status, active_pid FROM pg_replication_slots WHERE slot_name=$1",
                 &[&SLOT],
             )
             .await?;
@@ -87,6 +97,9 @@ pub async fn slot_state(db: &Client) -> Result<Option<SlotState>, Error> {
         Ok(Some(SlotState {
             confirmed,
             lost: row.get::<_, Option<&str>>(1) == Some("lost"),
+            active_pid: row
+                .get::<_, Option<i32>>(2)
+                .and_then(|pid| u32::try_from(pid).ok()),
         }))
     };
     state.await.map_err(classify)

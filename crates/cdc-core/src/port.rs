@@ -2,7 +2,7 @@
 //! events go, and how both are opened again after a failure. The pipeline (`cdc-engine`)
 //! depends on these only; `cdc-testkit` implements them without a database.
 use crate::{Change, Error, Lsn, Op, Relation, Tuple};
-use std::{future::Future, sync::Arc};
+use std::{fmt, future::Future, sync::Arc};
 
 /// What the sink has made durable. Every change at or before `lsn` is stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,16 +53,33 @@ pub trait Source: Send + 'static {
 
 /// Where events are stored. The pipeline decides when to commit; how many events travel
 /// together inside one commit is the implementation's business.
+///
+/// The contract (notes/v0.4-spec.md 3.2), written for a sink that cannot store events and
+/// position in one transaction:
+///
+/// - S1. When `commit(p)` returns `Ok`, every event written since the last commit and the
+///   position `p` are durable.
+/// - S2. When `commit` fails or its future is dropped, any front part of those events may
+///   have been stored, and the position may or may not have been. This includes a call that
+///   completes on the server after the pipeline has given it up.
+/// - S3. The stored position is recorded only after every event at or before it is stored,
+///   and it never moves back.
+/// - S4. An event that arrives again with the same key `(commit_lsn, index)` either changes
+///   nothing or can be recognised by a consumer through that key.
+/// - S5. Before a run the sink's state can be read: [`SinkState`], through
+///   [`Connector::inspect`].
+/// - S6. One writer. [`Connector::open`] makes the sink it returns the only one that may
+///   commit; a `commit` of a sink opened earlier fails with an error that is not transient.
 pub trait Sink: Send + 'static {
     /// Takes one event. The implementation may hold it back until `commit`.
     fn write(&mut self, event: RowEvent) -> impl Future<Output = Result<(), Error>> + Send;
 
-    /// Makes everything written so far durable. When it returns, every change that ends at
-    /// or before `position` is stored. Called only between two source transactions.
+    /// Makes everything written so far durable (S1). Called only between two source
+    /// transactions. Fails, not transiently, when another sink was opened since (S6).
     fn commit(&mut self, position: Lsn) -> impl Future<Output = Result<(), Error>> + Send;
 
     /// Drops what was written since the last `commit`. A sink that cannot take events back
-    /// may keep them: they arrive again with the same key on the next run.
+    /// may keep them: they arrive again with the same key on the next run (S4).
     fn discard(&mut self) -> impl Future<Output = Result<(), Error>> + Send;
 
     fn close(self) -> impl Future<Output = Result<(), Error>> + Send;
@@ -75,17 +92,56 @@ pub struct SlotState {
     pub confirmed: Option<Lsn>,
     /// The server removed WAL the slot still needed.
     pub lost: bool,
+    /// A connection is reading the slot: the server process that serves it.
+    pub active_pid: Option<u32>,
+}
+
+/// Which source a stream of changes comes from. The pipeline only compares two of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceId(String);
+
+impl SourceId {
+    /// `system` identifies the server's data, `database` the database in it.
+    pub fn new(system: &str, database: &str) -> Self {
+        Self(format!("{system}/{database}"))
+    }
+}
+
+impl fmt::Display for SourceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// What the sink says about itself before a run (S5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SinkState {
+    /// Nothing says that this sink was ever set up for a source: it is new, or it was lost
+    /// and replaced.
+    Uninitialised,
+    Initialised {
+        /// The source this sink was set up for,
+        source: SourceId,
+        /// and the timeline that source was on.
+        timeline: u32,
+        /// Every change that ends at or before it is stored.
+        checkpoint: Lsn,
+    },
 }
 
 /// What is read before each run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartState {
-    /// The position the sink recorded; `None` when nothing was stored yet.
-    pub checkpoint: Option<Lsn>,
+    /// The source that is about to be read,
+    pub source: SourceId,
+    /// and the timeline it is on. It changes when a standby is promoted or the server is
+    /// restored to a point in time: positions of the old timeline mean nothing on the new one.
+    pub timeline: u32,
     /// `None` when the slot does not exist.
     pub slot: Option<SlotState>,
     /// End of the server's WAL right now.
     pub wal_end: Lsn,
+    pub sink: SinkState,
 }
 
 /// Opens the source and the sink, once per run.
@@ -96,6 +152,7 @@ pub trait Connector {
     fn inspect(&mut self) -> impl Future<Output = Result<StartState, Error>> + Send;
 
     /// `start` is where the source starts sending; 0 means the slot's own position.
+    /// The sink it returns is from now on the only one that may commit (S6).
     fn open(
         &mut self,
         start: Lsn,

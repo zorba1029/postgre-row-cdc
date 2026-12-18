@@ -120,13 +120,11 @@ pub async fn run<S: Source>(
     };
     // The sink's checkpoint may be ahead of what the server was told (a stop between the
     // commit and the report). If nothing new arrives, no commit follows that would report
-    // it, so it is reported now. 0 means there is no checkpoint.
-    if start > 0 {
-        me.source.report(Durable {
-            lsn: start,
-            with_events: false,
-        });
-    }
+    // it, so it is reported now.
+    me.source.report(Durable {
+        lsn: start,
+        with_events: false,
+    });
 
     loop {
         tokio::select! {

@@ -1,0 +1,57 @@
+Apply the sink contract: start state, generation, no advisory lock
+
+With source and sink in different servers the pipeline can meet a sink
+that does not belong to its source, a source that went back in time, and
+a second pipeline writing to the same sink. The start check now sees
+these, and the sink allows one writer (v0.4-spec 3.2-3.4, step 4).
+
+cdc-core
+- The sink contract S1-S6 is written on the Sink trait.
+- StartState carries the source's identity (SourceId) and timeline and a
+  SinkState: uninitialised, or initialised with source, timeline and
+  checkpoint. SlotState says whether a connection is reading the slot.
+
+cdc-engine
+- start_check returns the start position, always the sink's checkpoint,
+  and refuses: no slot, invalidated slot, uninitialised sink, sink of
+  another source, another timeline, slot ahead of the checkpoint,
+  checkpoint beyond the end of the source's WAL.
+- A slot in use is waited for, 30 s at most, then the run ends.
+- Fixed: the 30 s started again on every restart, so with a slot taken
+  by another pipeline and an unreliable connection the pipeline never
+  ended. Found by the simulation (4 of 200 seeds made no progress).
+- The start position is always reported to the source after opening.
+
+source-postgres, sink-postgres, apps/cdc
+- row_checkpoint records system_identifier, database, timeline and a
+  generation. cdc setup writes that row from the source's
+  pg_control_system / pg_control_checkpoint and the slot's position;
+  an initialised sink is left unchanged.
+- PgSink raises the generation when it opens and moves the checkpoint
+  only while the generation is its own. Otherwise the sink transaction
+  is rolled back and the run ends with "superseded".
+- The advisory lock is gone. The pipeline only reads from the source.
+- The start check compares the two servers' identities, so a sink that
+  is the source under another host name is refused as well.
+
+cdc-testkit
+- The Append sink records a position, in a step separate from the
+  events that can fail or be cut off. Both sink modes keep to the
+  generation.
+- Disaster: lost slot, replaced sink, other source, promoted source,
+  source taken back, slot taken by another pipeline. Each must end the
+  run with its error. Also a rival that opens the sink during a run,
+  and a slot that stays busy for a while after the previous life.
+
+scripts/verify.sh: new conditions match (five refusals), one (second
+pipeline ends after 30 s, start right after kill -9, superseded pipeline
+ends), i7 (WAL the source writes while idle, with and without the
+pipeline).
+
+Checked: make check; make sim SEEDS=50000, 0 failures; mutations of the
+start check each detected (identity 81, timeline 71, WAL end 55, busy
+slot 69 of 2,000 seeds); verify.sh with ROUNDS=6 BIG_ROWS=100000, ALL
+PASS, i7: 0 bytes of WAL in 45 s without and with the pipeline;
+make verifier-check. Not run: make verify with its defaults.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>

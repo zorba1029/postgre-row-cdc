@@ -1,5 +1,6 @@
+use crate::Disaster;
 use crate::{FakeSource, MemorySink, Record, World};
-use cdc_core::{Connector, Error, Lsn, SlotState, StartState};
+use cdc_core::{Connector, Error, Lsn, SinkState, SlotState, StartState};
 
 pub struct FakeConnector {
     world: World,
@@ -30,13 +31,31 @@ impl Connector for FakeConnector {
         self.connect()?;
         let mut state = self.world.state();
         state.record.push(Record::Inspected);
+        // A source that was taken back ends before the position the sink recorded, and its
+        // slot went back with it.
+        let wal_end = if state.struck == Some(Disaster::Rewound) {
+            state.checkpoint.saturating_sub(1)
+        } else {
+            state.script.wal_end
+        };
+        let active_pid = state.slot_in_use().then_some(7);
         Ok(StartState {
-            checkpoint: state.checkpoint,
+            source: state.source.clone(),
+            timeline: state.timeline,
             slot: Some(SlotState {
-                confirmed: Some(state.confirmed),
+                confirmed: Some(state.confirmed.min(wal_end)),
                 lost: state.slot_lost,
+                active_pid,
             }),
-            wal_end: state.script.wal_end,
+            wal_end,
+            sink: match &state.sink_home {
+                None => SinkState::Uninitialised,
+                Some((source, timeline)) => SinkState::Initialised {
+                    source: source.clone(),
+                    timeline: *timeline,
+                    checkpoint: state.checkpoint,
+                },
+            },
         })
     }
 

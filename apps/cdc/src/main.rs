@@ -2,7 +2,7 @@ mod connector;
 mod tap;
 
 use anyhow::{bail, ensure, Context, Result};
-use cdc_core::{NoProbe, Point, Probe};
+use cdc_core::{NoProbe, Point, Probe, SLOT};
 use cdc_engine::supervisor;
 use cdc_telemetry as logging;
 use postgres::{config::Host, Client, NoTls};
@@ -12,7 +12,7 @@ use std::{
     process::ExitCode,
     time::{SystemTime, UNIX_EPOCH},
 };
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 const USAGE: &str = "cdc setup             create the table, publication and slot on the source and the tables on the sink
 cdc inspect           print the events stored in the sink
@@ -66,17 +66,6 @@ fn ensure_separate(source: &str, sink: &str) -> Result<()> {
     Ok(())
 }
 
-/// One consumer per slot: `tap` reads the slot the pipeline reads.
-/// The lock lives as long as this connection.
-fn lock(db: &mut Client) -> Result<()> {
-    ensure!(
-        db.query_one("SELECT pg_try_advisory_lock(7042219)", &[])?
-            .get::<_, bool>(0),
-        "consumer already running"
-    );
-    Ok(())
-}
-
 /// Ctrl+C or SIGTERM.
 async fn stop_requested() {
     #[cfg(unix)]
@@ -93,7 +82,6 @@ async fn stop_requested() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-/// The streaming pipeline. Its connector holds the advisory lock on its own connection.
 /// `--crash-at`: ends the process with code 86 at one point, to test replay.
 struct CrashProbe(Point);
 
@@ -134,19 +122,53 @@ fn setup() -> Result<()> {
     ensure_separate(&source, &sink)?;
     let mut db = connect(&source, "source")?;
     db.batch_execute(include_str!("../../../sql/source.sql"))?;
-    if db
+    let existed = db
         .query_opt(
-            "SELECT 1 FROM pg_replication_slots WHERE slot_name='row_lab_slot'",
-            &[],
+            "SELECT 1 FROM pg_replication_slots WHERE slot_name=$1",
+            &[&SLOT],
         )?
-        .is_none()
-    {
+        .is_some();
+    if !existed {
         db.query_one(
-            "SELECT slot_name FROM pg_create_logical_replication_slot('row_lab_slot','pgoutput')",
-            &[],
+            "SELECT slot_name FROM pg_create_logical_replication_slot($1,'pgoutput')",
+            &[&SLOT],
         )?;
     }
-    connect(&sink, "sink")?.batch_execute(include_str!("../../../sql/sink.sql"))?;
+    // What the sink is initialised with: the source it belongs to and the slot's position.
+    let home = db.query_one(
+        "SELECT (SELECT system_identifier::text FROM pg_control_system()),
+                current_database()::text,
+                (SELECT timeline_id FROM pg_control_checkpoint()),
+                confirmed_flush_lsn::text
+         FROM pg_replication_slots WHERE slot_name=$1",
+        &[&SLOT],
+    )?;
+    let (system, database, timeline): (String, String, i32) =
+        (home.get(0), home.get(1), home.get(2));
+    let position: Option<String> = home.get(3);
+    let position = position.context("the slot has no confirmed position")?;
+
+    let mut db = connect(&sink, "sink")?;
+    db.batch_execute(include_str!("../../../sql/sink.sql"))?;
+    // An initialised sink is left as it is, whatever it says: only the start check decides
+    // whether it fits this source.
+    let initialised = db.execute(
+        "INSERT INTO public.row_checkpoint(slot_name,system_identifier,database,timeline,generation,end_lsn)
+         VALUES ($1,$2,$3,$4,0,$5::text::pg_lsn) ON CONFLICT (slot_name) DO NOTHING",
+        &[&SLOT, &system, &database, &timeline, &position],
+    )? == 1;
+    match (initialised, existed) {
+        (true, false) => {
+            info!(source = %format_args!("{system}/{database}"), %position, "sink initialised")
+        }
+        // The slot was there before this sink: whatever an earlier sink held is not in it.
+        (true, true) => warn!(
+            source = %format_args!("{system}/{database}"),
+            %position,
+            "sink initialised at the position of a slot that existed before; changes before it are not in this sink"
+        ),
+        (false, _) => info!("the sink was initialised before; left unchanged"),
+    }
     Ok(())
 }
 
@@ -221,15 +243,11 @@ fn execute(command: Command) -> Result<()> {
     match command {
         Command::Setup => {
             setup()?;
-            info!("setup done: table, publication and slot on the source, tables on the sink");
+            info!("setup done: table, publication and slot on the source, tables and checkpoint on the sink");
             Ok(())
         }
         Command::Inspect => inspect(&mut connect(&sink_url(), "sink")?),
-        Command::Tap { once } => {
-            let mut db = connect(&source_url(), "source")?;
-            lock(&mut db)?;
-            tap::run(&mut db, once)
-        }
+        Command::Tap { once } => tap::run(&mut connect(&source_url(), "source")?, once),
         Command::Run(options) => stream(options.once, options.crash_at),
     }
 }

@@ -1,17 +1,19 @@
 #!/bin/sh
 # Checks completion conditions 2-9 of notes/v0.2-spec.md with source and sink in different
-# PostgreSQL servers, and that nothing of the pipeline is stored in the source.
+# PostgreSQL servers, and conditions 1, 3, 4 and 6 of notes/v0.4-spec.md: nothing of the
+# pipeline is stored in the source (sep), an idle pipeline makes the source write no WAL
+# (i7), a sink that does not fit the source is refused (match), one pipeline per slot (one).
 # Uses its own throw-away containers on ports 55433 (source) and 55443 (sink); the lab is not touched.
 #   BIG_ROWS=1000000  rows of the single large transaction (condition 9)
 #   ROUNDS=12         crash rounds (condition 3)
 #   RSS_LIMIT_MB=100  memory bound for condition 9
-#   ONLY="4 6"        run only these conditions
+#   ONLY="4 6"        run only these conditions (i7 alone takes three minutes)
 set -eu
 C=pg-row-cdc-verify
 BIG_ROWS=${BIG_ROWS:-1000000}
 ROUNDS=${ROUNDS:-12}
 RSS_LIMIT_MB=${RSS_LIMIT_MB:-100}
-ONLY=${ONLY:-"4 6 5 stop 3 9 8 7"}
+ONLY=${ONLY:-"4 6 5 stop 3 9 match one 8 7 i7"}
 SOURCE_PORT=55433
 SINK_PORT=55443
 bin=./target/debug
@@ -177,6 +179,102 @@ c9() { # one large transaction does not grow memory
   pass "9 large transaction: $BIG_ROWS rows in $(($(date +%s) - started)) s, peak RSS $((max / 1024)) MB"
 }
 
+# refused LABEL LOG TEXT: a run ends at once with TEXT, without a retry.
+refused() {
+  rc=0
+  "$bin/cdc" --once >"$logs/$2" 2>&1 || rc=$?
+  [ "$rc" != 0 ] && [ "$rc" != 86 ] || fail "match $1: the run started"
+  grep -q "$3" "$logs/$2" || fail "match $1: wrong message"
+  [ "$(restarts "$2")" = 0 ] || fail "match $1: retried"
+}
+
+cmatch() { # a sink that does not fit the source is refused
+  qs "CREATE TABLE keep AS TABLE row_checkpoint"
+  put_back() { qs "TRUNCATE row_checkpoint; INSERT INTO row_checkpoint TABLE keep"; }
+  qs "TRUNCATE row_checkpoint"
+  refused "empty sink" uninitialised "the sink is not initialised"
+  put_back
+  qs "UPDATE row_checkpoint SET system_identifier = '1'"
+  refused "sink of another source" other "a different source"
+  put_back
+  qs "UPDATE row_checkpoint SET timeline = timeline + 1"
+  refused "timeline" timeline "is on timeline"
+  put_back
+  # As after the source was taken back to an earlier state: its WAL ends before the checkpoint.
+  qs "UPDATE row_checkpoint SET end_lsn = 'FFFF/0'"
+  refused "source taken back" rewound "beyond the end of the source's WAL"
+  put_back
+  qs "DROP TABLE keep"
+  # The source under another host name, given as the sink.
+  CDC_SINK_URL=postgresql://postgres:local_only@localhost:$SOURCE_PORT/row_lab \
+    refused "sink is the source" same "source and sink are the same database"
+  "$bin/cdc" --once >"$logs/fits" 2>&1 || fail "match: a fitting sink was refused"
+  state_ok || fail "match state differs"
+  pass "match: refused an empty sink, a sink of another source, another timeline, a source taken back, and the source as its own sink"
+}
+
+cone() { # one pipeline per slot and per sink
+  consumer_start first
+  sleep 2
+  alive || fail "one: consumer did not start"
+  t0=$(date +%s)
+  rc=0
+  "$bin/cdc" >"$logs/second" 2>&1 || rc=$?
+  waited=$(($(date +%s) - t0))
+  [ "$rc" != 0 ] || fail "one: a second pipeline ran"
+  grep -q "in use by another connection" "$logs/second" || fail "one: wrong message"
+  [ "$waited" -ge 25 ] || fail "one: the second pipeline gave up after $waited s"
+  alive || fail "one: the first pipeline stopped"
+  # A killed pipeline's connection may still be known to the server: the next start waits.
+  kill -9 "$cp"
+  wait "$cp" 2>/dev/null || :
+  "$bin/cdc" --once >"$logs/after-kill" 2>&1 || fail "one: no start right after a kill"
+  # Another pipeline opens the sink while this one is running: this one must end.
+  consumer_start old
+  sleep 2
+  qs "UPDATE row_checkpoint SET generation = generation + 1"
+  "$bin/producer" create fenced 1 >/dev/null
+  for _ in $(seq 1 15); do
+    alive || break
+    sleep 1
+  done
+  alive && fail "one: a superseded pipeline kept running"
+  rc=0
+  wait "$cp" || rc=$?
+  [ "$rc" != 0 ] || fail "one: a superseded pipeline ended with code 0"
+  grep -q "superseded" "$logs/old" || fail "one: wrong message for a superseded pipeline"
+  [ "$(restarts old)" = 0 ] || fail "one: a superseded pipeline retried"
+  "$bin/cdc" --once >"$logs/takeover" 2>&1 || fail "one: the next pipeline did not start"
+  state_ok || fail "one state differs"
+  pass "one: second pipeline ended after $waited s, start right after kill -9, superseded pipeline ended"
+}
+
+ci7() { # an idle pipeline does not make the source write WAL
+  # Fixed settings: nothing but the checkpointer writes WAL on its own, every 30 s at most.
+  pg_start -c autovacuum=off -c checkpoint_timeout=30s
+  # WAL written in 45 s, measured after the server has come to rest: a checkpoint and the
+  # snapshot record that follows it are behind, and no further one is due without new WAL.
+  quiet() {
+    q "INSERT INTO other SELECT generate_series(1,1000)"
+    sleep 50
+    w0=$(q "SELECT pg_current_wal_lsn()")
+    sleep 45
+    q "SELECT pg_current_wal_lsn() - '$w0'"
+  }
+  without=$(quiet)
+  consumer_start idle
+  sleep 2
+  alive || fail "i7 consumer did not start"
+  before=$(q "SELECT confirmed_flush_lsn FROM pg_replication_slots")
+  with=$(quiet)
+  alive || fail "i7 consumer exited"
+  [ "$(q "SELECT confirmed_flush_lsn > '$before' FROM pg_replication_slots")" = t ] || fail "i7 slot did not advance"
+  [ "$with" = "$without" ] || fail "i7 source wrote $with bytes of WAL with the pipeline, $without without"
+  kill -TERM "$cp"
+  wait "$cp" || :
+  pass "i7 idle source: $without bytes of WAL in 45 s without the pipeline, $with with it; the slot advanced meanwhile"
+}
+
 c8() { # refuses to start when the slot is ahead of the checkpoint
   "$bin/producer" create skipped 1 >/dev/null
   q "SELECT pg_replication_slot_advance('row_lab_slot', pg_current_wal_lsn())" >/dev/null
@@ -232,7 +330,7 @@ for c in 3 9; do
 done
 source_is_clean || fail "the source holds tables of the pipeline"
 pass "separation: no row_events or row_checkpoint in the source"
-for c in 8 7; do
+for c in match one 8 7 i7; do
   if wants $c; then c$c; fi
 done
 echo "ALL PASS: $ONLY"

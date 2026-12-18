@@ -3,7 +3,10 @@ mod error;
 mod port;
 
 pub use error::Error;
-pub use port::{Connector, Durable, RowEvent, Sink, SlotState, Source, SourceEvent, StartState};
+pub use port::{
+    Connector, Durable, RowEvent, Sink, SinkState, SlotState, Source, SourceEvent, SourceId,
+    StartState,
+};
 use std::{str::FromStr, sync::Arc};
 
 /// Name of the replication slot; also the key of the sink checkpoint.

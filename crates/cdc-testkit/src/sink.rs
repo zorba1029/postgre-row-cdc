@@ -6,14 +6,38 @@ pub struct MemorySink {
     world: World,
     /// Written since the last commit.
     pending: Vec<RowEvent>,
+    /// The number this sink was opened with. It may commit while no later one exists.
+    generation: u64,
 }
 
 impl MemorySink {
+    /// Opening a sink makes every sink opened before it unable to commit.
     pub(crate) fn open(world: World) -> Self {
+        let generation = {
+            let mut state = world.state();
+            state.generation += 1;
+            state.generation
+        };
         Self {
             world,
             pending: vec![],
+            generation,
         }
+    }
+
+    /// Whether this sink may still commit: it is initialised and no later one was opened.
+    fn turned_down(&self) -> Option<Error> {
+        let mut state = self.world.state();
+        if state.sink_home.is_none() {
+            return Some(Error::fatal("memory sink: the sink is not initialised"));
+        }
+        if state.generation != self.generation {
+            state.record.push(Record::Superseded);
+            return Some(Error::fatal(
+                "memory sink: superseded by a sink that was opened later",
+            ));
+        }
+        None
     }
 
     /// What is left of the uncommitted events when they are given up: nothing in a
@@ -55,8 +79,36 @@ impl Sink for MemorySink {
                 state.record.push(Record::CommitFailed { stored: false });
                 return Err(Error::transient("memory sink: commit failed"));
             }
-            let events = self.pending.len();
+        }
+        // Uncommitted events stay pending; dropping the sink decides what is left of them.
+        if let Some(refused) = self.turned_down() {
+            return Err(refused);
+        }
+        let events = self.pending.len();
+        let transactional = {
+            let mut state = self.world.state();
             state.keep(self.pending.drain(..));
+            let transactional = state.mode == SinkMode::Transactional;
+            if transactional {
+                state.committed(position, events);
+            }
+            transactional
+        };
+        if !transactional {
+            // A log stores the position in a step of its own. The process may die in
+            // between, the step may fail, or a later sink may have been opened meanwhile.
+            self.world.step().await;
+            if let Some(refused) = self.turned_down() {
+                return Err(refused);
+            }
+            let mut state = self.world.state();
+            let faults = state.faults;
+            if state.rng.one_in(faults.commit_fails) {
+                state.record.push(Record::CommitFailed { stored: true });
+                return Err(Error::transient(
+                    "memory sink: events stored, position not recorded",
+                ));
+            }
             state.committed(position, events);
         }
         // The process may die here: stored, but the pipeline never learns it.

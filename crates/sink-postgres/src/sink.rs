@@ -1,15 +1,19 @@
 //! The PostgreSQL sink: owns the SQL connection, the open sink transaction and the checkpoint.
 //!
 //! Events and checkpoint are stored in one transaction, so the checkpoint never points past
-//! what is stored. Rows are sent in multi-row INSERTs: one round trip per row limited the
+//! what is stored. The checkpoint row also carries a generation: opening the sink raises it,
+//! and a commit goes through only while it is unchanged, so of two pipelines only the one
+//! that opened the sink last can write (`cdc_core::Sink`, S6). Rows are sent in multi-row INSERTs: one round trip per row limited the
 //! sink to about 10,000 rows/s (notes/measurement.md).
 use crate::event;
 use anyhow::{bail, Context, Result};
-use cdc_core::{lsn, parse_lsn, Error, Lsn, Point, Probe, RowEvent, Sink, SLOT};
+use cdc_core::{
+    lsn, parse_lsn, Error, Lsn, Point, Probe, RowEvent, Sink, SinkState, SourceId, SLOT,
+};
 use serde_json::Value;
 use std::sync::Arc;
 use tokio::task::JoinHandle;
-use tokio_postgres::{Client, NoTls, Statement};
+use tokio_postgres::{error::SqlState, Client, NoTls, Statement};
 use tracing::{debug, info, trace};
 
 /// Rows held in memory before they are sent as one INSERT.
@@ -50,21 +54,33 @@ pub async fn connect(url: &str) -> Result<Client, Error> {
     opened.await.map_err(classify)
 }
 
-/// The position the sink recorded: every transaction ending at or before it is stored.
-/// `None` when nothing was stored yet.
-pub async fn checkpoint(db: &Client) -> Result<Option<Lsn>, Error> {
+/// What the sink says about itself: the source it was set up for and the position up to
+/// which every transaction is stored. A sink without that record, or without the table that
+/// holds it, is not initialised.
+pub async fn state(db: &Client) -> Result<SinkState, Error> {
     let read = async {
         let row = db
             .query_opt(
-                "SELECT end_lsn::text FROM public.row_checkpoint WHERE slot_name=$1",
+                "SELECT system_identifier, database, timeline, end_lsn::text
+                 FROM public.row_checkpoint WHERE slot_name=$1",
                 &[&SLOT],
             )
-            .await?;
-        row.map(|row| {
-            let text: &str = row.get(0);
-            parse_lsn(text).with_context(|| format!("checkpoint: {text}"))
+            .await;
+        let row = match row {
+            Ok(Some(row)) => row,
+            Ok(None) => return Ok(SinkState::Uninitialised),
+            Err(e) if e.code() == Some(&SqlState::UNDEFINED_TABLE) => {
+                return Ok(SinkState::Uninitialised)
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let (system, database): (&str, &str) = (row.get(0), row.get(1));
+        let text: &str = row.get(3);
+        Ok(SinkState::Initialised {
+            source: SourceId::new(system, database),
+            timeline: u32::try_from(row.get::<_, i32>(2)).context("timeline")?,
+            checkpoint: parse_lsn(text).with_context(|| format!("checkpoint: {text}"))?,
         })
-        .transpose()
     };
     read.await.map_err(classify)
 }
@@ -92,6 +108,8 @@ pub struct PgSink {
     insert: Statement,
     checkpoint: Statement,
     probe: Arc<dyn Probe>,
+    /// The number this sink was opened with. It may commit while it is the newest.
+    generation: i64,
     /// Source transactions with rows in the open sink transaction, in arrival order.
     sources: Vec<Source>,
     /// The sink transaction has been started on the server.
@@ -119,18 +137,32 @@ impl PgSink {
  SELECT (commit_lsn - '0/0')::int8, count(*) FROM stored GROUP BY 1",
             )
             .await?;
+        // Only the sink that was opened last may commit: the position moves only where the
+        // generation is still this one's.
         let checkpoint = db
             .prepare(
-                "INSERT INTO public.row_checkpoint VALUES ($1,$2::text::pg_lsn)
- ON CONFLICT(slot_name) DO UPDATE SET end_lsn=greatest(row_checkpoint.end_lsn,excluded.end_lsn)",
+                "UPDATE public.row_checkpoint SET end_lsn=greatest(end_lsn,$2::text::pg_lsn)
+ WHERE slot_name=$1 AND generation=$3",
             )
             .await?;
+        let opened = db
+            .query_opt(
+                "UPDATE public.row_checkpoint SET generation=generation+1
+ WHERE slot_name=$1 RETURNING generation",
+                &[&SLOT],
+            )
+            .await?;
+        let generation: i64 = opened
+            .context("the sink is not initialised; run `cdc setup`")?
+            .get(0);
+        debug!(generation, "sink opened");
         Ok(Self {
             db,
             connection,
             insert,
             checkpoint,
             probe,
+            generation,
             sources: vec![],
             begun: false,
             buffer: Buffer::default(),
@@ -219,9 +251,21 @@ impl PgSink {
         let with_events = !self.sources.is_empty();
         self.flush().await?;
         self.open().await?;
-        self.db
-            .execute(&self.checkpoint, &[&SLOT, &lsn(position)])
+        let moved = self
+            .db
+            .execute(&self.checkpoint, &[&SLOT, &lsn(position), &self.generation])
             .await?;
+        if moved == 0 {
+            // Nothing of this transaction is kept: the events go with the rollback.
+            self.db.batch_execute("ROLLBACK").await?;
+            self.begun = false;
+            self.sources.clear();
+            bail!(
+                "superseded: another pipeline opened this sink after this one (generation {}), \
+                 or the sink was initialised again. Only one pipeline may write to a sink",
+                self.generation
+            );
+        }
         if with_events {
             self.probe.reached(Point::MidSink);
         }
