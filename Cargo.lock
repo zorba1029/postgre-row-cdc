@@ -148,6 +148,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cdc-testkit"
+version = "0.3.0"
+dependencies = [
+ "cdc-core",
+ "cdc-engine",
+ "tokio",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"

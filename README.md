@@ -87,6 +87,7 @@ Cargo 워크스페이스다. 실행 파일은 `cdc`(v0.2까지의 이름은 `con
 | `crates/source-postgres` | 복제 스트림(`PgSource`), pgoutput 디코더, 슬롯 상태 조회 |
 | `crates/sink-postgres` | 결과 저장(`PgSink`), JSON 이벤트 |
 | `crates/cdc-telemetry` | 로그 초기화 |
+| `crates/cdc-testkit` | 시험용: 가짜 소스, 메모리 Sink, 고장 주입, 불변식 검사기. DB 없이 엔진을 실행한다 |
 | `apps/cdc` | CLI, 소스와 Sink의 조합(`PgConnector`), 폴링 모드, `tap` |
 | `apps/producer` | 주문 생성기 |
 | `sql/` | `source.sql`(원본 테이블과 Publication), `sink.sql`(결과 테이블과 체크포인트), `state-check.sql` |
