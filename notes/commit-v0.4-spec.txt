@@ -1,0 +1,66 @@
+Add the v0.4 spec: separate source and sink, verifier, workload generator
+
+Phase 4 stops the engine from writing to the source and checks the result
+with a program that does not share the engine's code. The spec was
+reviewed twice by independent readers before it was settled; section 10
+lists each finding and what was done with it.
+
+notes/v0.4-spec.md (new)
+- What stops holding once source and sink are different instances: the
+  sink can be lost or swapped alone, source and sink can be mismatched,
+  the advisory lock no longer limits the run to one engine, one side can
+  hang alone, and the verdict SQL can no longer join events with the
+  source table.
+- Sink contract S1-S6, written for a sink that cannot share a
+  transaction (Kafka). S6 is new: one writer, enforced by a generation
+  number raised in open and checked in commit.
+- Restart position: the checkpoint in the sink; the slot is only
+  cross-checked. row_checkpoint also records system identifier,
+  timeline, database and generation.
+- Start check refuses: an uninitialised sink, a different source, a
+  changed timeline, a checkpoint beyond the source's WAL end (a source
+  restored from a disk snapshot), besides the three existing cases. An
+  active slot is retried for 30 s, because a killed engine's walsender
+  may still be there.
+- Timeouts live in cdc-engine (sink write/commit 30 s, connect and
+  inspect 10 s). Source silence is not treated as a failure; an idle
+  connection is probed instead.
+- Workload generator: seeded sessions, multi-statement transactions,
+  rollbacks and savepoints, long and large transactions, TOAST values
+  with random content, two-phase commit, and one marker row per
+  transaction in orders.origin with a journal of what was committed.
+- verifier: final-state comparison, per-event comparison against a
+  second slot read through test_decoding (key: xid and index), and
+  comparison with the workload journal.
+- Kafka contract experiment outside the workspace, right after the
+  contract change, with Sink and Connector both implemented and more
+  than one partition.
+- 13 completion conditions, 11 steps, 10 decisions (all taken as
+  proposed on 2026-12-19).
+
+Checked in a throw-away PostgreSQL 17 container before writing:
+test_decoding is in the image; a LOGIN REPLICATION role can stream,
+read pg_replication_slots and run IDENTIFY_SYSTEM but cannot read the
+table; test_decoding's COMMIT position is the end of the commit record
+while the engine's commit_lsn is its start.
+
+Not checked yet, noted in the dev-log for the step that needs it:
+whether the replication client can request a reply, how long the server
+keeps a dead walsender, and the server's behaviour when streaming is
+requested from a position beyond a rewound source.
+
+notes/pg-row-dev-plan-spec.md
+- Phase 4 steps follow the spec: verifier final-state comparison first
+  (step 2), polling mode removed with the separation (step 3), Kafka
+  experiment at step 5, timeouts as a new step 7.
+- Phase 8 gets step 5: investigate resuming after a source failover and
+  high availability of the engine. Neither was in any phase.
+- cdc needs replication only, not table reads. Disk-full injection
+  moves to Phase 9. Open items updated.
+
+notes/dev-log-v0.4.md (new): step table, the facts checked, what the
+first draft got wrong, the decisions.
+
+No code changes.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
