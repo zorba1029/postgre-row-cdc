@@ -79,11 +79,16 @@ fn name() -> impl Strategy<Value = String> {
     "[^\\x00]{0,12}"
 }
 
+/// A value as it is on the wire: always text. Some texts are numbers and booleans, so that
+/// columns of those types get values that fit, and values that do not.
 fn cell() -> impl Strategy<Value = Cell> {
     prop_oneof![
-        Just(Cell::Null),
-        Just(Cell::Unchanged),
-        ".{0,20}".prop_map(Cell::Text),
+        2 => Just(Cell::Null),
+        1 => Just(Cell::Unchanged),
+        4 => ".{0,20}".prop_map(Cell::Text),
+        4 => any::<i64>().prop_map(|n| Cell::Text(n.to_string())),
+        2 => prop_oneof![Just("t"), Just("f"), Just("NaN"), Just("-0"), Just("1.5"), Just("5e-324")]
+            .prop_map(|s| Cell::Text(s.to_owned())),
     ]
 }
 
@@ -100,6 +105,8 @@ fn oid() -> impl Strategy<Value = u32> {
 fn type_oid() -> impl Strategy<Value = u32> {
     prop_oneof![
         Just(20u32),
+        Just(16),
+        Just(701),
         Just(25),
         Just(1007),
         Just(16500),
@@ -112,7 +119,12 @@ fn type_message() -> impl Strategy<Value = Message> {
     (
         prop_oneof![Just(16500u32), Just(16501), Just(20)],
         prop_oneof![Just(String::new()), name()],
-        name(),
+        prop_oneof![
+            name(),
+            Just("int8".to_owned()),
+            Just("bool".to_owned()),
+            Just("float4".to_owned())
+        ],
     )
         .prop_map(|(oid, schema, name)| Message::Type(oid, schema, name))
 }
@@ -170,15 +182,52 @@ fn message() -> impl Strategy<Value = Message> {
 
 /// A relation as it was announced: schema, name, identity, columns, and the names its
 /// column types had at that moment.
-type Announced = (String, String, u8, Vec<ColumnSpec>, Vec<String>);
+type Announced = (String, String, u8, Vec<ColumnSpec>, Vec<(String, Carried)>);
+
+/// How the values of a type are carried, as notes/v0.5-spec.md 3.3 says it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Carried {
+    Bool,
+    Int,
+    Float,
+    Text,
+}
+
+impl Carried {
+    /// The value a text becomes, or `None` if it does not fit the type.
+    fn value(self, text: &str) -> Option<Cell> {
+        match self {
+            Self::Text => Some(Cell::Text(text.to_owned())),
+            Self::Bool => match text {
+                "t" => Some(Cell::Bool(true)),
+                "f" => Some(Cell::Bool(false)),
+                _ => None,
+            },
+            Self::Int => text.parse().ok().map(Cell::Int),
+            Self::Float => match text {
+                "NaN" | "Infinity" | "-Infinity" => Some(Cell::Text(text.to_owned())),
+                _ => {
+                    let number: f64 = text.parse().ok()?;
+                    if !number.is_finite() {
+                        None
+                    } else if number.to_bits() == (-0.0f64).to_bits() {
+                        Some(Cell::Text(text.to_owned()))
+                    } else {
+                        Some(Cell::Float(number))
+                    }
+                }
+            },
+        }
+    }
+}
 
 /// What the protocol says about a stream of messages, written without the decoder's code.
 #[derive(Default)]
 struct Model {
     in_txn: bool,
     relations: HashMap<u32, Announced>,
-    /// Names the server gave to types.
-    types: HashMap<u32, String>,
+    /// What the server said about types: the name, and how values are carried.
+    types: HashMap<u32, (String, Carried)>,
 }
 
 /// What the model expects from one message.
@@ -193,12 +242,19 @@ enum Expected {
 }
 
 impl Model {
-    fn fits(&self, oid: u32, tuples: &[&Vec<Cell>]) -> bool {
-        self.in_txn
-            && self
-                .relations
-                .get(&oid)
-                .is_some_and(|r| tuples.iter().all(|t| t.len() == r.3.len()))
+    /// The tuple as the decoder must hand it on, or `None` if the message must be refused.
+    fn tuple(&self, oid: u32, wire: &[Cell]) -> Option<Vec<Cell>> {
+        let relation = self.relations.get(&oid).filter(|_| self.in_txn)?;
+        if wire.len() != relation.4.len() {
+            return None;
+        }
+        wire.iter()
+            .zip(&relation.4)
+            .map(|(cell, (_, carried))| match cell {
+                Cell::Text(text) => carried.value(text),
+                other => Some(other.clone()),
+            })
+            .collect()
     }
 
     fn apply(&mut self, message: &Message) -> Expected {
@@ -220,7 +276,7 @@ impl Model {
                 identity,
                 columns,
             } => {
-                let types = columns.iter().map(|c| self.type_name(c.1)).collect();
+                let types = columns.iter().map(|c| self.type_of(c.1)).collect();
                 self.relations.insert(
                     *oid,
                     (
@@ -234,12 +290,19 @@ impl Model {
                 Expected::Nothing
             }
             Message::Type(oid, schema, name) => {
-                let name = if schema.is_empty() {
-                    name.clone()
+                // Only a name in pg_catalog (an empty schema) says what the values are.
+                let said = if schema.is_empty() {
+                    let carried = match name.as_str() {
+                        "bool" => Carried::Bool,
+                        "int2" | "int4" | "int8" | "oid" => Carried::Int,
+                        "float4" | "float8" => Carried::Float,
+                        _ => Carried::Text,
+                    };
+                    (name.clone(), carried)
                 } else {
-                    format!("{schema}.{name}")
+                    (format!("{schema}.{name}"), Carried::Text)
                 };
-                self.types.insert(*oid, name);
+                self.types.insert(*oid, said);
                 Expected::Nothing
             }
             Message::Origin(..) | Message::Logical(..) => Expected::Nothing,
@@ -251,48 +314,53 @@ impl Model {
             {
                 Expected::Truncate(oids.clone(), options & 1 != 0, options & 2 != 0)
             }
-            Message::Insert(oid, new) if self.fits(*oid, &[new]) => {
-                Expected::Row(*oid, RowOp::Insert, Old::None, Some(new.clone()))
-            }
-            Message::Update(oid, old, new)
-                if self.fits(*oid, &[new]) && old.iter().all(|(_, o)| self.fits(*oid, &[o])) =>
-            {
+            Message::Insert(oid, new) => match self.tuple(*oid, new) {
+                Some(new) => Expected::Row(*oid, RowOp::Insert, Old::None, Some(new)),
+                None => Expected::Error,
+            },
+            Message::Update(oid, old, new) => {
                 let old = match old {
-                    None => Old::None,
-                    Some((kind, cells)) => old_of(*kind, cells),
+                    None => Some(Old::None),
+                    Some((kind, cells)) => self.tuple(*oid, cells).map(|t| old_of(*kind, t)),
                 };
-                Expected::Row(*oid, RowOp::Update, old, Some(new.clone()))
+                match (old, self.tuple(*oid, new)) {
+                    (Some(old), Some(new)) => Expected::Row(*oid, RowOp::Update, old, Some(new)),
+                    _ => Expected::Error,
+                }
             }
-            Message::Delete(oid, kind, old) if self.fits(*oid, &[old]) => {
-                Expected::Row(*oid, RowOp::Delete, old_of(*kind, old), None)
-            }
+            Message::Delete(oid, kind, old) => match self.tuple(*oid, old) {
+                Some(old) => Expected::Row(*oid, RowOp::Delete, old_of(*kind, old), None),
+                None => Expected::Error,
+            },
             _ => Expected::Error,
         }
     }
 }
 
 impl Model {
-    /// Built-in types have their names whatever the server says; the three the tests use
-    /// are written out here, apart from the decoder's table.
-    fn type_name(&self, oid: u32) -> String {
+    /// Built-in types have their names and kinds whatever the server says; the ones the
+    /// tests use are written out here, apart from the decoder's table.
+    fn type_of(&self, oid: u32) -> (String, Carried) {
         match oid {
-            20 => "int8".into(),
-            25 => "text".into(),
-            1007 => "_int4".into(),
+            20 => ("int8".into(), Carried::Int),
+            16 => ("bool".into(), Carried::Bool),
+            701 => ("float8".into(), Carried::Float),
+            25 => ("text".into(), Carried::Text),
+            1007 => ("_int4".into(), Carried::Text),
             _ => self
                 .types
                 .get(&oid)
                 .cloned()
-                .unwrap_or_else(|| format!("oid:{oid}")),
+                .unwrap_or_else(|| (format!("oid:{oid}"), Carried::Text)),
         }
     }
 }
 
-fn old_of(kind: u8, cells: &[Cell]) -> Old {
+fn old_of(kind: u8, cells: Vec<Cell>) -> Old {
     if kind == b'K' {
-        Old::Key(cells.to_vec())
+        Old::Key(cells)
     } else {
-        Old::Full(cells.to_vec())
+        Old::Full(cells)
     }
 }
 
@@ -327,12 +395,13 @@ fn observed(model: &Model, answer: anyhow::Result<Option<Change>>) -> Expected {
                 .map(|c| (c.name.clone(), c.type_oid, c.is_key))
                 .collect();
             assert_eq!(&seen, columns);
-            let names: Vec<String> = relation
+            let names: Vec<&str> = relation
                 .columns
                 .iter()
-                .map(|c| c.type_name.clone())
+                .map(|c| c.type_name.as_str())
                 .collect();
-            assert_eq!(&names, types);
+            let expected: Vec<&str> = types.iter().map(|t| t.0.as_str()).collect();
+            assert_eq!(names, expected);
             Expected::Row(relation.oid, op, old, new)
         }
         Ok(Some(Change::Truncate {

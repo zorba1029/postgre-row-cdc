@@ -215,6 +215,24 @@ fn setup_sink() -> Result<()> {
     let position = position.context("the slot has no confirmed position")?;
 
     let mut db = connect(&sink, "sink")?;
+    // Events of the first format are not converted (notes/v0.5-spec.md, decision 8).
+    let old_format = db
+        .query_opt(
+            "SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('public.row_events')
+             AND attname = 'event' AND NOT attisdropped
+             AND NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('public.row_events')
+                             AND attname = 'schema_version' AND NOT attisdropped)",
+            &[],
+        )?
+        .is_some();
+    if old_format {
+        bail!(
+            "the sink holds events in the format of an earlier version, which this version \
+             does not read or convert. Start over: drop public.row_events and \
+             public.row_checkpoint in the sink and the slot {SLOT} on the source, then run \
+             `cdc setup`"
+        );
+    }
     db.batch_execute(include_str!("../../../sql/sink.sql"))?;
     // An initialised sink is left as it is, whatever it says: only the start check decides
     // whether it fits this source.
@@ -233,15 +251,21 @@ fn setup_sink() -> Result<()> {
 
 fn inspect(db: &mut Client) -> Result<()> {
     let rows = db.query(
-        "SELECT commit_lsn::text,event_index,event::text FROM public.row_events ORDER BY commit_lsn,event_index",
+        "SELECT e.commit_lsn::text, e.event_index, s.schema_name || '.' || s.table_name,
+                e.schema_version, e.event::text
+         FROM public.row_events e
+         JOIN public.row_schemas s ON s.relation_oid = e.relation_oid AND s.version = e.schema_version
+         ORDER BY e.commit_lsn, e.event_index",
         &[],
     )?;
     for row in rows {
         println!(
-            "{} #{} {}",
+            "{} #{} {} v{} {}",
             row.get::<_, String>(0),
             row.get::<_, i32>(1),
-            row.get::<_, String>(2)
+            row.get::<_, String>(2),
+            row.get::<_, i32>(3),
+            row.get::<_, String>(4)
         );
     }
     Ok(())

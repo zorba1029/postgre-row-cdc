@@ -117,6 +117,15 @@ tx="SELECT commit_lsn, event_index, xid FROM row_events WHERE xid = (
       SELECT xid FROM row_events WHERE event->'after'->>'origin' IS NOT NULL
       GROUP BY xid HAVING count(*) >= 3 ORDER BY xid LIMIT 1) ORDER BY event_index"
 
+# An event made up for a damage: the columns it is inserted into, the schema version it
+# points to (the table has one), and the event itself with a marker, if one is given.
+into="commit_lsn, event_index, xid, relation_oid, schema_version, event"
+version="(SELECT relation_oid FROM row_schemas), (SELECT version FROM row_schemas)"
+event() { echo "'{\"v\":2,\"op\":\"INSERT\",\"key\":null,\"before\":null,\"after\":{\"id\":1,\"origin\":${1:+\"}${1:-null}${1:+\"}}}'"; }
+# One event of the load that has a new row.
+with_row="SELECT commit_lsn, event_index FROM row_events
+          WHERE event->'after'->>'origin' IS NOT NULL ORDER BY commit_lsn, event_index LIMIT 1"
+
 compare="events --wait 0 --keep"
 label="undamaged events"
 expect 0 missing=0 extra=0 different=0 misordered=0
@@ -137,6 +146,26 @@ damage "changed value" "UPDATE row_events e SET event = jsonb_set(e.event, '{aft
 expect 1 missing=0 extra=0 different=1 misordered=0
 restore
 pass "a changed value is reported as different"
+
+# The value is the same and its type is not: a number stored as a text.
+damage "changed type" "UPDATE row_events e
+  SET event = jsonb_set(e.event, '{after,total_cents}', to_jsonb(e.event#>>'{after,total_cents}'))
+  FROM ($with_row) t WHERE (e.commit_lsn, e.event_index) = (t.commit_lsn, t.event_index)"
+[ "$(qs "SELECT count(*) FROM row_events e, keep k WHERE (e.commit_lsn, e.event_index) = (k.commit_lsn, k.event_index)
+         AND jsonb_typeof(e.event#>'{after,total_cents}') = 'string'
+         AND e.event#>>'{after,total_cents}' = k.event#>>'{after,total_cents}'")" = 1 ] ||
+  fail "changed type: the damage was not made"
+expect 1 missing=0 extra=0 different=1 misordered=0
+restore
+pass "a number stored as a text of the same digits is reported as different"
+
+# The event points to a schema version that is not recorded: nobody can say what it is of.
+damage "unrecorded schema version" "UPDATE row_events e SET schema_version = 99
+  FROM ($with_row) t WHERE (e.commit_lsn, e.event_index) = (t.commit_lsn, t.event_index)"
+expect 1 extra=0 misordered=0
+[ "$(number missing)" -ge 1 ] || fail "unrecorded schema version: missing=$(number missing)"
+restore
+pass "an event that points to a schema version that is not recorded is reported"
 
 damage "changed old value" "UPDATE row_events e SET event = jsonb_set(e.event, '{before,customer}', '\"tampered\"')
   FROM (SELECT commit_lsn, event_index FROM row_events
@@ -159,15 +188,15 @@ expect 1 missing=0 extra=0 different=2 misordered=0
 restore
 pass "two events that exchanged places are reported as different"
 
-damage "added event" "INSERT INTO row_events
-  SELECT commit_lsn, max(event_index) + 1, xid, '{\"op\":\"INSERT\",\"table\":\"public.orders\",\"before\":null,\"after\":{\"id\":\"1\"}}'
+damage "added event" "INSERT INTO row_events($into)
+  SELECT commit_lsn, max(event_index) + 1, xid, $version, $(event)
   FROM ($tx) t GROUP BY commit_lsn, xid"
 expect 1 missing=0 extra=1 different=0 misordered=0
 restore
 pass "an event the server did not decode is reported as extra"
 
-damage "added transaction" "INSERT INTO row_events
-  SELECT max(commit_lsn) + 1, 0, 4000000000, '{\"op\":\"INSERT\",\"table\":\"public.orders\",\"before\":null,\"after\":{\"id\":\"1\"}}'
+damage "added transaction" "INSERT INTO row_events($into)
+  SELECT max(commit_lsn) + 1, 0, 4000000000, $version, $(event)
   FROM row_events"
 expect 1 missing=0 extra=1 different=0 misordered=0
 restore
@@ -198,7 +227,6 @@ rolled=$(grep '"outcome":"rolled_back"' "$dir/journal" | sed -n '2s/.*"marker":"
 undone=$(grep '"outcome":"committed"' "$dir/journal" | grep '"undone":true' |
   sed -n '1s/.*"marker":"\([^"]*\)".*{"kind":"[a-z_]*","n":\([0-9]*\),"rows":[0-9]*,"undone":true}.*/\1.n\2/p')
 [ -n "$committed" ] && [ -n "$rolled" ] && [ -n "$undone" ] || fail "journal: no transaction to damage ($committed/$rolled/$undone)"
-event() { echo "'{\"op\":\"INSERT\",\"table\":\"public.orders\",\"before\":null,\"after\":{\"id\":\"1\",\"origin\":\"$1\"}}'"; }
 
 damage "removed transaction" "DELETE FROM row_events WHERE xid =
   (SELECT xid FROM row_events WHERE event->'after'->>'origin' = '$committed')"
@@ -206,17 +234,17 @@ expect 1 missing=1 duplicated=0 rolled_back_present=0 undone_present=0 unrecorde
 restore
 pass "a committed transaction that is not in the sink is reported as missing"
 
-damage "transaction twice" "INSERT INTO row_events SELECT max(commit_lsn) + 1, 0, 4000000000, $(event "$committed") FROM row_events"
+damage "transaction twice" "INSERT INTO row_events($into) SELECT max(commit_lsn) + 1, 0, 4000000000, $version, $(event "$committed") FROM row_events"
 expect 1 missing=0 duplicated=1 rolled_back_present=0
 restore
 pass "a committed transaction that is in the sink twice is reported as duplicated"
 
-damage "rolled back marker" "INSERT INTO row_events SELECT max(commit_lsn) + 1, 0, 4000000000, $(event "$rolled") FROM row_events"
+damage "rolled back marker" "INSERT INTO row_events($into) SELECT max(commit_lsn) + 1, 0, 4000000000, $version, $(event "$rolled") FROM row_events"
 expect 1 missing=0 duplicated=0 rolled_back_present=1 undone_present=0 unrecorded=0
 restore
 pass "an event of a transaction that was rolled back is reported"
 
-damage "rolled back statement" "INSERT INTO row_events SELECT max(commit_lsn) + 1, 0, 4000000000, $(event "$undone") FROM row_events"
+damage "rolled back statement" "INSERT INTO row_events($into) SELECT max(commit_lsn) + 1, 0, 4000000000, $version, $(event "$undone") FROM row_events"
 expect 1 missing=0 duplicated=0 rolled_back_present=0 undone_present=1 unrecorded=0
 restore
 pass "an event of a statement whose savepoint was rolled back is reported"
@@ -228,7 +256,7 @@ expect 1 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement
 restore
 pass "a statement with fewer rows in the sink than it wrote is reported"
 
-damage "unknown transaction" "INSERT INTO row_events SELECT max(commit_lsn) + 1, 0, 4000000000, $(event "r1.s0.t999999") FROM row_events"
+damage "unknown transaction" "INSERT INTO row_events($into) SELECT max(commit_lsn) + 1, 0, 4000000000, $version, $(event "r1.s0.t999999") FROM row_events"
 expect 1 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 unrecorded=1
 restore
 pass "a transaction of the load that the journal does not know is reported as unrecorded"

@@ -2,7 +2,7 @@
 //!
 //! Table-agnostic: it turns one pgoutput message into one typed [`Change`]. How a row is
 //! stored belongs to the sink.
-use crate::types;
+use crate::types::{self, Kind};
 use anyhow::{bail, ensure, Context, Result};
 use cdc_core::{Change, Column, Lsn, Old, Relation, RowOp, Tuple, Value};
 use std::{collections::HashMap, sync::Arc};
@@ -47,16 +47,21 @@ impl<'a> Reader<'a> {
         Ok(s)
     }
 
-    fn tuple(&mut self, columns: usize) -> Result<Tuple> {
-        ensure!(self.count()? == columns, "column count mismatch");
-        (0..columns)
-            .map(|_| {
+    /// One value for each of `kinds`, the kinds of the relation's columns.
+    fn tuple(&mut self, kinds: &[Kind]) -> Result<Tuple> {
+        ensure!(self.count()? == kinds.len(), "column count mismatch");
+        kinds
+            .iter()
+            .enumerate()
+            .map(|(column, kind)| {
                 Ok(match self.byte()? {
                     b'n' => Value::Null,
                     b'u' => Value::Unchanged,
                     b't' => {
                         let len = self.u32()? as usize;
-                        Value::Text(std::str::from_utf8(self.take(len)?)?.to_owned())
+                        let text = std::str::from_utf8(self.take(len)?)?.to_owned();
+                        types::convert(*kind, text)
+                            .with_context(|| format!("column {}", column + 1))?
                     }
                     tag => bail!("unsupported tuple tag {tag}"),
                 })
@@ -87,9 +92,11 @@ enum Parsed {
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Decoder {
-    relations: HashMap<u32, Arc<Relation>>,
-    /// Names the server gave for types that are not built in.
-    types: HashMap<u32, String>,
+    /// Each relation with the kinds of its columns' values.
+    relations: HashMap<u32, (Arc<Relation>, Arc<[Kind]>)>,
+    /// Names the server gave for types that are not built in, and how their values are
+    /// carried.
+    types: HashMap<u32, (String, Kind)>,
     in_txn: bool,
 }
 
@@ -138,12 +145,12 @@ impl Decoder {
             }
             tag @ (b'I' | b'U' | b'D') => {
                 ensure!(self.in_txn, "row outside transaction");
-                let relation = self
+                let (relation, kinds) = self
                     .relations
                     .get(&r.u32()?)
                     .context("unknown relation")?
                     .clone();
-                let n = relation.columns.len();
+                let n = &kinds[..];
                 let (op, old, new) = match tag {
                     b'I' => {
                         ensure!(r.byte()? == b'N', "expected new tuple");
@@ -183,10 +190,8 @@ impl Decoder {
                 let relations = (0..count)
                     .map(|_| {
                         let oid = r.u32()?;
-                        self.relations
-                            .get(&oid)
-                            .cloned()
-                            .context("unknown relation")
+                        let known = self.relations.get(&oid).context("unknown relation")?;
+                        Ok(known.0.clone())
                     })
                     .collect::<Result<Vec<_>>>()?;
                 ensure!(!relations.is_empty(), "truncate of no relation");
@@ -241,16 +246,24 @@ impl Decoder {
                 end_lsn,
             } => Some(self.commit(commit_lsn, end_lsn)?),
             Parsed::Relation(relation) => {
-                self.relations.insert(relation.oid, Arc::new(relation));
+                let kinds = relation
+                    .columns
+                    .iter()
+                    .map(|c| self.kind(c.type_oid))
+                    .collect();
+                self.relations
+                    .insert(relation.oid, (Arc::new(relation), kinds));
                 None
             }
             Parsed::Type(oid, schema, name) => {
-                let name = if schema.is_empty() {
-                    name
+                // Only a name in `pg_catalog` (sent as an empty schema) says what the values
+                // are: an enum of the user's called `bool` does not.
+                let named = if schema.is_empty() {
+                    (types::kind_by_name(&name), name)
                 } else {
-                    format!("{schema}.{name}")
+                    (Kind::Text, format!("{schema}.{name}"))
                 };
-                self.types.insert(oid, name);
+                self.types.insert(oid, (named.1, named.0));
                 None
             }
             Parsed::Row(change) => Some(change),
@@ -262,12 +275,18 @@ impl Decoder {
     /// before the Relation that uses it.
     fn type_name(&self, oid: u32) -> String {
         types::built_in(oid)
-            .or_else(|| self.types.get(&oid).cloned())
+            .or_else(|| self.types.get(&oid).map(|named| named.0.clone()))
             .unwrap_or_else(|| types::unknown(oid))
     }
 
-    /// Transaction start. Public because a replication client may hand over BEGIN and COMMIT
-    /// already parsed, and the decoder still has to track the transaction boundary.
+    fn kind(&self, oid: u32) -> Kind {
+        if types::built_in(oid).is_some() {
+            types::kind(oid)
+        } else {
+            self.types.get(&oid).map_or(Kind::Text, |named| named.1)
+        }
+    }
+
     /// `commit_time`: microseconds since 1970-01-01 UTC.
     pub fn begin(&mut self, xid: u32, final_lsn: Lsn, commit_time: i64) -> Result<Change> {
         ensure!(!self.in_txn, "nested BEGIN");
@@ -359,12 +378,19 @@ pub mod testing {
             match cell {
                 Value::Null => m.push(b'n'),
                 Value::Unchanged => m.push(b'u'),
-                Value::Text(s) => {
+                // The text the server prints for the value.
+                value => {
+                    let s = match value {
+                        Value::Text(s) => s.clone(),
+                        Value::Bool(b) => if *b { "t" } else { "f" }.to_owned(),
+                        Value::Int(n) => n.to_string(),
+                        Value::Float(f) => f.to_string(),
+                        Value::Null | Value::Unchanged => unreachable!(),
+                    };
                     m.push(b't');
                     m.extend((s.len() as u32).to_be_bytes());
                     m.extend(s.bytes());
                 }
-                other => panic!("the server sends text only, not {other:?}"),
             }
         }
         m
@@ -380,6 +406,10 @@ pub mod testing {
 
     pub fn text(s: &str) -> Value {
         Value::Text(s.to_owned())
+    }
+
+    pub fn int(n: i64) -> Value {
+        Value::Int(n)
     }
 
     pub fn type_message(oid: u32, schema: &str, name: &str) -> Vec<u8> {
@@ -462,7 +492,7 @@ mod tests {
         assert!(d.in_transaction());
         assert_eq!(d.decode(&orders(b'f')).unwrap(), None);
 
-        let new = [text("5"), text("created")];
+        let new = [int(5), text("created")];
         let Some(Change::Row {
             relation,
             op,
@@ -497,7 +527,7 @@ mod tests {
             (RowOp::Insert, Old::None, Some(new.to_vec()))
         );
 
-        let paid = [text("5"), text("paid")];
+        let paid = [int(5), text("paid")];
         let update = row(b'U', ORDERS, &[tuple(b'O', &new), tuple(b'N', &paid)]);
         let Some(Change::Row {
             op,
@@ -541,7 +571,7 @@ mod tests {
     #[test]
     fn update_without_old_tuple_and_with_key_tuple() {
         let mut d = decoder_in_txn(b'd');
-        let new = [text("5"), text("paid")];
+        let new = [int(5), text("paid")];
         let Some(Change::Row { old, .. }) =
             d.decode(&row(b'U', ORDERS, &[tuple(b'N', &new)])).unwrap()
         else {
@@ -549,7 +579,7 @@ mod tests {
         };
         assert_eq!(old, Old::None);
 
-        let key = [text("5"), Value::Null];
+        let key = [int(5), Value::Null];
         let update = row(b'U', ORDERS, &[tuple(b'K', &key), tuple(b'N', &new)]);
         let Some(Change::Row { old, .. }) = d.decode(&update).unwrap() else {
             panic!("expected a row")
@@ -591,7 +621,7 @@ mod tests {
             ],
         );
         d.decode(&wide).unwrap();
-        let cells = [text("1"), text("ok"), text("5"), text("{1,2}"), text("?")];
+        let cells = [int(1), text("ok"), int(5), text("{1,2}"), text("?")];
         let Some(Change::Row { relation, .. }) = d
             .decode(&row(b'I', ORDERS, &[tuple(b'N', &cells)]))
             .unwrap()
@@ -604,6 +634,87 @@ mod tests {
             .map(|c| c.type_name.as_str())
             .collect();
         assert_eq!(names, ["int8", "public.mood", "int8", "_int4", "oid:16502"]);
+    }
+
+    #[test]
+    fn values_are_carried_by_the_type_of_their_column() {
+        let mut d = Decoder::default();
+        // A domain over boolean, and an enum of the user's that is called `bool`.
+        d.decode(&type_message(16501, "", "bool")).unwrap();
+        d.decode(&type_message(16502, "public", "bool")).unwrap();
+        d.decode(&begin(1)).unwrap();
+        let typed = relation(
+            ORDERS,
+            "public",
+            "typed",
+            b'd',
+            &[
+                ("id", 20, true),
+                ("b", 16, false),
+                ("f", 701, false),
+                ("r", 700, false),
+                ("n", 1700, false),
+                ("j", 3802, false),
+                ("flag", 16501, false),
+                ("mood", 16502, false),
+            ],
+        );
+        d.decode(&typed).unwrap();
+        let wire = |texts: [&str; 8]| {
+            let cells: Vec<Value> = texts.iter().map(|s| text(s)).collect();
+            row(b'I', ORDERS, &[tuple(b'N', &cells)])
+        };
+        let Some(Change::Row { new, .. }) = d
+            .decode(&wire([
+                "-9223372036854775808",
+                "t",
+                "5e-324",
+                "0.1",
+                "1.50",
+                "null",
+                "f",
+                "t",
+            ]))
+            .unwrap()
+        else {
+            panic!("expected a row")
+        };
+        assert_eq!(
+            new.unwrap(),
+            vec![
+                Value::Int(i64::MIN),
+                Value::Bool(true),
+                Value::Float(5e-324),
+                Value::Float(0.1),
+                text("1.50"),
+                text("null"),
+                Value::Bool(false),
+                text("t"),
+            ]
+        );
+        let Some(Change::Row { new, .. }) = d
+            .decode(&wire(["1", "f", "NaN", "-0", "NaN", "{}", "t", "f"]))
+            .unwrap()
+        else {
+            panic!("expected a row")
+        };
+        assert_eq!(
+            new.unwrap()[2..4],
+            [text("NaN"), text("-0")],
+            "what a JSON number cannot say stays text"
+        );
+
+        // A text that does not fit its column: refused, and the decoder is as it was.
+        let before = d.clone();
+        for bad in [
+            ["x", "t", "1", "1", "1", "1", "t", "t"],
+            ["1", "true", "1", "1", "1", "1", "t", "t"],
+            ["1", "t", "one", "1", "1", "1", "t", "t"],
+            ["1", "t", "1", "1", "1", "1", "yes", "t"],
+        ] {
+            assert!(d.decode(&wire(bad)).is_err());
+            assert_eq!(d, before);
+        }
     }
 
     #[test]
@@ -668,8 +779,8 @@ mod tests {
     #[test]
     fn null_and_unchanged_toast_cells() {
         let mut d = decoder_in_txn(b'f');
-        let old = [text("값"), text("x")];
-        let new = [Value::Unchanged, Value::Null];
+        let old = [int(7), text("값")];
+        let new = [Value::Null, Value::Unchanged];
         let update = row(b'U', ORDERS, &[tuple(b'O', &old), tuple(b'N', &new)]);
         let Some(Change::Row { new: after, .. }) = d.decode(&update).unwrap() else {
             panic!("expected a row")
@@ -679,7 +790,7 @@ mod tests {
 
     #[test]
     fn rejects_protocol_violations() {
-        let new = tuple(b'N', &[text("5"), text("created")]);
+        let new = tuple(b'N', &[int(5), text("created")]);
         let insert = row(b'I', ORDERS, std::slice::from_ref(&new));
 
         // row before BEGIN, COMMIT before BEGIN, nested BEGIN
@@ -693,7 +804,7 @@ mod tests {
             .decode(&row(b'I', ORDERS + 1, std::slice::from_ref(&new)))
             .is_err());
         assert!(d
-            .decode(&row(b'I', ORDERS, &[tuple(b'N', &[text("5")])]))
+            .decode(&row(b'I', ORDERS, &[tuple(b'N', &[int(5)])]))
             .is_err());
         let mut binary = row(b'I', ORDERS, &[]);
         binary.extend([b'N', 0, 2, b'b', 0, 0, 0, 1, 7, b'n']);
@@ -719,9 +830,9 @@ mod tests {
             &[("id", 20, true), ("status", 25, false), ("note", 25, false)],
         );
         d.decode(&wider).unwrap();
-        let three = tuple(b'N', &[text("5"), text("created"), Value::Null]);
+        let three = tuple(b'N', &[int(5), text("created"), Value::Null]);
         assert!(d.decode(&row(b'I', ORDERS, &[three])).is_ok());
-        let two = tuple(b'N', &[text("5"), text("created")]);
+        let two = tuple(b'N', &[int(5), text("created")]);
         assert!(d.decode(&row(b'I', ORDERS, &[two])).is_err());
     }
 }

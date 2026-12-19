@@ -2,7 +2,7 @@
 use crate::{
     classify,
     pgoutput::{from_postgres_time, Decoder},
-    streaming::replication_config,
+    streaming::{self, replication_config},
 };
 use anyhow::Result;
 use cdc_core::{Durable, Error, Point, Probe, Source, SourceEvent};
@@ -79,8 +79,7 @@ impl PgSource {
                     probe.reached(Point::AfterFeedback);
                 }
             }));
-        let mut client = ReplicationClient::connect(config).await?;
-        client.wait_started().await?;
+        let client = streaming::open(config).await?;
         debug!(start = %Lsn(start), silence_limit = ?server_timeout, "replication started");
         Ok(Self {
             client,

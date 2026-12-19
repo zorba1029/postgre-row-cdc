@@ -513,6 +513,32 @@ for c in 3 9; do
 done
 source_is_clean || fail "the source holds tables of the pipeline"
 pass "separation: no row_events or row_checkpoint in the source"
+# What was stored above, after crashes and restarts at every point (condition 3 of v0.5 in
+# part): events of format 2 with numbers as numbers, each pointing to the one version of the
+# table's schema, which says what the source's catalog says.
+if [ "$(events)" -gt 0 ]; then
+  [ "$(qs "SELECT count(*) || ' ' || min(version) || ' ' || min(schema_name || '.' || table_name) || ' ' || min(replica_identity::text) FROM row_schemas")" = "1 1 public.orders f" ] ||
+    fail "schema: versions are $(qs "SELECT relation_oid, version, table_name, first_commit_lsn FROM row_schemas ORDER BY 1, 2" | tr '\n' ' ')"
+  [ "$(qs "SELECT relation_oid FROM row_schemas")" = "$(q "SELECT 'public.orders'::regclass::oid")" ] ||
+    fail "schema: the version is not of the source's table"
+  [ "$(qs "SELECT string_agg((c->>'name') || ':' || (c->>'type') || ':' || (c->>'type_oid') || ':' || (c->>'type_mod'), ',' ORDER BY n)
+           FROM row_schemas, jsonb_array_elements(columns) WITH ORDINALITY AS t(c, n)")" = \
+    "$(q "SELECT string_agg(attname || ':' || typname || ':' || atttypid::int8 || ':' || atttypmod, ',' ORDER BY attnum)
+          FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid
+          WHERE attrelid = 'public.orders'::regclass AND attnum > 0 AND NOT attisdropped")" ] ||
+    fail "schema: the recorded columns are not the catalog's"
+  odd=$(qs "SELECT count(*) FROM row_events e
+            LEFT JOIN row_schemas s ON s.relation_oid = e.relation_oid AND s.version = e.schema_version
+            WHERE s.version IS NULL OR e.xid IS NULL OR e.event->>'v' <> '2' OR e.event ? 'table'
+               OR e.commit_time IS NULL OR e.commit_time NOT BETWEEN now() - interval '1 day' AND now() + interval '1 minute'
+               OR e.event->'key' <> 'null'
+               OR (e.event->'after' <> 'null' AND (jsonb_typeof(e.event#>'{after,id}') <> 'number'
+                   OR jsonb_typeof(e.event#>'{after,total_cents}') <> 'number'
+                   OR jsonb_typeof(e.event#>'{after,customer}') <> 'string'))
+               OR (e.event->'before' <> 'null' AND jsonb_typeof(e.event#>'{before,id}') <> 'number')")
+  [ "$odd" = 0 ] || fail "schema: $odd events are not of format 2, or lack their transaction, time or schema version"
+  pass "schema: $(events) events of format 2, numbers as numbers, all pointing to one version that equals the catalog"
+fi
 # The role everything above ran with. The server must refuse it the table, and it must own
 # nothing: neither in this database nor among the objects shared by all databases.
 denied() { # role sql

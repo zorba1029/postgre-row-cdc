@@ -132,6 +132,14 @@ fn load(source: &mut Client, work: &mut Client, upto: &str) -> Result<(u64, u64)
             &[],
         )?
         .get(0);
+    // The plugin prints values as the session that reads the slot is set; these are the
+    // settings the pipeline's replication session has.
+    source
+        .batch_execute(
+            "SET datestyle = 'ISO'; SET intervalstyle = 'postgres'; SET extra_float_digits = 3;
+             SET timezone = 'UTC'; SET bytea_output = 'hex'",
+        )
+        .context("setting how the reference prints values")?;
     let mut tx = work.transaction()?;
     let reader = source
         .copy_out(&format!(
@@ -279,12 +287,20 @@ mod sink {
     }
 
     pub fn events(from: &str, upto: &str) -> String {
+        // The table of an event is in the schema version it points to; an event that
+        // points to none is not found here and shows as missing.
+        // The old row: whole if the event has it, else the key. The reference does not say
+        // which of the two it printed.
         format!(
-            "SELECT xid, row_number() OVER (PARTITION BY xid ORDER BY commit_lsn, event_index),
-                    commit_lsn, event->>'op',
-                    nullif(event->'before', 'null'), nullif(event->'after', 'null')
-             FROM public.row_events
-             WHERE event->>'table' = '{TABLE}' AND commit_lsn >= '{from}' AND commit_lsn < '{upto}'"
+            "SELECT e.xid, row_number() OVER (PARTITION BY e.xid ORDER BY e.commit_lsn, e.event_index),
+                    e.commit_lsn, e.event->>'op',
+                    CASE WHEN e.event->>'op' = 'INSERT' THEN NULL
+                         ELSE coalesce(nullif(e.event->'before', 'null'), nullif(e.event->'key', 'null')) END,
+                    nullif(e.event->'after', 'null')
+             FROM public.row_events e
+             JOIN public.row_schemas s ON s.relation_oid = e.relation_oid AND s.version = e.schema_version
+             WHERE s.schema_name || '.' || s.table_name = '{TABLE}'
+               AND e.commit_lsn >= '{from}' AND e.commit_lsn < '{upto}'"
         )
     }
 }

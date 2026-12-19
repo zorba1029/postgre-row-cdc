@@ -4,7 +4,7 @@
 use crate::source_url;
 use anyhow::{anyhow, bail, Result};
 use cdc_core::{lsn, Change, SLOT};
-use pgwire_replication::{Lsn, ReplicationClient, ReplicationEvent};
+use pgwire_replication::{Lsn, ReplicationEvent};
 use postgres::Client;
 use sink_postgres::event;
 use source_postgres::{
@@ -29,8 +29,7 @@ pub fn run(db: &mut Client, once: bool) -> Result<()> {
         .enable_all()
         .build()?
         .block_on(async {
-            let mut client = ReplicationClient::connect(config).await?;
-            client.wait_started().await?;
+            let mut client = source_postgres::streaming::open(config).await?;
             let mut decoder = Decoder::default();
             while let Some(received) = client.recv().await? {
                 match received {
@@ -64,7 +63,9 @@ pub fn run(db: &mut Client, once: bool) -> Result<()> {
                             let event = event::to_json(&relation, op.into(), &old, new.as_ref())?;
                             info!(
                                 op = %event["op"].as_str().unwrap_or("?"),
+                                table = %format_args!("{}.{}", relation.schema, relation.name),
                                 wal = %wal_start,
+                                key = %event["key"],
                                 before = %event["before"],
                                 after = %event["after"],
                                 "event"

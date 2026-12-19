@@ -17,13 +17,15 @@ const EXAMPLES: i64 = 5;
 /// A column of the source table. `name` and `data_type` are already quoted by the server.
 struct Column {
     name: String,
+    /// The name as it is, which is the key of the column in an event.
+    plain: String,
     data_type: String,
     key: bool,
 }
 
 fn columns(source: &mut Client) -> Result<Vec<Column>> {
     let rows = source.query(
-        "SELECT quote_ident(a.attname), format_type(a.atttypid, a.atttypmod),
+        "SELECT quote_ident(a.attname), a.attname::text, format_type(a.atttypid, a.atttypmod),
                 EXISTS (SELECT FROM pg_index i WHERE i.indrelid = a.attrelid AND i.indisprimary
                         AND a.attnum = ANY (i.indkey))
          FROM pg_attribute a
@@ -35,8 +37,9 @@ fn columns(source: &mut Client) -> Result<Vec<Column>> {
         .iter()
         .map(|row| Column {
             name: row.get(0),
-            data_type: row.get(1),
-            key: row.get(2),
+            plain: row.get(1),
+            data_type: row.get(2),
+            key: row.get(3),
         })
         .collect();
     ensure!(
@@ -79,14 +82,30 @@ fn rebuild_sql(columns: &[Column]) -> String {
         .filter(|c| c.key)
         .map(|c| format!("(r).{}", c.name))
         .collect();
+    // Each value goes through its text into the column's type: a number or a boolean of
+    // the event as it is written, and a text as the type reads it. For `json` and `jsonb`
+    // that is the document; `jsonb_populate_record` would make the text a JSON string.
+    let row = |side: &str| {
+        let values: Vec<String> = columns
+            .iter()
+            .map(|c| {
+                format!(
+                    "({side}->>'{}')::{}",
+                    c.plain.replace('\'', "''"),
+                    c.data_type
+                )
+            })
+            .collect();
+        format!("ROW({})::verifier_work.source", values.join(", "))
+    };
     let touch = |side: &str, part: u8, present: bool| {
         format!(
             "SELECT commit_lsn, event_index, {part} AS part, {present} AS present, r,
                     ROW({key})::text AS key
-             FROM (SELECT commit_lsn, event_index,
-                          jsonb_populate_record(NULL::verifier_work.source, {side}) AS r
+             FROM (SELECT commit_lsn, event_index, {row} AS r
                    FROM verifier_work.events WHERE {side} IS NOT NULL OFFSET 0) {side}_rows",
-            key = key.join(", ")
+            key = key.join(", "),
+            row = row(side)
         )
     };
     format!(
@@ -188,9 +207,11 @@ pub fn run(source: &mut Client, sink: &mut Client, work: &mut Client) -> Result<
     let events = copy(
         sink,
         &format!(
-            "SELECT commit_lsn, event_index, event->>'op',
-                    nullif(event->'before', 'null'), nullif(event->'after', 'null')
-             FROM public.row_events WHERE event->>'table' = '{TABLE}'"
+            "SELECT e.commit_lsn, e.event_index, e.event->>'op',
+                    nullif(e.event->'before', 'null'), nullif(e.event->'after', 'null')
+             FROM public.row_events e
+             JOIN public.row_schemas s ON s.relation_oid = e.relation_oid AND s.version = e.schema_version
+             WHERE s.schema_name || '.' || s.table_name = '{TABLE}'"
         ),
         work,
         "verifier_work.events",
@@ -243,6 +264,7 @@ mod tests {
     fn column(name: &str, data_type: &str, key: bool) -> Column {
         Column {
             name: name.into(),
+            plain: name.trim_matches('"').into(),
             data_type: data_type.into(),
             key,
         }
@@ -261,6 +283,10 @@ mod tests {
                 .count(),
             2
         );
+        assert!(sql.contains(
+            "ROW((after->>'tenant')::integer, (after->>'order id')::bigint, \
+             (after->>'note')::text)::verifier_work.source AS r"
+        ));
         assert!(compare_sql(&columns)
             .contains("ON s.tenant = r.tenant AND s.\"order id\" = r.\"order id\""));
         assert!(schema_sql(&columns).contains("(tenant integer, \"order id\" bigint, note text)"));

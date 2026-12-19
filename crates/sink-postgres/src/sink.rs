@@ -3,12 +3,18 @@
 //! Events and checkpoint are stored in one transaction, so the checkpoint never points past
 //! what is stored. The checkpoint row also carries a generation: opening the sink raises it,
 //! and a commit goes through only while it is unchanged, so of two pipelines only the one
-//! that opened the sink last can write (`cdc_core::Sink`, S6). Rows are sent in multi-row INSERTs: one round trip per row limited the
-//! sink to about 10,000 rows/s (notes/measurement.md).
-use crate::event;
+//! that opened the sink last can write (`cdc_core::Sink`, S6). Rows are sent in multi-row
+//! INSERTs: one round trip per row limited the sink to about 10,000 rows/s
+//! (notes/measurement.md).
+//!
+//! An event points to a version of its table's schema (`row_schemas`). This sink numbers the
+//! versions: it reads the newest one of each table when it opens and compares in memory from
+//! then on. A new version is stored in the sink transaction of the first event that uses it,
+//! so a transaction that is sent again after a restart finds the version it made, or none.
+use crate::{event, versions::Versions};
 use anyhow::{bail, Context, Result};
 use cdc_core::{
-    lsn, parse_lsn, Error, Lsn, Point, Probe, RowEvent, Sink, SinkState, SourceId, SLOT,
+    lsn, parse_lsn, Error, Lsn, Point, Probe, Relation, RowEvent, Sink, SinkState, SourceId, SLOT,
 };
 use serde_json::Value;
 use std::sync::Arc;
@@ -115,7 +121,8 @@ pub async fn state(db: &Client) -> Result<SinkState, Error> {
 
 /// One source transaction inside the open sink transaction.
 struct Source {
-    xid: u32,
+    /// `None`: the events did not come from a transaction of the stream.
+    xid: Option<u32>,
     commit_lsn: Lsn,
     events: usize,
     inserted: i64,
@@ -126,14 +133,21 @@ struct Source {
 struct Buffer {
     commit_lsn: Vec<String>,
     index: Vec<i32>,
-    xid: Vec<i64>,
+    xid: Vec<Option<i64>>,
+    relation_oid: Vec<u32>,
+    schema_version: Vec<i32>,
+    /// Microseconds since 1970-01-01 UTC.
+    commit_time: Vec<Option<i64>>,
     event: Vec<Value>,
+    /// Not sent: for the log line of each row.
+    relation: Vec<Arc<Relation>>,
 }
 
 pub struct PgSink {
     db: Client,
     connection: JoinHandle<Result<(), tokio_postgres::Error>>,
     insert: Statement,
+    insert_schema: Statement,
     checkpoint: Statement,
     probe: Arc<dyn Probe>,
     /// The number this sink was opened with. It may commit while it is the newest.
@@ -143,6 +157,12 @@ pub struct PgSink {
     /// The sink transaction has been started on the server.
     begun: bool,
     buffer: Buffer,
+    /// The checkpoint when this sink was opened. A transaction that committed before it is
+    /// stored already, with the schema versions it used: if the source sends it again, its
+    /// events are not written and make no version. The key of an event would keep it from
+    /// being stored twice, but nothing keeps a version from being numbered twice.
+    floor: Lsn,
+    versions: Versions,
 }
 
 impl PgSink {
@@ -162,10 +182,23 @@ impl PgSink {
         let insert = db
             .prepare(
                 "WITH stored AS (
- INSERT INTO public.row_events(commit_lsn,event_index,xid,event)
- SELECT * FROM unnest($1::text[]::pg_lsn[],$2::int4[],$3::int8[],$4::jsonb[])
+ INSERT INTO public.row_events(commit_lsn,event_index,xid,relation_oid,schema_version,commit_time,event)
+ SELECT l, i, x, r, v, 'epoch'::timestamptz + t * interval '1 microsecond', e
+ FROM unnest($1::text[]::pg_lsn[],$2::int4[],$3::int8[],$4::oid[],$5::int4[],$6::int8[],$7::jsonb[])
+      AS u(l,i,x,r,v,t,e)
  ON CONFLICT (commit_lsn,event_index) DO NOTHING RETURNING commit_lsn)
  SELECT (commit_lsn - '0/0')::int8, count(*) FROM stored GROUP BY 1",
+            )
+            .await
+            .context(
+                "the sink's tables are not those of this version; `cdc setup sink` creates \
+                 them, and says so if the sink holds events of an earlier format",
+            )?;
+        let insert_schema = db
+            .prepare(
+                "INSERT INTO public.row_schemas
+ (relation_oid,version,schema_name,table_name,replica_identity,columns,first_commit_lsn)
+ VALUES ($1,$2,$3,$4,$5::text::\"char\",$6,$7::text::pg_lsn)",
             )
             .await?;
         // Only the sink that was opened last may commit: the position moves only where the
@@ -181,12 +214,13 @@ impl PgSink {
         let opened = db
             .query_opt(
                 "UPDATE public.row_checkpoint SET generation=generation+1, owner=$2
- WHERE slot_name=$1 AND ($3::text[] IS NULL OR owner = ANY($3)) RETURNING generation",
+ WHERE slot_name=$1 AND ($3::text[] IS NULL OR owner = ANY($3))
+ RETURNING generation, end_lsn::text",
                 &[&SLOT, &claim.owner, &claim.from],
             )
             .await?;
-        let generation: i64 = match opened {
-            Some(row) => row.get(0),
+        let (generation, floor): (i64, String) = match opened {
+            Some(row) => (row.get(0), row.get(1)),
             None => match owner(&db).await? {
                 Some(now) => bail!(
                     "superseded: another pipeline ({now}) opened this sink after this one \
@@ -196,17 +230,46 @@ impl PgSink {
                 None => bail!("the sink is not initialised; run `cdc setup`"),
             },
         };
-        debug!(generation, "sink opened");
+        let floor = parse_lsn(&floor).with_context(|| format!("checkpoint: {floor}"))?;
+        // Read after the generation was raised: raising it waits for a transaction of an
+        // earlier pipeline that has moved the checkpoint and not committed yet, and one that
+        // has not moved it yet can no longer commit.
+        let mut newest = vec![];
+        for row in db
+            .query(
+                "SELECT DISTINCT ON (relation_oid) relation_oid, version, schema_name, table_name,
+                        replica_identity::text, columns
+                 FROM public.row_schemas ORDER BY relation_oid, version DESC",
+                &[],
+            )
+            .await?
+        {
+            let oid: u32 = row.get(0);
+            let identity: &str = row.get(4);
+            let relation = event::relation_from(
+                oid,
+                row.get(2),
+                row.get(3),
+                *identity.as_bytes().first().context("replica identity")?,
+                &row.get::<_, Value>(5),
+            )?;
+            newest.push((relation, row.get(1)));
+        }
+        let versions = Versions::new(newest);
+        debug!(generation, floor = %lsn(floor), tables = versions.tables(), "sink opened");
         Ok(Self {
             db,
             connection,
             insert,
+            insert_schema,
             checkpoint,
             probe,
             generation,
             sources: vec![],
             begun: false,
             buffer: Buffer::default(),
+            floor,
+            versions,
         })
     }
 
@@ -225,10 +288,48 @@ impl PgSink {
             return Ok(());
         }
         self.open().await?;
+        for new in self.versions.take_unsent() {
+            let r = &new.relation;
+            self.db
+                .execute(
+                    &self.insert_schema,
+                    &[
+                        &r.oid,
+                        &new.number,
+                        &r.schema,
+                        &r.name,
+                        &char::from(r.identity).to_string(),
+                        &event::columns_json(r),
+                        &lsn(new.first),
+                    ],
+                )
+                .await
+                .with_context(|| {
+                    format!("schema version {} of {}.{}", new.number, r.schema, r.name)
+                })?;
+            info!(
+                table = %format_args!("{}.{}", r.schema, r.name),
+                relation = r.oid,
+                version = new.number,
+                first = %lsn(new.first),
+                "schema version"
+            );
+        }
         let b = std::mem::take(&mut self.buffer);
         let stored = self
             .db
-            .query(&self.insert, &[&b.commit_lsn, &b.index, &b.xid, &b.event])
+            .query(
+                &self.insert,
+                &[
+                    &b.commit_lsn,
+                    &b.index,
+                    &b.xid,
+                    &b.relation_oid,
+                    &b.schema_version,
+                    &b.commit_time,
+                    &b.event,
+                ],
+            )
             .await?;
         for row in stored {
             let (at, count): (i64, i64) = (row.try_get(0)?, row.try_get(1)?);
@@ -240,12 +341,20 @@ impl PgSink {
             source.inserted += count;
         }
         debug!(rows = b.event.len(), "rows sent");
-        for ((pos, index), json) in b.commit_lsn.iter().zip(&b.index).zip(&b.event) {
+        for (((pos, index), json), relation) in b
+            .commit_lsn
+            .iter()
+            .zip(&b.index)
+            .zip(&b.event)
+            .zip(&b.relation)
+        {
             // One line per row: for following single rows by eye, not for normal runs.
             debug!(
                 op = %json["op"].as_str().unwrap_or("?"),
+                table = %format_args!("{}.{}", relation.schema, relation.name),
                 commit = %pos,
                 index,
+                key = %json["key"],
                 before = %json["before"],
                 after = %json["after"],
                 "event"
@@ -257,7 +366,6 @@ impl PgSink {
     async fn take(&mut self, row: RowEvent) -> Result<()> {
         event::ensure_supported(&row.relation)?;
         let json = event::to_json(&row.relation, row.op, &row.old, row.new.as_ref())?;
-        let xid = row.tx.context("an event without its transaction")?.xid;
         self.probe.reached(Point::BeforeSink);
         if self
             .sources
@@ -265,7 +373,7 @@ impl PgSink {
             .is_none_or(|s| s.commit_lsn != row.position)
         {
             self.sources.push(Source {
-                xid,
+                xid: row.tx.map(|tx| tx.xid),
                 commit_lsn: row.position,
                 events: 0,
                 inserted: 0,
@@ -274,10 +382,23 @@ impl PgSink {
         if let Some(source) = self.sources.last_mut() {
             source.events += 1;
         }
+        // `position` is where the commit record starts and `floor` where one ended: a
+        // transaction that committed before the floor starts before it.
+        if row.position < self.floor {
+            trace!(commit = %lsn(row.position), index = row.index, "stored before this sink was opened");
+            return Ok(());
+        }
+        let version = self.versions.number(&row.relation, row.position);
         self.buffer.commit_lsn.push(lsn(row.position));
         self.buffer.index.push(i32::try_from(row.index)?);
-        self.buffer.xid.push(i64::from(xid));
+        self.buffer.xid.push(row.tx.map(|tx| i64::from(tx.xid)));
+        self.buffer.relation_oid.push(row.relation.oid);
+        self.buffer.schema_version.push(version);
+        self.buffer
+            .commit_time
+            .push(row.tx.map(|tx| tx.commit_time));
         self.buffer.event.push(json);
+        self.buffer.relation.push(row.relation);
         if self.buffer.event.len() >= INSERT_ROWS {
             self.flush().await?;
         }
@@ -298,6 +419,7 @@ impl PgSink {
             self.db.batch_execute("ROLLBACK").await?;
             self.begun = false;
             self.sources.clear();
+            self.versions.rolled_back();
             bail!(
                 "superseded: another pipeline opened this sink after this one (generation {}), \
                  or the sink was initialised again. Only one pipeline may write to a sink",
@@ -309,10 +431,11 @@ impl PgSink {
         }
         self.db.batch_execute("COMMIT").await?;
         self.begun = false;
+        self.versions.committed();
         for source in self.sources.drain(..) {
             info!(
                 commit = %lsn(source.commit_lsn),
-                xid = source.xid,
+                xid = source.xid.map_or(0, i64::from),
                 events = source.events,
                 inserted = source.inserted,
                 "stored"
@@ -327,6 +450,7 @@ impl PgSink {
     async fn roll_back(&mut self) -> Result<()> {
         self.buffer = Buffer::default();
         self.sources.clear();
+        self.versions.rolled_back();
         if self.begun {
             self.db.batch_execute("ROLLBACK").await?;
             self.begun = false;

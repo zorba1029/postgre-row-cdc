@@ -14,8 +14,13 @@
 //!
 //! The old row of an UPDATE or DELETE comes without its NULL columns; the new row and an
 //! inserted row have every column.
+//!
+//! A value becomes what the stored events have for its type (notes/v0.5-spec.md 3.3):
+//! booleans and numbers are JSON values, everything else is the type's text. The table of
+//! types here is this program's own, by the names the plugin prints; the pipeline has
+//! another one, by the types' numbers.
 use anyhow::{bail, ensure, Context, Result};
-use serde_json::{Map, Value};
+use serde_json::{Map, Number, Value};
 
 /// What the plugin prints for a value stored out of line that an UPDATE did not change.
 const UNCHANGED: &str = "unchanged-toast-datum";
@@ -24,8 +29,8 @@ const UNCHANGED: &str = "unchanged-toast-datum";
 pub enum Line {
     Begin(u32),
     Commit(u32),
-    /// A change of the table asked for. A row is a JSON object of column name to the value's
-    /// text, or null: the form the stored events have.
+    /// A change of the table asked for. A row is a JSON object of column name to value: the
+    /// form the stored events have.
     Change {
         op: String,
         before: Option<Value>,
@@ -39,7 +44,41 @@ pub enum Line {
 enum Cell {
     Null,
     Unchanged,
-    Text(String),
+    Value(Value),
+}
+
+/// The value of a type as an event carries it. `data_type` is the name the plugin prints,
+/// which is the one `format_type` gives.
+fn typed(text: &str, data_type: &str) -> Result<Value> {
+    Ok(match data_type {
+        "boolean" => match text {
+            "true" | "t" => Value::Bool(true),
+            "false" | "f" => Value::Bool(false),
+            _ => bail!("not a boolean: {text}"),
+        },
+        "smallint" | "integer" | "bigint" | "oid" => {
+            let number: i64 = text
+                .parse()
+                .with_context(|| format!("not an integer: {text}"))?;
+            Value::Number(number.into())
+        }
+        "real" | "double precision" => {
+            // What no JSON number says, and what a number in jsonb does not keep (the sign
+            // of zero), is carried as text.
+            let number: f64 = match text {
+                "NaN" | "Infinity" | "-Infinity" => return Ok(Value::String(text.into())),
+                _ => text
+                    .parse()
+                    .with_context(|| format!("not a number: {text}"))?,
+            };
+            if number == 0.0 && number.is_sign_negative() {
+                Value::String(text.into())
+            } else {
+                Value::Number(Number::from_f64(number).context("not a finite number")?)
+            }
+        }
+        _ => Value::String(text.into()),
+    })
 }
 
 /// A name as the plugin prints it: quoted like an SQL identifier when it has to be.
@@ -72,9 +111,7 @@ fn value<'a>(input: &'a str, data_type: &str) -> Result<(Cell, &'a str)> {
             "null" => Cell::Null,
             UNCHANGED => Cell::Unchanged,
             // The plugin spells booleans out; every other output is the type's own text.
-            "true" if data_type == "boolean" => Cell::Text("t".into()),
-            "false" if data_type == "boolean" => Cell::Text("f".into()),
-            text => Cell::Text(text.into()),
+            text => Cell::Value(typed(text, data_type)?),
         };
         return Ok((cell, &input[end..]));
     };
@@ -87,7 +124,7 @@ fn value<'a>(input: &'a str, data_type: &str) -> Result<(Cell, &'a str)> {
             out.push('\'');
             chars.next();
         } else {
-            return Ok((Cell::Text(out), &quoted[at + 1..]));
+            return Ok((Cell::Value(typed(&out, data_type)?), &quoted[at + 1..]));
         }
     }
     bail!("quoted value without an end")
@@ -118,7 +155,7 @@ fn object(cells: Vec<(String, Cell)>, old: Option<&Value>) -> Value {
     for (column, cell) in cells {
         let value = match cell {
             Cell::Null => Value::Null,
-            Cell::Text(text) => Value::String(text),
+            Cell::Value(value) => value,
             Cell::Unchanged => old
                 .and_then(|old| old.get(&column))
                 .cloned()
@@ -228,7 +265,7 @@ mod tests {
         assert_eq!((op.as_str(), before), ("INSERT", None));
         assert_eq!(
             after.unwrap(),
-            json!({"id":"7","customer":"it's a 'test'","total_cents":"0","status":"null",
+            json!({"id":7,"customer":"it's a 'test'","total_cents":0,"status":"null",
                    "note":null,"origin":""})
         );
     }
@@ -243,7 +280,7 @@ mod tests {
         assert_eq!(
             after.unwrap(),
             json!({"note":"a b]: c[text]:'x' new-tuple: d","tags":"{1,2}",
-                   "at":"2026-12-19 10:00:00+00","odd \"name\"[":"v","ok":"t"})
+                   "at":"2026-12-19 10:00:00+00","odd \"name\"[":"v","ok":true})
         );
     }
 
@@ -254,11 +291,32 @@ mod tests {
              new-tuple: id[bigint]:1 note[text]:unchanged-toast-datum status[text]:'b'",
         );
         assert_eq!(op, "UPDATE");
-        assert_eq!(
-            before.unwrap(),
-            json!({"id":"1","note":"long","status":"a"})
+        assert_eq!(before.unwrap(), json!({"id":1,"note":"long","status":"a"}));
+        assert_eq!(after.unwrap(), json!({"id":1,"note":"long","status":"b"}));
+    }
+
+    #[test]
+    fn values_are_what_an_event_carries_for_their_type() {
+        let (_, _, after) = change(
+            "table public.orders: INSERT: a[smallint]:-32768 b[integer]:2147483647 \
+             c[bigint]:-9223372036854775808 d[oid]:4294967295 e[boolean]:false \
+             f[double precision]:5e-324 g[double precision]:1e+308 h[real]:0.1 \
+             i[double precision]:NaN j[real]:-Infinity k[double precision]:-0 \
+             l[numeric]:1.50 m[numeric]:NaN n[jsonb]:'null' o[json]:'{\"a\": 1,  \"a\": 2}' \
+             p[bigint[]]:'{1,2}' q[character varying(3)]:'12' r[text]:'true' s[bytea]:'\\x00ff'",
         );
-        assert_eq!(after.unwrap(), json!({"id":"1","note":"long","status":"b"}));
+        assert_eq!(
+            after.unwrap().to_string(),
+            r#"{"a":-32768,"b":2147483647,"c":-9223372036854775808,"d":4294967295,"e":false,"#
+                .to_owned()
+                + r#""f":5e-324,"g":1e+308,"h":0.1,"i":"NaN","j":"-Infinity","k":"-0","#
+                + r#""l":"1.50","m":"NaN","n":"null","o":"{\"a\": 1,  \"a\": 2}","#
+                + r#""p":"{1,2}","q":"12","r":"true","s":"\\x00ff"}"#
+        );
+        // A text that does not fit its type is not passed on as something else.
+        assert!(line("table public.orders: INSERT: a[integer]:x", TABLE).is_err());
+        assert!(line("table public.orders: INSERT: a[boolean]:1", TABLE).is_err());
+        assert!(line("table public.orders: INSERT: a[real]:one", TABLE).is_err());
     }
 
     #[test]
@@ -266,7 +324,7 @@ mod tests {
         let (op, before, after) =
             change("table public.orders: DELETE: id[bigint]:1 note[text]:null");
         assert_eq!((op.as_str(), after), ("DELETE", None));
-        assert_eq!(before.unwrap(), json!({"id":"1","note":null}));
+        assert_eq!(before.unwrap(), json!({"id":1,"note":null}));
     }
 
     #[test]
