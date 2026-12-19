@@ -1,0 +1,14 @@
+Close Phase 4: final verification, README and CLAUDE.md
+
+- notes/dev-log-v0.4.md: the final run on the code of Step 11 (make check,
+  50,000 simulation seeds, verifier-check, the whole of verify including
+  hang, quiet and i7, and the error scenario of the Kafka experiment), where
+  each completion condition of the spec was checked, and what is left open.
+- The Kafka experiment's missing topic is fatal after 13 s again: the
+  client's own limit now ends before the engine's 30 s.
+- README.md and CLAUDE.md describe two servers, the roles, the limits on
+  calls, the load generator, the verifier's three comparisons and the new
+  make targets.
+- Status of the spec and of the phase plan.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
