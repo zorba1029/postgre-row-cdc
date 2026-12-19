@@ -5,3 +5,5 @@
 .atlas/
 .idea/
 .openidea/
+# Commit message files: kept locally, not in the repository
+/notes/commit-msg/
