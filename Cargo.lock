@@ -698,6 +698,7 @@ dependencies = [
  "anyhow",
  "cdc-telemetry",
  "postgres",
+ "serde_json",
  "tracing",
 ]
 

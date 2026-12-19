@@ -10,6 +10,7 @@
 #   ROUNDS=12         crash rounds (condition 3)
 #   RSS_LIMIT_MB=100  memory bound for condition 9
 #   QUIET_SECS=600    how long the idle pipeline is watched for a false restart (quiet)
+#   LOAD_SEED=1  LOAD_SESSIONS=6  LOAD_TRANSACTIONS=300  LOAD_BIG_ROWS=20000   the workload (load)
 #   ONLY="4 6"        run only these conditions (i7 alone takes three minutes)
 set -eu
 C=pg-row-cdc-verify
@@ -17,7 +18,11 @@ BIG_ROWS=${BIG_ROWS:-1000000}
 ROUNDS=${ROUNDS:-12}
 RSS_LIMIT_MB=${RSS_LIMIT_MB:-100}
 QUIET_SECS=${QUIET_SECS:-600}
-ONLY=${ONLY:-"4 6 5 stop 3 9 match one 8 7 hang quiet i7"}
+ONLY=${ONLY:-"4 6 5 stop 3 9 match one 8 7 hang quiet load i7"}
+LOAD_SEED=${LOAD_SEED:-1}
+LOAD_SESSIONS=${LOAD_SESSIONS:-6}
+LOAD_TRANSACTIONS=${LOAD_TRANSACTIONS:-300}
+LOAD_BIG_ROWS=${LOAD_BIG_ROWS:-20000}
 SOURCE_PORT=55433
 SINK_PORT=55443
 bin=./target/debug
@@ -372,6 +377,59 @@ cquiet() { # an idle source is not taken for a dead one (condition 5 of v0.4)
   pass "quiet: $QUIET_SECS s on an idle source with wal_sender_timeout=10s: no restart, same connection"
 }
 
+# caught_up SECONDS: the checkpoint reaches the end of the WAL as it is now.
+caught_up() {
+  target=$(q "SELECT pg_current_wal_lsn()")
+  for _ in $(seq 1 "$1"); do
+    [ "$(qs "SELECT end_lsn >= '$target'::pg_lsn FROM row_checkpoint")" = t ] && return 0
+    alive || return 1
+    sleep 1
+  done
+  return 1
+}
+
+cload() { # the seeded workload: reproducible (condition 9 of v0.4) and stored as it was written
+  load="load --seed $LOAD_SEED --sessions $LOAD_SESSIONS --transactions $LOAD_TRANSACTIONS --big-rows $LOAD_BIG_ROWS --two-phase"
+  settings="-c logical_decoding_work_mem=64kB -c max_prepared_transactions=20 -c deadlock_timeout=100ms"
+  # First run, without a pipeline.
+  # shellcheck disable=SC2086
+  pg_start $settings
+  # shellcheck disable=SC2086
+  "$bin/producer" $load --sql-log "$logs/sql1" >"$logs/load1" 2>"$logs/load1.err" || fail "load first run failed"
+  # Second run, in a new source, with the pipeline running.
+  # shellcheck disable=SC2086
+  pg_start $settings
+  consumer_start load
+  sleep 2
+  alive || fail "load consumer did not start"
+  # shellcheck disable=SC2086
+  "$bin/producer" $load --sql-log "$logs/sql2" --journal "$logs/journal" >"$logs/load2" 2>"$logs/load2.err" ||
+    fail "load second run failed"
+  diff -r "$logs/sql1" "$logs/sql2" >/dev/null || fail "load the two runs sent different SQL"
+  [ "$(cat "$logs"/sql2/*.sql | wc -l)" -gt 1000 ] || fail "load the SQL log is nearly empty"
+  result=$(cat "$logs/load2")
+  case $result in *" unknown=0 "*) ;; *) fail "load an outcome is unknown without a fault: $result" ;; esac
+  case $result in *" failed=0 "*) fail "load no transaction was ended by the server (no deadlock): $result" ;; esac
+  caught_up 300 || fail "load the pipeline did not catch up"
+  state_ok || fail "load state differs"
+  [ "$(restarts load)" = 0 ] || fail "load the pipeline restarted"
+  # What the workload is meant to make the server do.
+  spilled=$(q "SELECT spill_txns FROM pg_stat_replication_slots WHERE slot_name='row_lab_slot'")
+  [ "$spilled" -gt 0 ] || fail "load no transaction was spilled to disk by the server"
+  toasted=$(q "SELECT count(*) FROM public.orders WHERE pg_column_size(note) > 2000")
+  [ "$toasted" -gt 0 ] || fail "load no long value is left in the table"
+  [ "$(q "SELECT count(*) FROM pg_prepared_xacts")" = 0 ] || fail "load a prepared transaction is left"
+  [ "$(q "SELECT count(*) FROM public.load_other")" -gt 0 ] || fail "load nothing was written outside the publication"
+  # Markers: every transaction recorded as committed is in the sink once, and no other.
+  want=$(grep '"outcome":"committed"' "$logs/journal" | grep -vc '"marker":null' || :)
+  got=$(qs "SELECT count(*) || ' ' || count(DISTINCT event->'after'->>'origin') FROM row_events
+    WHERE event->>'op'='INSERT' AND event->'after'->>'customer'='marker'")
+  [ "$got" = "$want $want" ] || fail "load $want transactions committed, the sink has markers: $got"
+  kill -TERM "$cp"
+  wait "$cp" || fail "load the pipeline did not stop cleanly"
+  pass "load: two runs of seed $LOAD_SEED sent the same SQL; $result; $(events) events, state identical; $spilled transactions spilled to disk, $toasted long values"
+}
+
 c8() { # refuses to start when the slot is ahead of the checkpoint
   "$bin/producer" create skipped 1 >/dev/null
   q "SELECT pg_replication_slot_advance('row_lab_slot', pg_current_wal_lsn())" >/dev/null
@@ -450,7 +508,7 @@ owned=$(q "SELECT (SELECT count(*) FROM pg_class WHERE relowner IN ('cdc_replica
 attrs=$(q "SELECT string_agg(rolname || ':' || rolsuper::int || rolcreatedb::int || rolcreaterole::int || rolbypassrls::int || rolreplication::int, ' ' ORDER BY rolname) FROM pg_roles WHERE rolname IN ('cdc_replicator','cdc_verifier')")
 [ "$attrs" = "cdc_replicator:00001 cdc_verifier:00001" ] || fail "role: attributes are $attrs"
 pass "role: the pipeline ran as cdc_replicator; the server refuses it reading and writing the table and creating objects; the roles own nothing"
-for c in match one 8 7 hang quiet i7; do
+for c in match one 8 7 hang quiet load i7; do
   if wants $c; then c$c; fi
 done
 echo "ALL PASS: $ONLY"
