@@ -3,7 +3,8 @@
 # PostgreSQL servers, and conditions 1, 2, 3, 4 and 6 of notes/v0.4-spec.md: nothing of the
 # pipeline is stored in the source (sep), the pipeline's role may replicate and nothing else
 # and owns nothing (role), an idle pipeline makes the source write no WAL (i7), a sink that
-# does not fit the source is refused (match), one pipeline per slot (one).
+# does not fit the source is refused (match), one pipeline per slot (one); condition 2 of
+# notes/v0.5-spec.md: logical messages do not stop the pipeline (msg).
 # The pipeline connects to the source as cdc_replicator in every condition.
 # Uses its own throw-away containers on ports 55433 (source) and 55443 (sink); the lab is not touched.
 #   BIG_ROWS=1000000  rows of the single large transaction (condition 9)
@@ -18,7 +19,7 @@ BIG_ROWS=${BIG_ROWS:-1000000}
 ROUNDS=${ROUNDS:-12}
 RSS_LIMIT_MB=${RSS_LIMIT_MB:-100}
 QUIET_SECS=${QUIET_SECS:-600}
-ONLY=${ONLY:-"4 6 5 stop 3 9 match one 8 7 hang quiet load i7"}
+ONLY=${ONLY:-"4 msg 6 5 stop 3 9 match one 8 7 hang quiet load i7"}
 LOAD_SEED=${LOAD_SEED:-1}
 LOAD_SESSIONS=${LOAD_SESSIONS:-6}
 LOAD_TRANSACTIONS=${LOAD_TRANSACTIONS:-300}
@@ -85,6 +86,22 @@ c4() { # the slot advances while the published table is quiet
   [ "$(q "SELECT confirmed_flush_lsn > '$before' FROM pg_replication_slots")" = t ] || fail "4 slot did not advance"
   flush_is_checkpoint || fail "4 slot and checkpoint differ"
   pass "4 idle advance: slot moved from $before to $(q "SELECT confirmed_flush_lsn FROM pg_replication_slots") with no row events"
+}
+
+cmsg() { # logical messages are not row changes: the pipeline drops them and goes on (condition 2 of v0.5)
+  n=$(events)
+  r=$(restarts main)
+  q "SELECT pg_logical_emit_message(false, 'lab', 'outside a transaction')" >/dev/null
+  q "SELECT pg_logical_emit_message(true, 'lab', 'a transaction of its own')" >/dev/null
+  q "BEGIN; SELECT pg_logical_emit_message(true, 'lab', 'before a row');
+     INSERT INTO orders(customer,total_cents) VALUES ('with-message',1);
+     SELECT pg_logical_emit_message(true, 'lab', 'after a row'); COMMIT" >/dev/null
+  wait_events $((n + 1)) 15 || fail "msg: the row beside the messages was not stored"
+  alive || fail "msg: the pipeline stopped at a logical message"
+  [ "$(restarts main)" = "$r" ] || fail "msg: the pipeline restarted at a logical message"
+  [ "$(events)" = $((n + 1)) ] || fail "msg: $(($(events) - n)) events for one row"
+  state_ok || fail "msg state differs"
+  pass "msg: four logical messages, in and outside transactions, were dropped; the row beside them was stored"
 }
 
 c6() { # recovery after a lost connection
@@ -484,7 +501,7 @@ sleep 2
 alive || fail "consumer did not start"
 [ "$(q "SELECT usename FROM pg_stat_replication WHERE application_name='pg-row-cdc'")" = cdc_replicator ] ||
   fail "role: the pipeline is not connected as cdc_replicator"
-for c in 4 6 5; do
+for c in 4 msg 6 5; do
   if wants $c; then c$c; fi
 done
 if wants stop; then cstop; else

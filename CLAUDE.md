@@ -34,7 +34,7 @@ make kafka-contract  # the sink contract on a throw-away Kafka broker; ~25 min
 - One test: `cargo test -p cdc-engine <name>` (packages: `cdc-core`, `cdc-engine`, `source-postgres`, `sink-postgres`, `cdc-telemetry`, `cdc-testkit`, `cdc`, `producer`, `verifier`).
 - One simulation seed with its record: `SIM_SEED=<seed> cargo test -p cdc-testkit --test simulation seeds -- --nocapture`. `make check` runs 200 seeds. After changing `cdc-engine`, run `make sim`.
 - Decoder property tests (`proptest`) live in `crates/source-postgres/src/pgoutput_properties.rs`; `PROPTEST_CASES=200000 cargo test --release -p source-postgres properties` runs more cases. A failure is saved under `proptest-regressions/`; commit that file.
-- `make verify ONLY="4 6 load"` runs some conditions (`4 6 5 stop 3 9 match one 8 7 hang quiet load i7`). `make verify BIG_ROWS=100000 ROUNDS=6 QUIET_SECS=120` is the shortened run CI uses. `make faults ONLY="crash servers"` likewise (`crash servers down net`); a failed run leaves its logs in `target/faults-logs`.
+- `make verify ONLY="4 6 load"` runs some conditions (`4 msg 6 5 stop 3 9 match one 8 7 hang quiet load i7`). `make verify BIG_ROWS=100000 ROUNDS=6 QUIET_SECS=120` is the shortened run CI uses. `make faults ONLY="crash servers"` likewise (`crash servers down net`); a failed run leaves its logs in `target/faults-logs`.
 - `make bench RTT_MS=20` adds a round trip between the pipeline and each server.
 - `smoke` and `live` write to the lab and need exclusive use of the slot: stop any running `cdc` and `producer` first. Everything else uses its own throw-away containers and does not touch the lab.
 - `SOURCE_PORT`/`SINK_PORT` make another lab under another Compose project; the default lab is left alone.

@@ -36,7 +36,7 @@ pub fn check(world: &World, limit: usize) -> Vec<Violation> {
     let order: HashMap<Key, usize> = expected
         .iter()
         .enumerate()
-        .map(|(n, e)| ((e.commit_lsn, e.index), n))
+        .map(|(n, e)| ((e.position, e.index), n))
         .collect();
     let mut violations = vec![];
 
@@ -44,7 +44,7 @@ pub fn check(world: &World, limit: usize) -> Vec<Violation> {
     let mut first: HashMap<Key, usize> = HashMap::new();
     let mut last: Option<(usize, Key)> = None;
     for (at, event) in state.store.iter().enumerate() {
-        let key = (event.commit_lsn, event.index);
+        let key = (event.position, event.index);
         if let Some(&earlier) = first.get(&key) {
             if state.store[earlier] != *event {
                 violations.push(Violation::Conflict { key });
@@ -68,7 +68,7 @@ pub fn check(world: &World, limit: usize) -> Vec<Violation> {
         last = Some((n, key));
     }
     for event in &expected {
-        let key = (event.commit_lsn, event.index);
+        let key = (event.position, event.index);
         if !first.contains_key(&key) {
             violations.push(Violation::Missing { key });
         }
@@ -102,7 +102,7 @@ pub fn check(world: &World, limit: usize) -> Vec<Violation> {
 mod tests {
     use super::*;
     use crate::{FakeConnector, Script, Shape, SinkMode};
-    use cdc_core::{Cell, Connector, Durable, Source};
+    use cdc_core::{Connector, Durable, Source, Value};
 
     const LIMIT: usize = 1030;
 
@@ -146,7 +146,7 @@ mod tests {
         assert_eq!(
             kinds(&world),
             vec![Violation::Missing {
-                key: (gone.commit_lsn, gone.index)
+                key: (gone.position, gone.index)
             }]
         );
     }
@@ -155,8 +155,8 @@ mod tests {
     fn detects_a_repeat_with_other_content() {
         let world = correct(SinkMode::Append);
         let mut other = world.state().store[7].clone();
-        other.after = Some(vec![Cell::Null]);
-        let key = (other.commit_lsn, other.index);
+        other.new = Some(vec![Value::Null]);
+        let key = (other.position, other.index);
         world.state().store.push(other);
         assert_eq!(kinds(&world), vec![Violation::Conflict { key }]);
     }
@@ -167,7 +167,7 @@ mod tests {
         world.state().store.swap(7, 8);
         let (moved, after) = {
             let state = world.state();
-            let key = |n: usize| (state.store[n].commit_lsn, state.store[n].index);
+            let key = |n: usize| (state.store[n].position, state.store[n].index);
             (key(8), key(7))
         };
         assert_eq!(
@@ -181,15 +181,15 @@ mod tests {
         let world = correct(SinkMode::Transactional);
         let mut made_up = world.state().store[7].clone();
         made_up.index = 9_000_000;
-        let key = (made_up.commit_lsn, made_up.index);
+        let key = (made_up.position, made_up.index);
         world.state().store.push(made_up);
         assert_eq!(kinds(&world), vec![Violation::Unknown { key }]);
 
         let world = correct(SinkMode::Transactional);
-        world.state().store[7].xid += 1;
+        world.state().store[7].tx.as_mut().unwrap().xid += 1;
         let key = {
             let state = world.state();
-            (state.store[7].commit_lsn, state.store[7].index)
+            (state.store[7].position, state.store[7].index)
         };
         assert_eq!(kinds(&world), vec![Violation::Altered { key }]);
     }

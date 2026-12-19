@@ -255,21 +255,18 @@ impl PgSink {
     }
 
     async fn take(&mut self, row: RowEvent) -> Result<()> {
-        let json = event::to_json(
-            &row.relation,
-            row.op,
-            row.before.as_ref(),
-            row.after.as_ref(),
-        )?;
+        event::ensure_supported(&row.relation)?;
+        let json = event::to_json(&row.relation, row.op, &row.old, row.new.as_ref())?;
+        let xid = row.tx.context("an event without its transaction")?.xid;
         self.probe.reached(Point::BeforeSink);
         if self
             .sources
             .last()
-            .is_none_or(|s| s.commit_lsn != row.commit_lsn)
+            .is_none_or(|s| s.commit_lsn != row.position)
         {
             self.sources.push(Source {
-                xid: row.xid,
-                commit_lsn: row.commit_lsn,
+                xid,
+                commit_lsn: row.position,
                 events: 0,
                 inserted: 0,
             });
@@ -277,9 +274,9 @@ impl PgSink {
         if let Some(source) = self.sources.last_mut() {
             source.events += 1;
         }
-        self.buffer.commit_lsn.push(lsn(row.commit_lsn));
+        self.buffer.commit_lsn.push(lsn(row.position));
         self.buffer.index.push(i32::try_from(row.index)?);
-        self.buffer.xid.push(i64::from(row.xid));
+        self.buffer.xid.push(i64::from(xid));
         self.buffer.event.push(json);
         if self.buffer.event.len() >= INSERT_ROWS {
             self.flush().await?;

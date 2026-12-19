@@ -14,7 +14,10 @@ use crate::{
     config::Config,
     generator::{Shape, ORIGIN},
 };
-use cdc_core::{lsn, parse_lsn, Cell, Error, Lsn, RowEvent, Sink, SinkState, SourceId, SLOT};
+use cdc_core::{
+    lsn, parse_lsn, Error, Lsn, Old, RowEvent, Sink, SinkState, SourceId, TxInfo, Value as Cell,
+    SLOT,
+};
 use rdkafka::{
     consumer::{BaseConsumer, Consumer, ConsumerContext},
     error::{KafkaError, KafkaResult, RDKafkaErrorCode as Code},
@@ -402,12 +405,16 @@ impl Sink for KafkaSink {
         let value = sink_postgres::event::to_json(
             &event.relation,
             event.op,
-            event.before.as_ref(),
-            event.after.as_ref(),
+            &event.old,
+            event.new.as_ref(),
         )
         .map_err(Error::fatal)?
         .to_string();
-        let id = match event.after.as_ref().or(event.before.as_ref()) {
+        let xid = event
+            .tx
+            .ok_or_else(|| Error::fatal("an event without its transaction"))?
+            .xid;
+        let id = match event.new.as_ref().or(event.old.tuple()) {
             Some(tuple) => match tuple.first() {
                 Some(Cell::Text(id)) => id.clone(),
                 _ => return Err(Error::fatal("row without an id")),
@@ -419,9 +426,9 @@ impl Sink for KafkaSink {
         let topic = self.config.topic.clone();
         // The key of the event, by which a consumer recognises one it has seen (S4).
         let headers = [
-            ("lsn", lsn(event.commit_lsn)),
+            ("lsn", lsn(event.position)),
             ("idx", event.index.to_string()),
-            ("xid", event.xid.to_string()),
+            ("xid", xid.to_string()),
         ];
         self.send(&topic, partition, &id, &value, &headers).await?;
         self.stats.events.fetch_add(1, Ordering::Relaxed);
@@ -651,12 +658,15 @@ pub async fn initialise(config: Arc<Config>) -> Result<(), Error> {
 /// The row event the generator's source would lead to, for uses without the pipeline.
 pub fn event(shape: &Shape, transaction: u64, row: u64) -> RowEvent {
     RowEvent {
-        commit_lsn: Shape::commit_lsn(transaction),
+        position: Shape::commit_lsn(transaction),
         index: row as u32,
-        xid: 1000 + transaction as u32,
+        tx: Some(TxInfo {
+            xid: 1000 + transaction as u32,
+            commit_time: Shape::commit_time(transaction),
+        }),
         relation: crate::generator::relation(),
         op: cdc_core::Op::Insert,
-        before: None,
-        after: Some(shape.tuple(shape.ordinal(transaction, row))),
+        old: Old::None,
+        new: Some(shape.tuple(shape.ordinal(transaction, row))),
     }
 }

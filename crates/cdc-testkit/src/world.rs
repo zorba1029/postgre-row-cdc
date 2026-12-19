@@ -261,7 +261,7 @@ impl State {
     /// Stores events the way the sink's mode does.
     pub(crate) fn keep(&mut self, events: impl IntoIterator<Item = RowEvent>) {
         for event in events {
-            let new = self.keys.insert((event.commit_lsn, event.index));
+            let new = self.keys.insert((event.position, event.index));
             if new || self.mode == SinkMode::Append {
                 self.store.push(event);
             }

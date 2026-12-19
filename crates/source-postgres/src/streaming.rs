@@ -7,6 +7,11 @@ use pgwire_replication::{Lsn, ReplicationConfig, TlsConfig};
 use tokio_postgres::config::Host;
 
 const PUBLICATION: &str = "row_lab_pub";
+/// The server prints values as text, and how it prints them follows the session: the
+/// database or the role may have set another date style. These are the settings of
+/// PostgreSQL's own subscriber, with the time zone and the form of bytea fixed as well.
+pub const SESSION_OPTIONS: &str = "-c datestyle=ISO -c intervalstyle=postgres \
+     -c extra_float_digits=3 -c timezone=UTC -c bytea_output=hex";
 
 /// Replication connection settings from the same URL the SQL connection uses.
 /// `start` is both where the server starts sending and what is reported as flushed.
@@ -28,6 +33,7 @@ pub fn replication_config(url: &str, start: Lsn) -> Result<ReplicationConfig> {
     .with_port(pg.get_ports().first().copied().unwrap_or(5432))
     .with_tls(TlsConfig::disabled())
     .with_start_lsn(start)
+    .with_options(SESSION_OPTIONS)
     .with_application_name("pg-row-cdc"))
 }
 

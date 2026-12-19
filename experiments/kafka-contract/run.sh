@@ -109,6 +109,25 @@ check() {
   "$bin" check "$@" >"$logs/$log.check" 2>"$logs/$log.checklog" ||
     fail "$name: $(tail -1 "$logs/$log.check")"
 }
+# check_settled LOG ARGS: the same, for the moment after a broker came back. A broker that
+# answers has not yet finished everything it does when it starts: for some seconds a
+# partition has no leader, and what was committed last is not yet readable. The check is
+# repeated for up to 30 s. A commit that was lost stays lost, so repeating hides nothing; every
+# answer that was not good is kept in LOG.early.
+check_settled() {
+  log=$1
+  shift
+  : >"$logs/$log.early"
+  for _ in $(seq 1 15); do
+    if "$bin" check "$@" >"$logs/$log.check" 2>"$logs/$log.checklog"; then
+      early=$(grep -c . "$logs/$log.early" || :)
+      return 0
+    fi
+    { tail -1 "$logs/$log.check"; tail -1 "$logs/$log.checklog"; } | cut -c1-300 >>"$logs/$log.early"
+    sleep 2
+  done
+  fail "$name: $(tail -1 "$logs/$log.check")"
+}
 # field LOG VIEW NAME: one number of a line the checker printed.
 field() { sed -n "s/^view=$2.* $3=\([^ ]*\).*/\1/p" "$logs/$1.check"; }
 result() { sed -n "s/^result.* $2=\([^ ]*\).*/\1/p" "$logs/$1.out"; }
@@ -132,7 +151,8 @@ s1() {
   [ "$commits" -gt 5 ] || fail "s1: only $commits commits before the broker was killed"
   docker start "$C" >/dev/null
   broker_wait
-  check s1a --acked "$acked"
+  check_settled s1a --acked "$acked"
+  [ "$early" = 0 ] || note "s1: the first answers after the restart were not good: $(tr '\n' ' ' <"$logs/s1a.early")"
   run s1b
   [ "$rc" = 0 ] || fail "s1: the pipeline did not finish after the broker came back"
   check s1b --complete

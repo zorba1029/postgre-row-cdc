@@ -91,13 +91,14 @@ impl Source for FakeSource {
             let wal_end = state.script.wal_end;
             return Ok(Some(SourceEvent::KeepAlive { wal_end }));
         }
-        let (xid, commit_lsn, end_lsn, rows) = {
+        let (tx, commit_lsn, end_lsn, rows) = {
             let t = &state.script.transactions[self.transaction];
-            (t.xid, t.commit_lsn, t.end_lsn, t.rows.len())
+            (t.tx(), t.commit_lsn, t.end_lsn, t.rows.len())
         };
         let begin = SourceEvent::Change(Change::Begin {
-            xid,
+            xid: tx.xid,
             final_lsn: commit_lsn,
+            commit_time: tx.commit_time,
         });
         let after_begin = if rows == 0 {
             Step::Commit

@@ -2,7 +2,7 @@
 //! what must be in the topic without reading anything else. It stands in for the replication
 //! stream: the experiment is about the sink.
 use cdc_core::{
-    Cell, Change, Column, Durable, Error, Lsn, Op, Relation, Source, SourceEvent, Tuple,
+    Change, Column, Durable, Error, Lsn, Old, Relation, RowOp, Source, SourceEvent, Tuple, Value,
 };
 use std::{sync::Arc, time::Duration};
 use tokio::time::{sleep_until, Instant};
@@ -26,6 +26,11 @@ pub struct Shape {
 impl Shape {
     pub fn wal_end(&self) -> Lsn {
         ORIGIN + self.transactions * STEP
+    }
+
+    /// A made-up commit time, the same in every run.
+    pub fn commit_time(n: u64) -> i64 {
+        n as i64
     }
 
     pub fn commit_lsn(n: u64) -> Lsn {
@@ -57,7 +62,7 @@ impl Shape {
     }
 
     pub fn tuple(&self, ordinal: u64) -> Tuple {
-        let text = |s: String| Cell::Text(s);
+        let text = |s: String| Value::Text(s);
         vec![
             text(ordinal.to_string()),
             text(format!("customer-{}", ordinal % 97)),
@@ -72,6 +77,7 @@ pub fn relation() -> Arc<Relation> {
     let column = |name: &str, is_key| Column {
         name: name.into(),
         type_oid: 25,
+        type_name: "text".into(),
         type_mod: -1,
         is_key,
     };
@@ -148,6 +154,7 @@ impl Source for GenSource {
                 Change::Begin {
                     xid: 1000 + n as u32,
                     final_lsn: Shape::commit_lsn(n),
+                    commit_time: Shape::commit_time(n),
                 }
             }
             Next::Row(row) => {
@@ -158,9 +165,9 @@ impl Source for GenSource {
                 };
                 Change::Row {
                     relation: self.relation.clone(),
-                    op: Op::Insert,
-                    before: None,
-                    after: Some(self.shape.tuple(self.shape.ordinal(n, row))),
+                    op: RowOp::Insert,
+                    old: Old::None,
+                    new: Some(self.shape.tuple(self.shape.ordinal(n, row))),
                 }
             }
             Next::Commit => {

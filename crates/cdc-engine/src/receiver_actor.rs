@@ -96,7 +96,7 @@ impl<S: Source> ReceiverActor<S> {
                 self.in_transaction = false;
                 self.position = *end_lsn;
             }
-            Change::Row { .. } | Change::Idle { .. } => {}
+            Change::Row { .. } | Change::Truncate { .. } | Change::Idle { .. } => {}
         }
     }
 }

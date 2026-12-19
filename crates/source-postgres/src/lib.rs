@@ -5,6 +5,7 @@ pub mod pgoutput;
 mod pgoutput_properties;
 mod source;
 pub mod streaming;
+mod types;
 
 pub use source::PgSource;
 

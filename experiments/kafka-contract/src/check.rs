@@ -5,7 +5,7 @@ use crate::{
     generator::{relation, Shape},
     sink::read_all,
 };
-use cdc_core::{lsn, parse_lsn, Error, Lsn, Op};
+use cdc_core::{lsn, parse_lsn, Error, Lsn, Old, Op};
 use rdkafka::message::{Headers, Message};
 use std::{
     collections::hash_map::DefaultHasher,
@@ -105,10 +105,14 @@ pub fn view(
             return;
         };
         let ordinal = shape.ordinal(transaction, row);
-        let expected =
-            sink_postgres::event::to_json(&relation, Op::Insert, None, Some(&shape.tuple(ordinal)))
-                .expect("generated event")
-                .to_string();
+        let expected = sink_postgres::event::to_json(
+            &relation,
+            Op::Insert,
+            &Old::None,
+            Some(&shape.tuple(ordinal)),
+        )
+        .expect("generated event")
+        .to_string();
         let partition = message.partition() as u64;
         if message.payload().map(hash) != Some(hash(expected.as_bytes()))
             || partition != ordinal % partitions

@@ -1,7 +1,7 @@
 //! What the fake server holds: committed transactions in commit order, with WAL in between
 //! that is not published.
 use crate::Rng;
-use cdc_core::{Cell, Change, Column, Lsn, Op, Relation, RowEvent};
+use cdc_core::{Change, Column, Lsn, Old, Relation, RowEvent, RowOp, Tuple, TxInfo, Value};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,12 +14,22 @@ pub struct Transaction {
     pub rows: Vec<Row>,
 }
 
+impl Transaction {
+    /// The commit time is made up from the position, so that it is the same in every run.
+    pub fn tx(&self) -> TxInfo {
+        TxInfo {
+            xid: self.xid,
+            commit_time: self.commit_lsn as i64,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
     pub relation: Arc<Relation>,
-    pub op: Op,
-    pub before: Option<Vec<Cell>>,
-    pub after: Option<Vec<Cell>>,
+    pub op: RowOp,
+    pub old: Old,
+    pub new: Option<Tuple>,
 }
 
 /// How large a generated script is.
@@ -61,6 +71,7 @@ impl Script {
         let column = |name: &str, is_key| Column {
             name: name.into(),
             type_oid: 25,
+            type_name: "text".into(),
             type_mod: -1,
             is_key,
         };
@@ -100,23 +111,23 @@ impl Script {
                     let relation = relations[rng.below(relations.len() as u64) as usize].clone();
                     let tuple = |what: &str| {
                         let cell =
-                            |name: &str| Cell::Text(format!("{seed}-{n}-{row}-{name}-{what}"));
+                            |name: &str| Value::Text(format!("{seed}-{n}-{row}-{name}-{what}"));
                         relation
                             .columns
                             .iter()
                             .map(|c| cell(&c.name))
                             .collect::<Vec<_>>()
                     };
-                    let (op, before, after) = match rng.below(3) {
-                        0 => (Op::Insert, None, Some(tuple("new"))),
-                        1 => (Op::Update, Some(tuple("old")), Some(tuple("new"))),
-                        _ => (Op::Delete, Some(tuple("old")), None),
+                    let (op, old, new) = match rng.below(3) {
+                        0 => (RowOp::Insert, Old::None, Some(tuple("new"))),
+                        1 => (RowOp::Update, Old::Full(tuple("old")), Some(tuple("new"))),
+                        _ => (RowOp::Delete, Old::Full(tuple("old")), None),
                     };
                     Row {
                         relation,
                         op,
-                        before,
-                        after,
+                        old,
+                        new,
                     }
                 })
                 .collect::<Vec<_>>();
@@ -149,8 +160,8 @@ impl Script {
         Change::Row {
             relation: row.relation,
             op: row.op,
-            before: row.before,
-            after: row.after,
+            old: row.old,
+            new: row.new,
         }
     }
 
@@ -160,13 +171,13 @@ impl Script {
         for t in &self.transactions {
             for (index, row) in t.rows.iter().enumerate() {
                 events.push(RowEvent {
-                    commit_lsn: t.commit_lsn,
+                    position: t.commit_lsn,
                     index: index as u32,
-                    xid: t.xid,
+                    tx: Some(t.tx()),
                     relation: row.relation.clone(),
-                    op: row.op,
-                    before: row.before.clone(),
-                    after: row.after.clone(),
+                    op: row.op.into(),
+                    old: row.old.clone(),
+                    new: row.new.clone(),
                 });
             }
         }
