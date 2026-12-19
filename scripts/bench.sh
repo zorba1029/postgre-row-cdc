@@ -6,6 +6,9 @@
 #   IDLE_SECS=30     length of the idle window
 #   SMALL_TX=20000   backlog of single-row transactions
 #   BIG_ROWS=200000  backlog of one transaction with this many rows
+#   RTT_MS=0         round trip added between the pipeline and each server, through Toxiproxy
+#                    (ports 55464-55466); half of it in each direction
+#                    RTT_MS=1 adds nothing (half of 1 is 0) and shows what the proxy alone costs
 # Latency and drain time are read from commit timestamps on the two servers, which run on
 # the same host and share its clock; the consumer's own output plays no part.
 set -eu
@@ -14,8 +17,12 @@ LAT_N=${LAT_N:-200}
 IDLE_SECS=${IDLE_SECS:-30}
 SMALL_TX=${SMALL_TX:-20000}
 BIG_ROWS=${BIG_ROWS:-200000}
+RTT_MS=${RTT_MS:-0}
 SOURCE_PORT=55434
 SINK_PORT=55444
+PROXY_SOURCE_PORT=55464
+PROXY_SINK_PORT=55465
+API_PORT=55466
 SINK_SETTINGS="-c track_commit_timestamp=on"
 bin=./target/release
 . scripts/pair.sh
@@ -27,12 +34,17 @@ die() {
 }
 cleanup() {
   [ -z "$cp" ] || kill -9 "$cp" 2>/dev/null || :
+  [ "$RTT_MS" = 0 ] || proxy_stop
   pair_stop
 }
 trap cleanup EXIT
 
 consumer_start() {
-  "$bin/cdc" >/dev/null 2>&1 &
+  if [ "$RTT_MS" = 0 ]; then
+    "$bin/cdc" >/dev/null 2>&1 &
+  else
+    CDC_SOURCE_URL=$PROXY_SOURCE_URL CDC_SINK_URL=$PROXY_SINK_URL "$bin/cdc" >/dev/null 2>&1 &
+  fi
   cp=$!
 }
 consumer_stop() {
@@ -77,8 +89,20 @@ drain() { # label rows
 }
 
 pair_start -c track_commit_timestamp=on || die "databases did not start"
+if [ "$RTT_MS" != 0 ]; then
+  proxy_start || die "the proxies did not start"
+  for side in source sink; do
+    toxic "$side" late-up latency upstream "{\"latency\":$((RTT_MS / 2))}"
+    toxic "$side" late-down latency downstream "{\"latency\":$((RTT_MS / 2))}"
+  done
+fi
+out "added round trip ms" "$RTT_MS"
 consumer_start
-sleep 2
+# Streaming before the first row is written; with an added round trip the start takes longer.
+for _ in $(seq 1 30); do
+  [ -n "$(q "SELECT pid FROM pg_stat_replication WHERE application_name='pg-row-cdc'")" ] && break
+  sleep 1
+done
 kill -0 "$cp" 2>/dev/null || die "consumer did not start"
 
 # 1. Latency from the source commit to the sink commit. The sink's commit times are taken
@@ -86,7 +110,10 @@ kill -0 "$cp" 2>/dev/null || die "consumer did not start"
 for _ in $(seq 1 "$LAT_N"); do
   echo "INSERT INTO orders(customer,total_cents) VALUES ('lat',1); SELECT pg_sleep(0.05);"
 done | docker exec -i "$C" psql -Xq -U postgres -d row_lab >/dev/null
-sleep 2
+for _ in $(seq 1 30); do
+  [ "$(events)" -ge "$LAT_N" ] && break
+  sleep 1
+done
 [ "$(events)" = "$LAT_N" ] || die "latency: expected $LAT_N events, found $(events)"
 out "latency ms p50 / p95 / max" "$({
   echo "CREATE TEMP TABLE stored(xid bigint, at timestamptz); COPY stored FROM STDIN;"

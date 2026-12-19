@@ -1,0 +1,14 @@
+Measure again: separate servers, and with an added round trip
+
+Step 11 of notes/v0.4-spec.md (condition 13).
+
+- bench.sh: RTT_MS puts Toxiproxy between the pipeline and each server and
+  delays both directions; RTT_MS=1 adds no delay and shows the proxy alone.
+  The script waits for the pipeline instead of sleeping.
+- notes/measurement.md: with source and sink in different servers on one
+  machine the numbers are those of v0.2 (p50 5-7 ms, 60,000 rows/s in small
+  transactions, 80,000 rows/s in one large one). A round trip of 20 ms adds
+  about seven round trips to the latency of an event (p50 150 ms) and brings
+  the throughput to 3,484 and 13,396 rows/s; memory stays at 9 MB.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
