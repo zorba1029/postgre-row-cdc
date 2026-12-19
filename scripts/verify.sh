@@ -237,9 +237,14 @@ cmatch() { # a sink that does not fit the source is refused
   # The source under another host name, given as the sink.
   CDC_SINK_URL=postgresql://postgres:local_only@localhost:$SOURCE_PORT/row_lab \
     refused "sink is the source" same "source and sink are the same database"
+  # Without the publication the server would let the stream start and fail at the first
+  # change. Under another name it is not there for the pipeline, and nothing else changes.
+  q "ALTER PUBLICATION row_lab_pub RENAME TO row_lab_pub_away"
+  refused "no publication" unpublished "the publication row_lab_pub does not exist on the source"
+  q "ALTER PUBLICATION row_lab_pub_away RENAME TO row_lab_pub"
   "$bin/cdc" --once >"$logs/fits" 2>&1 || fail "match: a fitting sink was refused"
   state_ok || fail "match state differs"
-  pass "match: refused an empty sink, a sink of another source, another timeline, a source taken back, and the source as its own sink"
+  pass "match: refused an empty sink, a sink of another source, another timeline, a source taken back, the source as its own sink, and a source without the publication"
 }
 
 cone() { # one pipeline per slot and per sink

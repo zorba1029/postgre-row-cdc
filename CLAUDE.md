@@ -29,6 +29,7 @@ make verifier-check  # the verifier must report events damaged on purpose (ports
 make faults          # load + injected faults through Toxiproxy, then the three comparisons; ~12 min
 make bench           # latency, idle cost, throughput with release binaries (ports 55434, 55444)
 make round-trips     # a sink transaction costs two round trips: bench twice, medians compared; not in CI
+make versions        # verifier-check, the shortened verify and faults on PostgreSQL 15-19; ~19 min each; not in CI
 make kafka-contract  # the sink contract on a throw-away Kafka broker; ~25 min
 ```
 
@@ -38,6 +39,7 @@ make kafka-contract  # the sink contract on a throw-away Kafka broker; ~25 min
 - `make verify ONLY="4 6 load"` runs some conditions (`4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi ddl load i7`). `make verify BIG_ROWS=100000 ROUNDS=6 QUIET_SECS=120` is the shortened run CI uses. `make faults ONLY="crash servers"` likewise (`crash servers down net`); a failed run leaves its logs in `target/faults-logs`.
 - `make bench RTT_MS=20` adds a round trip between the pipeline and each server. `LAT_GAP_MS` is the pause between the transactions of the latency sample (default 50); `ONLY_LATENCY=1` stops after it.
 - `smoke` and `live` write to the lab and need exclusive use of the slot: stop any running `cdc` and `producer` first. Everything else uses its own throw-away containers and does not touch the lab.
+- `PG_VERSION=16 make verify` runs a script's throw-away servers on that major version (default 17; 15–19 pass, notes/v0.5-spec.md 3.14). `make versions VERSIONS="15 19" CHECKS="verify"` runs some.
 - `SOURCE_PORT`/`SINK_PORT` make another lab under another Compose project; the default lab is left alone.
 - Long runs need the machine awake: wrap the whole run in one `caffeinate -i`. The container runtime has stopped answering after the machine slept.
 - CI (`.github/workflows/ci.yml`) runs `make check`, `make sim` on 20,000 seeds that change per run, `make verifier-check`, the shortened `make verify`, and `make faults`.
