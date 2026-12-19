@@ -4,6 +4,9 @@
 #   bin          directory of the binaries
 # Provides q (SQL on the source), qs (SQL on the sink), pair_start, pair_stop, pg_wait, and
 # exports the connection settings of every program.
+# For a script that puts a proxy between the pipeline and the servers (set as well:
+# PROXY_SOURCE_PORT, PROXY_SINK_PORT, API_PORT): proxy_start, proxy_stop, api, toxic, heal, and
+# PROXY_SOURCE_URL and PROXY_SINK_URL for the pipeline. Everything else connects directly.
 S=$C-sink
 # The pipeline and the verifier use the roles `cdc setup source` creates; only setup and the
 # producer use the administrator's connection.
@@ -50,4 +53,52 @@ pair_start() {
   pg_wait "$S" row_sink
   docker exec -i "$S" psql -Xq -v ON_ERROR_STOP=1 -U postgres -d row_sink <sql/sink-instance.sql
   "$bin/cdc" setup
+}
+
+# --- Toxiproxy between the pipeline and the two servers --------------------------------
+TOXIPROXY=ghcr.io/shopify/toxiproxy:2.12.0
+P=$C-proxy
+N=$C-net
+PROXY_SOURCE_URL=postgresql://cdc_replicator:local_only@127.0.0.1:${PROXY_SOURCE_PORT:-0}/row_lab
+PROXY_SINK_URL=postgresql://postgres:local_only@127.0.0.1:${PROXY_SINK_PORT:-0}/row_sink
+
+# api METHOD PATH [JSON]: Toxiproxy's HTTP API.
+api() {
+  if [ $# = 3 ]; then
+    curl -fsS -X "$1" -H 'Content-Type: application/json' -d "$3" "http://127.0.0.1:$API_PORT$2" >/dev/null
+  else
+    curl -fsS -X "$1" "http://127.0.0.1:$API_PORT$2" >/dev/null
+  fi
+}
+# toxic SIDE NAME TYPE STREAM ATTRIBUTES: disturbs one direction of one proxy. upstream is
+# what the pipeline sends, downstream what the server sends.
+toxic() {
+  api POST "/proxies/$1/toxics" "{\"name\":\"$2\",\"type\":\"$3\",\"stream\":\"$4\",\"attributes\":$5}"
+}
+heal() { api DELETE "/proxies/$1/toxics/$2"; }
+# Data is dropped and the connection stays open.
+SILENT='{"timeout":0}'
+
+# proxy_start: after pair_start. The proxies are named source and sink.
+proxy_start() {
+  proxy_stop
+  docker network create "$N" >/dev/null
+  docker network connect "$N" "$C"
+  docker network connect "$N" "$S"
+  docker run -d --rm --name "$P" --network "$N" -p "127.0.0.1:$API_PORT:8474" \
+    -p "127.0.0.1:$PROXY_SOURCE_PORT:15432" -p "127.0.0.1:$PROXY_SINK_PORT:15433" "$TOXIPROXY" >/dev/null
+  for _ in $(seq 1 30); do
+    api GET /version 2>/dev/null && break
+    sleep 1
+  done
+  api POST /proxies "{\"name\":\"source\",\"listen\":\"0.0.0.0:15432\",\"upstream\":\"$C:5432\"}" &&
+    api POST /proxies "{\"name\":\"sink\",\"listen\":\"0.0.0.0:15433\",\"upstream\":\"$S:5432\"}"
+}
+
+# proxy_stop: before pair_stop is fine too; the network goes once nothing is attached.
+proxy_stop() {
+  docker stop "$P" >/dev/null 2>&1 || :
+  docker network disconnect "$N" "$C" >/dev/null 2>&1 || :
+  docker network disconnect "$N" "$S" >/dev/null 2>&1 || :
+  docker network rm "$N" >/dev/null 2>&1 || :
 }

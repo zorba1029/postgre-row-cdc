@@ -1,5 +1,6 @@
 # The lab: the source the changes are read from, and the sink they are stored in.
-# SOURCE_PORT and SINK_PORT move the lab to other ports (the scripts read the same variables).
+# SOURCE_PORT and SINK_PORT make another lab on other ports; the Makefile and the scripts give
+# it a Compose project of its own, so that this one is left as it is.
 services:
   source:
     image: postgres:17-alpine

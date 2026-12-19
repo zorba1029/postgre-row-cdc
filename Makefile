@@ -1,10 +1,16 @@
-.PHONY: check sim build up smoke live verify verifier-check kafka-contract bench down
+.PHONY: check sim build up smoke live verify verifier-check faults kafka-contract bench down
 
 BIG_ROWS ?= 1000000
 ROUNDS ?= 12
 QUIET_SECS ?= 600
 SEEDS ?= 5000
 START ?= 1
+
+# The lab on other ports is another Compose project. Without this, `make up` with SOURCE_PORT
+# or SINK_PORT set would recreate the containers of the default lab and lose what they hold.
+ifneq ($(SOURCE_PORT)$(SINK_PORT),)
+export COMPOSE_PROJECT_NAME := postgres-row-cdc-$(SOURCE_PORT)-$(SINK_PORT)
+endif
 
 # Needs no database.
 check:
@@ -44,6 +50,13 @@ verify: build
 # Throw-away containers on ports 55438 and 55448.
 verifier-check: build
 	sh scripts/verifier-check.sh
+
+# The load generator writes while the pipeline is killed, the servers restart and the network
+# to each server is disturbed through Toxiproxy; then the verifier's three comparisons
+# (notes/v0.4-spec.md, conditions 5 and 8). Throw-away containers on ports 55435, 55445,
+# 55455-55457; about 12 minutes.
+faults: build
+	sh scripts/faults.sh
 
 # The sink contract on Kafka (notes/kafka-contract-report.md): a throw-away broker on port
 # 55492, about 25 minutes. Builds experiments/kafka-contract, which is not in the workspace.

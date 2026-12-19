@@ -27,6 +27,8 @@ pub struct Options {
     pub sql_log: Option<PathBuf>,
     /// Write the SQL and send nothing.
     pub plan_only: bool,
+    /// Wait of each session between two transactions.
+    pub pause: Duration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +103,18 @@ fn send(db: &mut Client, statement: &Statement) -> Result<u64, String> {
     sent.map_err(|e| code(&e))
 }
 
+/// Whether the answer to a statement was lost with the connection, so that the server may
+/// have carried the statement out all the same. The client learns that the connection is
+/// closed a moment after the error, hence the look at the error itself: no SQLSTATE, a
+/// connection failure (08), or the server going down (57).
+fn lost(db: &Client, e: &postgres::Error) -> bool {
+    db.is_closed()
+        || e.code().is_none_or(|code| {
+            let code = code.code();
+            code.starts_with("08") || code.starts_with("57")
+        })
+}
+
 /// Sends one transaction. Returns its outcome, the rows each numbered statement changed,
 /// and the error that ended it, if one did.
 fn execute(
@@ -136,8 +150,8 @@ fn execute(
     };
     if matches!(transaction.end, End::PrepareCommit | End::PrepareRollback) {
         if let Err(e) = db.batch_execute(&prepare) {
-            if db.is_closed() {
-                // Prepared or not: nobody will finish it, and it is not committed.
+            if lost(db, &e) {
+                // Prepared or not: this connection will not finish it.
                 return (Outcome::Unknown, rows, Some(code(&e)));
             }
             let _ = db.batch_execute("ROLLBACK");
@@ -147,10 +161,10 @@ fn execute(
     match db.batch_execute(&last) {
         Ok(()) => (done, rows, None),
         // The server may have carried it out before the connection went.
-        Err(e) if db.is_closed() && done == Outcome::Committed => {
+        Err(e) if lost(db, &e) && done == Outcome::Committed => {
             (Outcome::Unknown, rows, Some(code(&e)))
         }
-        Err(e) if db.is_closed() && transaction.end == End::PrepareRollback => {
+        Err(e) if lost(db, &e) && transaction.end == End::PrepareRollback => {
             (Outcome::Unknown, rows, Some(code(&e)))
         }
         Err(e) => {
@@ -160,6 +174,20 @@ fn execute(
             (Outcome::RolledBack, rows, Some(code(&e)))
         }
     }
+}
+
+/// A transaction that was prepared when the connection went stays prepared: it keeps its
+/// locks, and the WAL from its start on, until somebody ends it. Rolls it back if it is
+/// there; then its outcome is known after all.
+fn abandon_prepared(db: &mut Client, gid: &str) -> Result<bool> {
+    let prepared = db
+        .query_opt("SELECT 1 FROM pg_prepared_xacts WHERE gid = $1", &[&gid])?
+        .is_some();
+    if prepared {
+        db.batch_execute(&format!("ROLLBACK PREPARED '{gid}'"))?;
+        warn!(%gid, "rolled back a transaction that was left prepared");
+    }
+    Ok(prepared)
 }
 
 fn journal_line(
@@ -213,7 +241,7 @@ fn session(
     let mut db = if options.plan_only {
         None
     } else {
-        Some(connect(url)?)
+        Some(reconnect(url, number)?)
     };
     let mut totals = Totals::default();
     for _ in 0..settings.transactions {
@@ -226,11 +254,20 @@ fn session(
         let Some(connection) = &mut db else {
             continue;
         };
+        thread::sleep(options.pause);
         if connection.is_closed() {
             *connection = reconnect(url, number)?;
             totals.reconnects += 1;
         }
-        let (outcome, rows, error) = execute(connection, &transaction, settings.run);
+        let (mut outcome, rows, error) = execute(connection, &transaction, settings.run);
+        if outcome == Outcome::Unknown {
+            // The old connection may not have noticed yet that it is dead.
+            *connection = reconnect(url, number)?;
+            totals.reconnects += 1;
+            if abandon_prepared(connection, &transaction.gid(settings.run))? {
+                outcome = Outcome::RolledBack;
+            }
+        }
         match outcome {
             Outcome::Committed => totals.committed += 1,
             Outcome::Unknown => totals.unknown += 1,
@@ -258,7 +295,7 @@ fn session(
 /// The table the unpublished transactions write to, and prepared transactions a run that was
 /// killed left behind: they would hold back the WAL and the oldest transaction id for ever.
 fn prepare(url: &str, run: u64) -> Result<()> {
-    let mut db = connect(url)?;
+    let mut db = reconnect(url, 0)?;
     db.batch_execute("CREATE TABLE IF NOT EXISTS public.load_other(x int, pad text)")?;
     let left = db.query(
         "SELECT gid FROM pg_prepared_xacts WHERE gid LIKE $1",

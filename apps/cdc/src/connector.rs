@@ -6,7 +6,7 @@ use sink_postgres::{Claim, PgSink};
 use source_postgres::PgSource;
 use std::sync::Arc;
 use tokio_postgres::Client;
-use tracing::debug;
+use tracing::{debug, warn};
 
 pub struct PgConnector {
     source_url: String,
@@ -45,6 +45,29 @@ impl PgConnector {
     }
 }
 
+impl PgConnector {
+    /// While the sink is away the pipeline cannot say where its checkpoint is, but the
+    /// source can say what the wait costs it: the WAL after the position its slot has
+    /// confirmed, which is the last checkpoint the pipeline reported.
+    async fn report_kept(&self) {
+        let Some(source) = &self.source else { return };
+        let (Ok(Some(slot)), Ok(wal_end)) = (
+            source_postgres::slot_state(source).await,
+            source_postgres::wal_end(source).await,
+        ) else {
+            return;
+        };
+        if let Some(confirmed) = slot.confirmed {
+            warn!(
+                confirmed = %cdc_core::lsn(confirmed),
+                wal_end = %cdc_core::lsn(wal_end),
+                behind_bytes = wal_end.saturating_sub(confirmed),
+                "the sink cannot be reached; the source keeps the WAL after the slot's confirmed position"
+            );
+        }
+    }
+}
+
 impl Connector for PgConnector {
     type Source = PgSource;
     type Sink = PgSink;
@@ -55,7 +78,13 @@ impl Connector for PgConnector {
             debug!("control connection to the source opened");
         }
         if self.sink.as_ref().is_none_or(Client::is_closed) {
-            self.sink = Some(sink_postgres::connect(&self.sink_url).await?);
+            match sink_postgres::connect(&self.sink_url).await {
+                Ok(sink) => self.sink = Some(sink),
+                Err(e) => {
+                    self.report_kept().await;
+                    return Err(e);
+                }
+            }
             debug!("control connection to the sink opened");
         }
         let source = self.source.as_ref().expect("set above");

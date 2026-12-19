@@ -3,6 +3,10 @@
 # Run against the lab databases with no other writers. SOURCE_PORT and SINK_PORT select
 # another lab than the default one of compose.yaml.
 set -eu
+# Another lab is another Compose project (see the Makefile).
+if [ -n "${SOURCE_PORT:-}${SINK_PORT:-}" ]; then
+  export COMPOSE_PROJECT_NAME="postgres-row-cdc-${SOURCE_PORT:-}-${SINK_PORT:-}"
+fi
 export CDC_SOURCE_URL=postgresql://cdc_replicator:local_only@127.0.0.1:${SOURCE_PORT:-55432}/row_lab
 export CDC_SOURCE_ADMIN_URL=postgresql://postgres:local_only@127.0.0.1:${SOURCE_PORT:-55432}/row_lab
 export CDC_SINK_URL=postgresql://postgres:local_only@127.0.0.1:${SINK_PORT:-55436}/row_sink

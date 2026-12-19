@@ -13,6 +13,9 @@ use tracing::debug;
 
 /// An idle marker costs the sink one commit, so they are spaced out.
 const IDLE_INTERVAL: Duration = Duration::from_secs(10);
+/// How long closing the source may take: it reports the last position and says goodbye,
+/// and a source that does not answer must not keep the pipeline from starting again.
+pub const SOURCE_CLOSE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The Sink Actor ended first; its own result says why.
 #[derive(Debug)]
@@ -155,7 +158,9 @@ pub async fn run<S: Source>(
             }
             received = me.source.next() => {
                 let Some(received) = received? else {
-                    break;
+                    // The engine ends a stream by stopping to read it. A source that ends
+                    // it has gone away, however politely: start again from the checkpoint.
+                    return Err(Error::transient("the source ended the stream").into());
                 };
                 match received {
                     SourceEvent::Change(change) => {
@@ -192,7 +197,16 @@ pub async fn run<S: Source>(
     drop(changes);
     while durable.changed().await.is_ok() {}
     let last = *durable.borrow();
-    source.close(last).await?;
+    match tokio::time::timeout(SOURCE_CLOSE_TIMEOUT, source.close(last)).await {
+        Ok(closed) => closed?,
+        Err(_) => {
+            return Err(Error::transient(format!(
+                "the source did not close within {} s",
+                SOURCE_CLOSE_TIMEOUT.as_secs()
+            ))
+            .into())
+        }
+    }
     Ok(())
 }
 
