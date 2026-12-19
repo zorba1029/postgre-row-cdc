@@ -1,11 +1,61 @@
 //! A sink in memory, in the two modes of [`SinkMode`].
-use crate::{Record, SinkMode, World};
-use cdc_core::{Error, Lsn, RowEvent, Sink};
+use crate::{world::front, Record, Schema, SinkMode, World};
+use cdc_core::{Error, Lsn, Relation, RowEvent, Sink};
+use std::{collections::HashMap, sync::Arc};
+
+/// The newest version of each table's schema, and the rule that numbers the next one
+/// (notes/v0.5-spec.md 3.4): a definition that differs from the newest version of its table
+/// is a new version, also when it equals an older one.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Numbering {
+    newest: HashMap<u32, (Arc<Relation>, u32)>,
+}
+
+impl Numbering {
+    /// As a sink reads it when it opens.
+    pub(crate) fn of(schemas: &[Schema]) -> Self {
+        let mut newest: HashMap<u32, (Arc<Relation>, u32)> = HashMap::new();
+        for schema in schemas {
+            let oid = schema.relation.oid;
+            if newest.get(&oid).is_none_or(|(_, n)| *n < schema.number) {
+                newest.insert(oid, (schema.relation.clone(), schema.number));
+            }
+        }
+        Self { newest }
+    }
+
+    /// The number of the version `relation` is, and the version itself if it is new.
+    /// `first`: the transaction of the event that asks.
+    pub(crate) fn number(&mut self, relation: &Arc<Relation>, first: Lsn) -> (u32, Option<Schema>) {
+        let number = match self.newest.get(&relation.oid) {
+            Some((newest, number)) if newest == relation => return (*number, None),
+            Some((_, number)) => number + 1,
+            None => 1,
+        };
+        self.newest.insert(relation.oid, (relation.clone(), number));
+        let schema = Schema {
+            relation: relation.clone(),
+            number,
+            first,
+        };
+        (number, Some(schema))
+    }
+}
 
 pub struct MemorySink {
     world: World,
-    /// Written since the last commit.
-    pending: Vec<RowEvent>,
+    /// Written since the last commit, each with the number of its schema version.
+    pending: Vec<(RowEvent, u32)>,
+    /// Schema versions made since the last commit.
+    made: Vec<Schema>,
+    /// The newest versions as of the last commit, read when the sink was opened and kept in
+    /// memory from then on,
+    stored: Numbering,
+    /// and with what was made since.
+    numbering: Numbering,
+    /// The checkpoint when the sink was opened. A transaction that committed before it is
+    /// stored: its events are not written and make no version.
+    floor: Lsn,
     /// The number this sink was opened with. It may commit while no later one exists.
     generation: u64,
 }
@@ -16,18 +66,25 @@ impl MemorySink {
     /// different pipeline opened it after this one, which was superseded and must not take
     /// the sink back.
     pub(crate) fn open(world: World, from: Option<&[u64]>) -> Result<Self, Error> {
-        let generation = {
+        let (generation, stored, floor) = {
             let mut state = world.state();
             if from.is_some_and(|from| !from.contains(&state.holder)) {
                 return Err(Error::fatal(
                     "memory sink: superseded: another sink was opened after the one of this pipeline",
                 ));
             }
-            state.sink_opened()
+            // Read after the generation was raised: nothing of an earlier sink is stored
+            // after that.
+            let generation = state.sink_opened();
+            (generation, Numbering::of(&state.schemas), state.checkpoint)
         };
         Ok(Self {
             world,
             pending: vec![],
+            made: vec![],
+            numbering: stored.clone(),
+            stored,
+            floor,
             generation,
         })
     }
@@ -62,7 +119,19 @@ impl MemorySink {
             SinkMode::Transactional => 0,
             SinkMode::Append => state.rng.between(0, events as u64) as usize,
         };
-        state.keep(self.pending.drain(..).take(kept));
+        // The store this sink wrote to was lost and replaced: what it had written went
+        // with it, and nothing of it is in the new one.
+        let kept = if state.sink_home.is_some() { kept } else { 0 };
+        let pending = std::mem::take(&mut self.pending);
+        let (pending, made) = front(pending, std::mem::take(&mut self.made), kept);
+        state.keep(pending, made);
+        // The numbers made for what was not kept are taken back. A transaction leaves
+        // nothing, so what the sink remembers of the last commit still holds; a log is
+        // read again.
+        if state.mode == SinkMode::Append {
+            self.stored = Numbering::of(&state.schemas);
+        }
+        self.numbering = self.stored.clone();
         (events, kept)
     }
 }
@@ -73,7 +142,9 @@ impl Sink for MemorySink {
         self.world.stall().await;
         let hangs = {
             let mut state = self.world.state();
-            state.in_flight = state.in_flight.saturating_sub(1);
+            if !state.continued.contains(&(event.position, event.index)) {
+                state.in_flight = state.in_flight.saturating_sub(1);
+            }
             let faults = state.faults;
             if state.rng.one_in(faults.write_fails) {
                 state.record.push(Record::WriteFailed);
@@ -88,7 +159,14 @@ impl Sink for MemorySink {
         if hangs {
             return std::future::pending().await;
         }
-        self.pending.push(event);
+        // `position` is where the commit record starts and the floor where one ended.
+        let transactional = self.world.state().mode == SinkMode::Transactional;
+        if transactional && event.position < self.floor {
+            return Ok(());
+        }
+        let (number, made) = self.numbering.number(&event.relation, event.position);
+        self.made.extend(made);
+        self.pending.push((event, number));
         Ok(())
     }
 
@@ -121,9 +199,10 @@ impl Sink for MemorySink {
             Some(0) => return std::future::pending().await,
             Some(1) => {
                 let events = std::mem::take(&mut self.pending);
+                let made = std::mem::take(&mut self.made);
                 self.world
                     .state()
-                    .hang_late(events, position, self.generation);
+                    .hang_late(events, made, position, self.generation);
                 return std::future::pending().await;
             }
             _ => {}
@@ -131,7 +210,8 @@ impl Sink for MemorySink {
         let events = self.pending.len();
         let transactional = {
             let mut state = self.world.state();
-            state.keep(self.pending.drain(..));
+            state.keep(self.pending.drain(..), self.made.drain(..));
+            self.stored = self.numbering.clone();
             let transactional = state.mode == SinkMode::Transactional;
             if transactional {
                 state.committed(position, events);

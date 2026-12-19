@@ -93,7 +93,7 @@ impl Source for FakeSource {
         }
         let (tx, commit_lsn, end_lsn, rows) = {
             let t = &state.script.transactions[self.transaction];
-            (t.tx(), t.commit_lsn, t.end_lsn, t.rows.len())
+            (t.tx(), t.commit_lsn, t.end_lsn, t.steps.len())
         };
         let begin = SourceEvent::Change(Change::Begin {
             xid: tx.xid,

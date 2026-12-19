@@ -1,141 +1,335 @@
-//! Final-state comparison: the table rebuilt from the stored events must equal the source
-//! table. Assumes that writes have stopped, that the pipeline has caught up, and that every
-//! row of the source table was created after the replication slot.
+//! Final-state comparison: every published table rebuilt from the stored events must equal
+//! the source table. Assumes that writes have stopped, that the pipeline has caught up, and
+//! that every row of the source tables was created after the replication slot.
 //!
 //! PostgreSQL does the work. The source rows and the events are copied into the work
 //! database, the events are turned back into rows of the source's column types there, and
-//! the two tables are compared by primary key. Nothing is held in this program's memory.
-use anyhow::{ensure, Context, Result};
+//! the two tables are compared by key. Nothing is held in this program's memory.
+//!
+//! How a table is rebuilt (notes/v0.5-spec.md 3.10):
+//!
+//! - An event touches the key of the row before the change, which is gone afterwards, and
+//!   then the key of the row after it, which exists afterwards. The last touch of a key
+//!   decides whether the row exists. This also holds when an UPDATE changes the key.
+//! - The row is the new row of that last event. If the server left values out of it (values
+//!   stored out of line that the UPDATE did not change, in a table whose identity is not
+//!   FULL), they are what the row had before: the event that touched the row before, under
+//!   the key it had then, and so on back to an event that has them.
+//! - A TRUNCATE ends everything before it.
+//! - A table without a key is a multiset of the rows that were inserted.
+use anyhow::{bail, ensure, Context, Result};
 use postgres::Client;
 use std::{fmt, io};
 use tracing::info;
 
-const TABLE: &str = "public.orders";
+use crate::events::PUBLICATION;
+
 /// Differences shown per kind; the rest is counted and stays in `verifier_work.differences`.
 const EXAMPLES: i64 = 5;
 
-/// A column of the source table. `name` and `data_type` are already quoted by the server.
+/// A column of a source table. `name` is quoted by the server.
 struct Column {
     name: String,
     /// The name as it is, which is the key of the column in an event.
     plain: String,
+    /// The type the work database gives the column: the source's, or `text` for a type the
+    /// work database does not have (an enum, a domain).
     data_type: String,
+    /// Whether the column is read from the source as text.
+    as_text: bool,
+    /// Part of what identifies a row: the replica identity, or the primary key of a table
+    /// whose identity is the whole row.
     key: bool,
 }
 
-fn columns(source: &mut Client) -> Result<Vec<Column>> {
-    let rows = source.query(
-        "SELECT quote_ident(a.attname), a.attname::text, format_type(a.atttypid, a.atttypmod),
-                EXISTS (SELECT FROM pg_index i WHERE i.indrelid = a.attrelid AND i.indisprimary
-                        AND a.attnum = ANY (i.indkey))
-         FROM pg_attribute a
-         WHERE a.attrelid = $1::text::regclass AND a.attnum > 0 AND NOT a.attisdropped
-         ORDER BY a.attnum",
-        &[&TABLE],
-    )?;
-    let columns: Vec<Column> = rows
-        .iter()
-        .map(|row| Column {
-            name: row.get(0),
-            plain: row.get(1),
-            data_type: row.get(2),
-            key: row.get(3),
-        })
-        .collect();
+struct Table {
+    /// As the server quotes it: `public.orders`.
+    name: String,
+    /// Number in the work database: `source_1`, `rebuilt_1`.
+    n: usize,
+    identity: char,
+    columns: Vec<Column>,
+}
+
+impl Table {
+    fn keys(&self) -> impl Iterator<Item = &Column> {
+        self.columns.iter().filter(|c| c.key)
+    }
+
+    fn has_key(&self) -> bool {
+        self.keys().next().is_some()
+    }
+}
+
+fn literal(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+fn tables(source: &mut Client) -> Result<Vec<Table>> {
+    let mut tables = vec![];
+    for row in source.query(
+        "SELECT c.oid, quote_ident(n.nspname) || '.' || quote_ident(c.relname), c.relreplident::text
+         FROM pg_publication_tables p
+         JOIN pg_namespace n ON n.nspname = p.schemaname
+         JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = p.tablename
+         WHERE p.pubname = $1 ORDER BY 2",
+        &[&PUBLICATION],
+    )? {
+        let (oid, identity): (u32, String) = (row.get(0), row.get(2));
+        let columns = source
+            .query(
+                "SELECT quote_ident(a.attname), a.attname::text,
+                        format_type(a.atttypid, a.atttypmod),
+                        t.typnamespace = 'pg_catalog'::regnamespace,
+                        EXISTS (SELECT FROM pg_index i
+                                WHERE i.indrelid = a.attrelid AND a.attnum = ANY (i.indkey)
+                                  AND CASE c.relreplident WHEN 'i' THEN i.indisreplident
+                                                          WHEN 'n' THEN false
+                                                          ELSE i.indisprimary END)
+                 FROM pg_attribute a
+                 JOIN pg_class c ON c.oid = a.attrelid
+                 JOIN pg_type t ON t.oid = a.atttypid
+                 WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped
+                 ORDER BY a.attnum",
+                &[&oid],
+            )?
+            .iter()
+            .map(|row| {
+                let built_in: bool = row.get(3);
+                Column {
+                    name: row.get(0),
+                    plain: row.get(1),
+                    data_type: if built_in { row.get(2) } else { "text".into() },
+                    as_text: !built_in,
+                    key: row.get(4),
+                }
+            })
+            .collect();
+        tables.push(Table {
+            name: row.get(1),
+            n: tables.len() + 1,
+            identity: identity.chars().next().context("no replica identity")?,
+            columns,
+        });
+    }
     ensure!(
-        columns.iter().any(|c| c.key),
-        "{TABLE} has no primary key to compare by"
+        !tables.is_empty(),
+        "the publication {PUBLICATION} has no table, or does not exist"
     );
-    Ok(columns)
+    Ok(tables)
 }
 
-fn names(columns: &[Column]) -> String {
-    let names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
-    names.join(", ")
-}
+/// The tables every run starts with. Unlogged: they are rebuilt every time.
+const SCHEMA: &str = "
+DROP SCHEMA IF EXISTS verifier_work CASCADE;
+CREATE SCHEMA verifier_work;
+CREATE UNLOGGED TABLE verifier_work.events (
+  tbl text NOT NULL, commit_lsn pg_lsn NOT NULL, event_index integer NOT NULL, op text NOT NULL,
+  key jsonb, before jsonb, after jsonb, partial boolean NOT NULL);
+CREATE UNLOGGED TABLE verifier_work.differences (
+  tbl text NOT NULL, kind text NOT NULL, source_row text, rebuilt_row text);";
 
-/// The tables of one run. Unlogged: they are rebuilt every time.
-fn schema_sql(columns: &[Column]) -> String {
-    let defs: Vec<String> = columns
+/// A TRUNCATE ends everything of its table before it.
+const CUT: &str = "
+CREATE INDEX ON verifier_work.events (tbl);
+DELETE FROM verifier_work.events e
+USING (SELECT DISTINCT ON (tbl) tbl, commit_lsn, event_index FROM verifier_work.events
+       WHERE op = 'TRUNCATE' ORDER BY tbl, commit_lsn DESC, event_index DESC) t
+WHERE e.tbl = t.tbl AND (e.commit_lsn, e.event_index) <= (t.commit_lsn, t.event_index);
+ANALYZE verifier_work.events;";
+
+fn tables_sql(table: &Table) -> String {
+    let defs: Vec<String> = table
+        .columns
         .iter()
         .map(|c| format!("{} {}", c.name, c.data_type))
         .collect();
     format!(
-        "DROP SCHEMA IF EXISTS verifier_work CASCADE;
-         CREATE SCHEMA verifier_work;
-         CREATE UNLOGGED TABLE verifier_work.source ({});
-         CREATE UNLOGGED TABLE verifier_work.rebuilt (LIKE verifier_work.source);
-         CREATE UNLOGGED TABLE verifier_work.events (
-           commit_lsn pg_lsn NOT NULL, event_index integer NOT NULL, op text NOT NULL,
-           before jsonb, after jsonb)",
-        defs.join(", ")
+        "CREATE UNLOGGED TABLE verifier_work.source_{n} ({});
+         CREATE UNLOGGED TABLE verifier_work.rebuilt_{n} (LIKE verifier_work.source_{n});",
+        defs.join(", "),
+        n = table.n
     )
 }
 
-/// Replays the events as a set. An event touches the key of its `before` row, which is gone
-/// afterwards, and then the key of its `after` row, which exists afterwards. The last touch
-/// of each key decides whether the row exists and what it contains. This also holds when an
-/// UPDATE changes the primary key, where "the last event of an id" would not.
-fn rebuild_sql(columns: &[Column]) -> String {
-    let key: Vec<String> = columns
+fn source_sql(table: &Table) -> String {
+    let columns: Vec<String> = table
+        .columns
         .iter()
-        .filter(|c| c.key)
-        .map(|c| format!("(r).{}", c.name))
+        .map(|c| {
+            if c.as_text {
+                format!("{}::text", c.name)
+            } else {
+                c.name.clone()
+            }
+        })
         .collect();
-    // Each value goes through its text into the column's type: a number or a boolean of
-    // the event as it is written, and a text as the type reads it. For `json` and `jsonb`
-    // that is the document; `jsonb_populate_record` would make the text a JSON string.
-    let row = |side: &str| {
-        let values: Vec<String> = columns
-            .iter()
-            .map(|c| {
-                format!(
-                    "({side}->>'{}')::{}",
-                    c.plain.replace('\'', "''"),
-                    c.data_type
-                )
-            })
-            .collect();
-        format!("ROW({})::verifier_work.source", values.join(", "))
-    };
-    let touch = |side: &str, part: u8, present: bool| {
-        format!(
-            "SELECT commit_lsn, event_index, {part} AS part, {present} AS present, r,
-                    ROW({key})::text AS key
-             FROM (SELECT commit_lsn, event_index, {row} AS r
-                   FROM verifier_work.events WHERE {side} IS NOT NULL OFFSET 0) {side}_rows",
-            key = key.join(", "),
-            row = row(side)
-        )
-    };
+    format!("SELECT {} FROM {}", columns.join(", "), table.name)
+}
+
+/// The key of a row that is a JSON object, as one value.
+fn key_of(table: &Table, object: &str) -> String {
+    let parts: Vec<String> = table
+        .keys()
+        .map(|c| format!("{object}->{}", literal(&c.plain)))
+        .collect();
+    format!("jsonb_build_array({})", parts.join(", "))
+}
+
+/// A row that is a JSON object, as a row of the table. Each value goes through its text
+/// into the column's type: a number or a boolean of the event as it is written, and a text
+/// as the type reads it. For `json` and `jsonb` that is the document;
+/// `jsonb_populate_record` would make the text a JSON string.
+fn typed(table: &Table, object: &str) -> String {
+    let values: Vec<String> = table
+        .columns
+        .iter()
+        .map(|c| format!("({object}->>{})::{}", literal(&c.plain), c.data_type))
+        .collect();
+    values.join(", ")
+}
+
+/// The touches of a table with a key, and the rows that the last touch of their key decides
+/// alone. What is left in `pending` needs values of earlier events.
+fn touches_sql(table: &Table) -> String {
+    // The key before the change: in `key` when the identity names columns, in the old row
+    // when the identity is the whole row.
+    let old = key_of(
+        table,
+        if table.identity == 'f' {
+            "before"
+        } else {
+            "key"
+        },
+    );
+    let new = key_of(table, "after");
+    let name = literal(&table.name);
     format!(
-        "INSERT INTO verifier_work.rebuilt
-         SELECT (r).* FROM (
-           SELECT DISTINCT ON (key) present, r FROM ({} UNION ALL {}) touch
-           ORDER BY key, commit_lsn DESC, event_index DESC, part DESC) last
-         WHERE present",
-        touch("before", 0, false),
-        touch("after", 1, true)
+        "DROP TABLE IF EXISTS verifier_work.touch, verifier_work.pending;
+         CREATE UNLOGGED TABLE verifier_work.touch AS
+         SELECT {old} AS key, commit_lsn, event_index, 0 AS part, NULL::jsonb AS after,
+                false AS partial, NULL::jsonb AS old_key
+         FROM verifier_work.events WHERE tbl = {name} AND op IN ('UPDATE', 'DELETE')
+         UNION ALL
+         SELECT {new}, commit_lsn, event_index, 1, after, partial,
+                CASE WHEN op = 'UPDATE' THEN {old} END
+         FROM verifier_work.events WHERE tbl = {name} AND op IN ('INSERT', 'UPDATE');
+         CREATE INDEX ON verifier_work.touch (key, commit_lsn, event_index, part);
+         ANALYZE verifier_work.touch;
+         -- row: what is known of the row so far. look_key, commit_lsn, event_index: the
+         -- event whose new row was incomplete, and the key the row had before it.
+         CREATE UNLOGGED TABLE verifier_work.pending AS
+         SELECT key AS final_key, after AS row, partial, commit_lsn, event_index, old_key AS look_key
+         FROM (SELECT DISTINCT ON (key) * FROM verifier_work.touch
+               ORDER BY key, commit_lsn DESC, event_index DESC, part DESC) last
+         WHERE part = 1;
+         INSERT INTO verifier_work.rebuilt_{n}
+         SELECT {typed} FROM verifier_work.pending WHERE NOT partial;
+         DELETE FROM verifier_work.pending WHERE NOT partial;",
+        n = table.n,
+        typed = typed(table, "row")
     )
 }
 
-fn compare_sql(columns: &[Column]) -> String {
-    let keys: Vec<&Column> = columns.iter().filter(|c| c.key).collect();
-    let join: Vec<String> = keys
-        .iter()
+/// One step back for every row that is still incomplete: the event that touched the row
+/// before, which must have left it there. A row for which there is none (it is older than
+/// the events, or an event is missing) is rebuilt with what is known and shows as different.
+fn step_sql(table: &Table) -> String {
+    format!(
+        "DROP TABLE IF EXISTS verifier_work.step;
+         CREATE UNLOGGED TABLE verifier_work.step AS
+         SELECT p.final_key, coalesce(t.after, '{{}}') || p.row AS row,
+                coalesce(t.part = 1 AND t.partial, false) AS partial,
+                t.commit_lsn, t.event_index, t.old_key AS look_key
+         FROM verifier_work.pending p
+         LEFT JOIN LATERAL (
+           SELECT * FROM verifier_work.touch t
+           WHERE t.key = p.look_key AND (t.commit_lsn, t.event_index) < (p.commit_lsn, p.event_index)
+           ORDER BY t.commit_lsn DESC, t.event_index DESC, t.part DESC LIMIT 1) t ON true;
+         INSERT INTO verifier_work.rebuilt_{n}
+         SELECT {typed} FROM verifier_work.step WHERE NOT partial;
+         TRUNCATE verifier_work.pending;
+         INSERT INTO verifier_work.pending
+         SELECT final_key, row, partial, commit_lsn, event_index, look_key
+         FROM verifier_work.step WHERE partial;",
+        n = table.n,
+        typed = typed(table, "row")
+    )
+}
+
+fn compare_sql(table: &Table) -> String {
+    let (n, name) = (table.n, literal(&table.name));
+    if !table.has_key() {
+        // Rows that nothing tells apart: as many of each in both.
+        return format!(
+            "INSERT INTO verifier_work.differences
+             SELECT {name}, CASE WHEN coalesce(r.n, 0) < coalesce(s.n, 0) THEN 'missing' ELSE 'extra' END,
+                    CASE WHEN s.n IS NOT NULL THEN s.n || ' x ' || row END,
+                    CASE WHEN r.n IS NOT NULL THEN r.n || ' x ' || row END
+             FROM (SELECT s::text AS row, count(*) AS n FROM verifier_work.source_{n} s GROUP BY 1) s
+             FULL JOIN (SELECT r::text AS row, count(*) AS n FROM verifier_work.rebuilt_{n} r GROUP BY 1) r
+             USING (row)
+             WHERE s.n IS DISTINCT FROM r.n"
+        );
+    }
+    let join: Vec<String> = table
+        .keys()
         .map(|c| format!("s.{0} = r.{0}", c.name))
         .collect();
-    let first = &keys[0].name;
+    let first = &table.keys().next().expect("has a key").name;
     format!(
-        "CREATE UNLOGGED TABLE verifier_work.differences AS
-         SELECT CASE WHEN r.{first} IS NULL THEN 'missing'
-                     WHEN s.{first} IS NULL THEN 'extra' ELSE 'different' END AS kind,
-                CASE WHEN s.{first} IS NULL THEN NULL ELSE s::text END AS source_row,
-                CASE WHEN r.{first} IS NULL THEN NULL ELSE r::text END AS rebuilt_row
-         FROM verifier_work.source s FULL JOIN verifier_work.rebuilt r ON {}
+        "INSERT INTO verifier_work.differences
+         SELECT {name}, CASE WHEN r.{first} IS NULL THEN 'missing'
+                             WHEN s.{first} IS NULL THEN 'extra' ELSE 'different' END,
+                CASE WHEN s.{first} IS NULL THEN NULL ELSE s::text END,
+                CASE WHEN r.{first} IS NULL THEN NULL ELSE r::text END
+         FROM verifier_work.source_{n} s FULL JOIN verifier_work.rebuilt_{n} r ON {}
          WHERE s.{first} IS NULL OR r.{first} IS NULL OR s::text IS DISTINCT FROM r::text",
         join.join(" AND ")
     )
+}
+
+/// Rebuilds one table from `verifier_work.events`. Returns the rows it has then.
+fn rebuild(work: &mut Client, table: &Table) -> Result<i64> {
+    let (n, name) = (table.n, literal(&table.name));
+    if table.has_key() {
+        work.batch_execute(&touches_sql(table))?;
+        // Every step goes back at least one event, so this ends.
+        loop {
+            let pending: i64 = work
+                .query_one("SELECT count(*) FROM verifier_work.pending", &[])?
+                .get(0);
+            if pending == 0 {
+                break;
+            }
+            work.batch_execute(&step_sql(table))?;
+        }
+    } else {
+        let changed: i64 = work
+            .query_one(
+                "SELECT count(*) FROM verifier_work.events WHERE tbl = $1 AND op IN ('UPDATE', 'DELETE')",
+                &[&table.name],
+            )?
+            .get(0);
+        if changed > 0 {
+            bail!(
+                "{} has no key and {changed} UPDATE or DELETE events: which rows they changed \
+                 cannot be told",
+                table.name
+            );
+        }
+        work.batch_execute(&format!(
+            "INSERT INTO verifier_work.rebuilt_{n}
+             SELECT {} FROM verifier_work.events WHERE tbl = {name} AND op = 'INSERT'",
+            typed(table, "after")
+        ))?;
+    }
+    Ok(work
+        .query_one(
+            &format!("SELECT count(*) FROM verifier_work.rebuilt_{n}"),
+            &[],
+        )?
+        .get(0))
 }
 
 /// Streams the result of `select` on `from` into `table` on `to`.
@@ -149,6 +343,7 @@ pub(crate) fn copy(from: &mut Client, select: &str, to: &mut Client, table: &str
 }
 
 pub struct Outcome {
+    tables: usize,
     source_rows: u64,
     events: u64,
     rebuilt_rows: i64,
@@ -158,8 +353,8 @@ pub struct Outcome {
     extra: i64,
     /// In both, with different values.
     different: i64,
-    /// `(kind, source row, rebuilt row)`
-    examples: Vec<(String, Option<String>, Option<String>)>,
+    /// `(kind, table, source row, rebuilt row)`
+    examples: Vec<(String, String, Option<String>, Option<String>)>,
 }
 
 impl Outcome {
@@ -172,7 +367,8 @@ impl fmt::Display for Outcome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(
             f,
-            "state source_rows={} events={} rebuilt_rows={} missing={} extra={} different={}",
+            "state tables={} source_rows={} events={} rebuilt_rows={} missing={} extra={} different={}",
+            self.tables,
             self.source_rows,
             self.events,
             self.rebuilt_rows,
@@ -180,10 +376,10 @@ impl fmt::Display for Outcome {
             self.extra,
             self.different
         )?;
-        for (kind, source, rebuilt) in &self.examples {
+        for (kind, table, source, rebuilt) in &self.examples {
             writeln!(
                 f,
-                "{kind} source={} rebuilt={}",
+                "{kind} table={table} source={} rebuilt={}",
                 source.as_deref().unwrap_or("-"),
                 rebuilt.as_deref().unwrap_or("-")
             )?;
@@ -193,47 +389,67 @@ impl fmt::Display for Outcome {
 }
 
 pub fn run(source: &mut Client, sink: &mut Client, work: &mut Client) -> Result<Outcome> {
-    let columns = columns(source)?;
-    work.batch_execute(&schema_sql(&columns))
+    let tables = tables(source)?;
+    work.batch_execute(SCHEMA)
         .context("creating schema verifier_work")?;
-
-    let source_rows = copy(
-        source,
-        &format!("SELECT {} FROM {TABLE}", names(&columns)),
-        work,
-        "verifier_work.source",
-    )?;
-    // A JSON null is the absence of that side of the event.
+    let mut source_rows = 0;
+    // One snapshot for all tables: nothing should be writing, but if something does, the
+    // tables are at least compared as of one moment.
+    let mut snapshot = source
+        .build_transaction()
+        .isolation_level(postgres::IsolationLevel::RepeatableRead)
+        .read_only(true)
+        .start()?;
+    for table in &tables {
+        work.batch_execute(&tables_sql(table))
+            .with_context(|| format!("creating the work tables of {}", table.name))?;
+        let mut reader = snapshot
+            .copy_out(&format!("COPY ({}) TO STDOUT", source_sql(table)))
+            .with_context(|| format!("reading {}", table.name))?;
+        let mut writer =
+            work.copy_in(&format!("COPY verifier_work.source_{} FROM STDIN", table.n))?;
+        io::copy(&mut reader, &mut writer)?;
+        source_rows += writer
+            .finish()
+            .with_context(|| format!("copying {}", table.name))?;
+    }
+    snapshot.commit()?;
+    // A JSON null is the absence of that part of the event. An event whose schema version
+    // is not recorded has no table and is left out: its row is then missing.
     let events = copy(
         sink,
-        &format!(
-            "SELECT e.commit_lsn, e.event_index, e.event->>'op',
-                    nullif(e.event->'before', 'null'), nullif(e.event->'after', 'null')
-             FROM public.row_events e
-             JOIN public.row_schemas s ON s.relation_oid = e.relation_oid AND s.version = e.schema_version
-             WHERE s.schema_name || '.' || s.table_name = '{TABLE}'"
-        ),
+        "SELECT quote_ident(s.schema_name) || '.' || quote_ident(s.table_name),
+                e.commit_lsn, e.event_index, e.event->>'op', nullif(e.event->'key', 'null'),
+                nullif(e.event->'before', 'null'), nullif(e.event->'after', 'null'),
+                e.event ? 'unchanged'
+         FROM public.row_events e
+         JOIN public.row_schemas s ON s.relation_oid = e.relation_oid AND s.version = e.schema_version",
         work,
         "verifier_work.events",
     )?;
-    info!(source_rows, events, "copied to the work database");
-
-    let rebuilt_rows = i64::try_from(
-        work.execute(&rebuild_sql(&columns), &[])
-            .context("rebuilding the table from the events")?,
-    )?;
-    work.batch_execute(&compare_sql(&columns))
-        .context("comparing")?;
+    info!(
+        tables = tables.len(),
+        source_rows, events, "copied to the work database"
+    );
+    work.batch_execute(CUT)
+        .context("applying TRUNCATE to the events")?;
 
     let mut outcome = Outcome {
+        tables: tables.len(),
         source_rows,
         events,
-        rebuilt_rows,
+        rebuilt_rows: 0,
         missing: 0,
         extra: 0,
         different: 0,
         examples: vec![],
     };
+    for table in &tables {
+        outcome.rebuilt_rows += rebuild(work, table)
+            .with_context(|| format!("rebuilding {} from the events", table.name))?;
+        work.batch_execute(&compare_sql(table))
+            .with_context(|| format!("comparing {}", table.name))?;
+    }
     for row in work.query(
         "SELECT kind, count(*) FROM verifier_work.differences GROUP BY kind",
         &[],
@@ -246,13 +462,15 @@ pub fn run(source: &mut Client, sink: &mut Client, work: &mut Client) -> Result<
         }
     }
     for row in work.query(
-        "SELECT kind, source_row, rebuilt_row FROM (
-           SELECT *, row_number() OVER (PARTITION BY kind ORDER BY source_row, rebuilt_row) AS n
+        "SELECT kind, tbl, left(source_row, 400), left(rebuilt_row, 400) FROM (
+           SELECT *, row_number() OVER (PARTITION BY kind ORDER BY tbl, source_row, rebuilt_row) AS place
            FROM verifier_work.differences) d
-         WHERE n <= $1 ORDER BY kind, n",
+         WHERE place <= $1 ORDER BY kind, place",
         &[&EXAMPLES],
     )? {
-        outcome.examples.push((row.get(0), row.get(1), row.get(2)));
+        outcome
+            .examples
+            .push((row.get(0), row.get(1), row.get(2), row.get(3)));
     }
     Ok(outcome)
 }
@@ -266,35 +484,66 @@ mod tests {
             name: name.into(),
             plain: name.trim_matches('"').into(),
             data_type: data_type.into(),
+            as_text: false,
             key,
         }
     }
 
+    fn table(identity: char) -> Table {
+        Table {
+            name: "public.t".into(),
+            n: 3,
+            identity,
+            columns: vec![
+                column("tenant", "integer", identity != 'n'),
+                column("\"order id\"", "bigint", identity != 'n'),
+                column("it's", "text", false),
+            ],
+        }
+    }
+
     #[test]
-    fn the_key_of_a_touch_is_the_whole_primary_key() {
-        let columns = [
-            column("tenant", "integer", true),
-            column("\"order id\"", "bigint", true),
-            column("note", "text", false),
-        ];
-        let sql = rebuild_sql(&columns);
-        assert_eq!(
-            sql.matches("ROW((r).tenant, (r).\"order id\")::text AS key")
-                .count(),
-            2
-        );
+    fn the_key_of_a_touch_is_the_whole_key() {
+        let sql = touches_sql(&table('d'));
+        // Before the change the key is in `key`, after it in the new row.
+        assert!(sql.contains("SELECT jsonb_build_array(key->'tenant', key->'order id') AS key"));
+        assert!(sql
+            .contains("SELECT jsonb_build_array(after->'tenant', after->'order id'), commit_lsn"));
         assert!(sql.contains(
-            "ROW((after->>'tenant')::integer, (after->>'order id')::bigint, \
-             (after->>'note')::text)::verifier_work.source AS r"
+            "SELECT (row->>'tenant')::integer, (row->>'order id')::bigint, (row->>'it''s')::text \
+             FROM verifier_work.pending WHERE NOT partial"
         ));
-        assert!(compare_sql(&columns)
+        // With the whole row as identity there is no `key`; the old row has it.
+        assert!(touches_sql(&table('f'))
+            .contains("SELECT jsonb_build_array(before->'tenant', before->'order id') AS key"));
+        assert!(compare_sql(&table('d'))
             .contains("ON s.tenant = r.tenant AND s.\"order id\" = r.\"order id\""));
-        assert!(schema_sql(&columns).contains("(tenant integer, \"order id\" bigint, note text)"));
+        assert!(tables_sql(&table('d'))
+            .contains("source_3 (tenant integer, \"order id\" bigint, it's text)"));
+    }
+
+    #[test]
+    fn a_table_without_a_key_is_compared_as_a_multiset() {
+        let table = table('n');
+        assert!(!table.has_key());
+        let sql = compare_sql(&table);
+        assert!(sql.contains("GROUP BY 1") && sql.contains("s.n IS DISTINCT FROM r.n"));
+    }
+
+    #[test]
+    fn a_type_the_work_database_lacks_is_read_as_text() {
+        let mut table = table('d');
+        table.columns[2].as_text = true;
+        assert_eq!(
+            source_sql(&table),
+            "SELECT tenant, \"order id\", it's::text FROM public.t"
+        );
     }
 
     #[test]
     fn the_outcome_says_what_differs() {
         let mut outcome = Outcome {
+            tables: 2,
             source_rows: 2,
             events: 3,
             rebuilt_rows: 2,
@@ -307,14 +556,15 @@ mod tests {
         outcome.different = 1;
         outcome.examples.push((
             "different".into(),
+            "public.t".into(),
             Some("(1,a)".into()),
             Some("(1,b)".into()),
         ));
         assert!(!outcome.matches());
         assert_eq!(
             outcome.to_string(),
-            "state source_rows=2 events=3 rebuilt_rows=2 missing=0 extra=0 different=1\n\
-             different source=(1,a) rebuilt=(1,b)\n"
+            "state tables=2 source_rows=2 events=3 rebuilt_rows=2 missing=0 extra=0 different=1\n\
+             different table=public.t source=(1,a) rebuilt=(1,b)\n"
         );
     }
 }

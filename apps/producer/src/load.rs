@@ -5,7 +5,9 @@
 //! transaction recorded as committed must be in the sink, one recorded as rolled back must
 //! not, and neither may a statement inside a savepoint that was rolled back. A transaction
 //! whose connection was lost while it committed has an unknown outcome and says so.
-use crate::plan::{Body, End, Session, Settings, Statement, Transaction};
+use crate::plan::{
+    own_tables, own_tables_sql, Body, End, Session, Settings, Statement, Transaction,
+};
 use anyhow::{Context, Result};
 use postgres::{Client, NoTls};
 use serde_json::json;
@@ -58,6 +60,10 @@ struct Totals {
     failed: u64,
     reconnects: u64,
 }
+
+/// The publication the pipeline collects, and the role the verifier reads the source with.
+const PUBLICATION: &str = "row_lab_pub";
+const VERIFIER: &str = "cdc_verifier";
 
 /// How long a session keeps trying to reach the server again.
 const RECONNECT_FOR: Duration = Duration::from_secs(180);
@@ -294,9 +300,74 @@ fn session(
 
 /// The table the unpublished transactions write to, and prepared transactions a run that was
 /// killed left behind: they would hold back the WAL and the oldest transaction id for ever.
-fn prepare(url: &str, run: u64) -> Result<()> {
+///
+/// And the tables of the sessions: all of them before the first session starts, published
+/// in the transaction that creates them, so that every change of theirs is collected and the
+/// publication does not change while the load runs (notes/v0.5-spec.md 3.11).
+///
+/// Everything here can be done twice, and is, if the connection is lost in the middle.
+fn prepare(url: &str, settings: &Settings) -> Result<()> {
+    let started = Instant::now();
+    loop {
+        match prepare_once(url, settings) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if started.elapsed() < RECONNECT_FOR
+                    && e.downcast_ref::<postgres::Error>().is_some_and(|e| {
+                        e.is_closed()
+                            || e.code().is_none_or(|code| {
+                                code.code().starts_with("08") || code.code().starts_with("57")
+                            })
+                    }) =>
+            {
+                warn!(error = %format_args!("{e:#}"), "the connection was lost while preparing; again");
+                thread::sleep(Duration::from_secs(1));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn prepare_once(url: &str, settings: &Settings) -> Result<()> {
+    let run = settings.run;
     let mut db = reconnect(url, 0)?;
     db.batch_execute("CREATE TABLE IF NOT EXISTS public.load_other(x int, pad text)")?;
+    let mut tx = db.transaction()?;
+    let mut names = vec![];
+    for session in 0..settings.sessions {
+        tx.batch_execute(&own_tables_sql(run, session))?;
+        let (table, log) = own_tables(run, session);
+        names.extend([table, log]);
+    }
+    // Who makes a published table lets the verifier read it. Without the publication or
+    // the role (a database `cdc setup source` has not seen) the load still runs.
+    let unpublished: Vec<String> = tx
+        .query(
+            "SELECT name FROM unnest($1::text[]) AS name
+             WHERE EXISTS (SELECT FROM pg_publication WHERE pubname = $2)
+               AND NOT EXISTS (SELECT FROM pg_publication_rel r JOIN pg_publication p ON p.oid = r.prpubid
+                               WHERE p.pubname = $2 AND r.prrelid = name::regclass)",
+            &[&names, &PUBLICATION],
+        )?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    if !unpublished.is_empty() {
+        tx.batch_execute(&format!(
+            "ALTER PUBLICATION {PUBLICATION} ADD TABLE {}",
+            unpublished.join(", ")
+        ))?;
+    }
+    if tx
+        .query_opt("SELECT 1 FROM pg_roles WHERE rolname = $1", &[&VERIFIER])?
+        .is_some()
+    {
+        tx.batch_execute(&format!(
+            "GRANT SELECT ON {} TO {VERIFIER}",
+            names.join(", ")
+        ))?;
+    }
+    tx.commit()?;
     let left = db.query(
         "SELECT gid FROM pg_prepared_xacts WHERE gid LIKE $1",
         &[&format!("load-r{run}-%")],
@@ -323,7 +394,7 @@ pub fn run(options: &Options, url: &str) -> Result<()> {
     };
     let journal = Mutex::new(journal);
     if !options.plan_only {
-        prepare(url, settings.run)?;
+        prepare(url, &settings)?;
     }
     info!(?settings, plan_only = options.plan_only, "load starts");
     let started = Instant::now();

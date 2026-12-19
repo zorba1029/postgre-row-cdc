@@ -160,7 +160,12 @@ fn setup_source() -> Result<()> {
     role(&mut db, REPLICATOR)?;
     role(&mut db, VERIFIER)?;
     // The verifier compares the table with what the sink holds; the pipeline reads no table.
-    db.batch_execute(&format!("GRANT SELECT ON public.orders TO {}", VERIFIER.0))?;
+    // Whoever makes a published table lets the verifier read it: here the tables of the
+    // lab, in `producer load` the tables of its sessions.
+    db.batch_execute(&format!(
+        "GRANT SELECT ON public.orders, public.type_lab, public.order_items, public.accounts TO {}",
+        VERIFIER.0
+    ))?;
     let existed = db
         .query_opt(
             "SELECT 1 FROM pg_replication_slots WHERE slot_name=$1",

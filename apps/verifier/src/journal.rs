@@ -1,7 +1,7 @@
 //! Journal comparison: what the load generator recorded against what the sink holds.
 //!
-//! The generator names every transaction in `orders.origin` (a marker row first, then each
-//! row a statement writes: `r1.s2.t3` and `r1.s2.t3.n4`) and records in its journal how the
+//! The generator names every transaction in the column `origin` of its tables (a marker row
+//! in `orders` first, then each row a statement writes: `r1.s2.t3` and `r1.s2.t3.n4`) and records in its journal how the
 //! transaction ended. A transaction recorded as committed must be in the sink once; one
 //! recorded as rolled back must have left nothing there, and neither may a statement inside
 //! a savepoint that was rolled back. Where the journal says how many rows a statement wrote,
@@ -123,8 +123,8 @@ fn rows(line: &str, transactions: &mut String, statements: &mut String) -> Resul
         let rows = statement["rows"]
             .as_u64()
             .map_or_else(|| "\\N".to_string(), |rows| rows.to_string());
-        // A DELETE leaves no row that could carry the statement's name.
-        let writes = !kind.starts_with("delete");
+        // A DELETE or TRUNCATE leaves no row that could carry the statement's name.
+        let writes = !kind.starts_with("delete") && !kind.starts_with("truncate");
         let origin = if n == 1 {
             marker.to_string()
         } else {

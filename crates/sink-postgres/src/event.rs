@@ -7,18 +7,6 @@ use anyhow::{bail, ensure, Context, Result};
 use cdc_core::{Old, Op, Relation, Tuple, Value as Cell};
 use serde_json::{json, Map, Number, Value};
 
-/// The only table this version stores.
-pub fn ensure_supported(relation: &Relation) -> Result<()> {
-    ensure!(
-        relation.schema == "public" && relation.name == "orders",
-        "unsupported relation {}.{}",
-        relation.schema,
-        relation.name
-    );
-    ensure!(relation.identity == b'f', "REPLICA IDENTITY FULL required");
-    Ok(())
-}
-
 pub fn op_name(op: Op) -> &'static str {
     match op {
         Op::Insert => "INSERT",
@@ -70,7 +58,12 @@ fn key(relation: &Relation, old: &Old, new: Option<&Tuple>) -> Result<Value> {
             out.insert(column.name.clone(), value);
         }
     }
-    Ok(Value::Object(out))
+    // A table that has DEFAULT as its identity and no primary key names no columns either.
+    Ok(if out.is_empty() {
+        Value::Null
+    } else {
+        Value::Object(out)
+    })
 }
 
 /// The stored form of an event.
@@ -377,10 +370,6 @@ mod tests {
         let items = relation("items", b'd');
         let no_key = vec![Cell::Unchanged, text("a"), Cell::Null];
         assert!(to_json(&items, Op::Update, &Old::None, Some(&no_key)).is_err());
-
-        assert!(ensure_supported(&rel).is_ok());
-        assert!(ensure_supported(&relation("customers", b'f')).is_err());
-        assert!(ensure_supported(&relation("orders", b'd')).is_err());
     }
 
     #[test]

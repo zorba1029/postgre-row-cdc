@@ -34,14 +34,14 @@ make kafka-contract  # the sink contract on a throw-away Kafka broker; ~25 min
 - One test: `cargo test -p cdc-engine <name>` (packages: `cdc-core`, `cdc-engine`, `source-postgres`, `sink-postgres`, `cdc-telemetry`, `cdc-testkit`, `cdc`, `producer`, `verifier`).
 - One simulation seed with its record: `SIM_SEED=<seed> cargo test -p cdc-testkit --test simulation seeds -- --nocapture`. `make check` runs 200 seeds. After changing `cdc-engine`, run `make sim`.
 - Decoder property tests (`proptest`) live in `crates/source-postgres/src/pgoutput_properties.rs`; `PROPTEST_CASES=200000 cargo test --release -p source-postgres properties` runs more cases. A failure is saved under `proptest-regressions/`; commit that file.
-- `make verify ONLY="4 6 load"` runs some conditions (`4 msg 6 5 stop 3 9 match one 8 7 hang quiet load i7`). `make verify BIG_ROWS=100000 ROUNDS=6 QUIET_SECS=120` is the shortened run CI uses. `make faults ONLY="crash servers"` likewise (`crash servers down net`); a failed run leaves its logs in `target/faults-logs`.
+- `make verify ONLY="4 6 load"` runs some conditions (`4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi load i7`). `make verify BIG_ROWS=100000 ROUNDS=6 QUIET_SECS=120` is the shortened run CI uses. `make faults ONLY="crash servers"` likewise (`crash servers down net`); a failed run leaves its logs in `target/faults-logs`.
 - `make bench RTT_MS=20` adds a round trip between the pipeline and each server.
 - `smoke` and `live` write to the lab and need exclusive use of the slot: stop any running `cdc` and `producer` first. Everything else uses its own throw-away containers and does not touch the lab.
 - `SOURCE_PORT`/`SINK_PORT` make another lab under another Compose project; the default lab is left alone.
 - Long runs need the machine awake: wrap the whole run in one `caffeinate -i`. The container runtime has stopped answering after the machine slept.
 - CI (`.github/workflows/ci.yml`) runs `make check`, `make sim` on 20,000 seeds that change per run, `make verifier-check`, the shortened `make verify`, and `make faults`.
 
-Running by hand: `./target/debug/cdc setup` (or `setup source`, `setup sink`), then `./target/debug/cdc` (`--once`, `--crash-at before-sink|mid-sink|after-sink|after-feedback`), `cdc tap [--once]`, `cdc inspect`; `producer demo INTERVAL_MS`, `producer create CUSTOMER CENTS`, `producer load --seed N ...`; `verifier state`, `verifier reference start|stop`, `verifier events`, `verifier journal FILE...`.
+Running by hand: `./target/debug/cdc setup` (or `setup source`, `setup sink`), then `./target/debug/cdc` (`--once`, `--crash-at before-sink|mid-sink|after-sink|after-feedback`), `cdc tap [--once]`, `cdc inspect`; `producer demo INTERVAL_MS`, `producer create CUSTOMER CENTS`, `producer load --seed N ...`; `verifier state`, `verifier reference start|stop`, `verifier events`, `verifier journal FILE...`, `verifier schemas`.
 
 Connections come from the environment; without it the lab is used. `CDC_SOURCE_URL` (the pipeline, as `cdc_replicator`), `CDC_SINK_URL`, `CDC_SOURCE_ADMIN_URL` (`setup source` and the producer), `VERIFIER_SOURCE_URL` (as `cdc_verifier`), `VERIFIER_SINK_URL`, `VERIFIER_WORK_URL`. `scripts/pair.sh` sets all of them for a throw-away pair.
 
@@ -98,6 +98,7 @@ The engine is meant to run deterministically under Tokio's paused time: use `tok
 - `verifier state` rebuilds the table from the events and compares it with the source (writes must have stopped).
 - `verifier reference start` creates a second slot (`test_decoding`) before the changes to compare; `verifier events` matches every decoded change with the stored events by transaction id and place, and drops the slot.
 - `verifier journal` compares the journal of `producer load` with the sink: committed markers present once, rolled back ones absent. Rows carry the transaction and statement that wrote them in `orders.origin` (`r1.s2.t3`, `r1.s2.t3.n4`).
+- `verifier schemas` checks the record of schema versions (`row_schemas`): numbers without gaps, no version equal to the one before it, every event pointing to a recorded version and having its columns, the newest version equal to the source's catalog.
 - `producer load` never looks at the database when it plans, so one seed gives each session the same SQL in every run.
 
 ## Logging
@@ -106,7 +107,7 @@ All binaries log through `tracing` to **stderr**; stdout carries only command re
 
 - `RUST_LOG` selects levels (default `info`). Targets are crate names: `cdc`, `cdc_engine`, `source_postgres`, `sink_postgres`, `producer`, `verifier`. `RUST_LOG=debug` also shows the drivers' SQL.
 - `stream{run=N}` is the span of the N-th life of the two actors.
-- Scripts parse log lines and result lines: `live-test.sh` matches ` event op=DELETE ` (a debug line; the script sets `RUST_LOG=info,sink_postgres=debug`) and ` order op=INSERT id=`; `verify.sh` and `faults.sh` grep `restarting`, `invalidated`, `ahead of the sink checkpoint`, `superseded`, `the source sent nothing for`, `the sink did not answer`, `the source keeps the WAL` (with `behind_bytes=`); the scripts read `field=value` from the lines `state …`, `events …`, `journal …` of the verifier and `load …` of the producer. Changing those messages, their fields or their level means changing the scripts in the same change.
+- Scripts parse log lines and result lines: `live-test.sh` matches ` event op=DELETE ` (a debug line; the script sets `RUST_LOG=info,sink_postgres=debug`) and ` order op=INSERT id=`; `verify.sh` and `faults.sh` grep `restarting`, `invalidated`, `ahead of the sink checkpoint`, `superseded`, `the source sent nothing for`, `the sink did not answer`, `the source keeps the WAL` (with `behind_bytes=`); the scripts read `field=value` from the lines `state …`, `events …`, `journal …`, `schemas …` of the verifier and `load …` of the producer. Changing those messages, their fields or their level means changing the scripts in the same change.
 - Use `%` for string fields (`op = %"INSERT"`); without it the value is quoted and the scripts' patterns no longer match.
 
 ## Scope and limits

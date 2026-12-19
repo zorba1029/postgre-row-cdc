@@ -226,6 +226,7 @@ alive || fail "the pipeline ended"
 kill -TERM "$cp"
 wait "$cp" || fail "the pipeline did not stop cleanly"
 "$bin/verifier" state >"$logs/state" 2>&1 || fail "the state differs"
+"$bin/verifier" schemas >"$logs/schemas" 2>&1 || fail "the record of the schemas is not right"
 # shellcheck disable=SC2046
 "$bin/verifier" journal $(ls "$logs"/journal.[0-9]*) >"$logs/journal.out" 2>&1 || fail "the events differ from the journal"
 [ "$(q "SELECT count(*) FROM pg_replication_slots")" = 1 ] || fail "the reference slot is left"
@@ -233,4 +234,5 @@ pass "load: $runs runs, $reconnects reconnects of its sessions, $unknown transac
 pass "$(grep '^state ' "$logs/state")"
 pass "$(grep '^events ' "$logs/events")"
 pass "$(grep '^journal ' "$logs/journal.out")"
+pass "$(grep '^schemas ' "$logs/schemas")"
 echo "ALL PASS: $ONLY"

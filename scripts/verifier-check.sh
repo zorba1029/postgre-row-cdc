@@ -1,6 +1,7 @@
 #!/bin/sh
 # Shows that the verifier finds what it is there to find: events are damaged on purpose and
-# each damage must be reported (completion condition 7 of notes/v0.4-spec.md).
+# each damage must be reported (completion condition 7 of notes/v0.4-spec.md, 10 of
+# notes/v0.5-spec.md).
 # Uses its own throw-away containers on ports 55438 (source) and 55448 (sink); the lab is not touched.
 set -eu
 C=pg-row-cdc-vcheck
@@ -48,16 +49,19 @@ expect() {
   "$bin/verifier" $compare >"$out" 2>&1 || rc=$?
   [ "$rc" = "$want" ] || fail "$label: exit code $rc, expected $want"
   for field in "$@"; do
-    grep -q "^${compare%% *} .* $field\( \|$\)" "$out" || fail "$label: expected $field"
+    grep -q "^${compare%% *} \(.* \)\{0,1\}$field\( \|$\)" "$out" || fail "$label: expected $field"
   done
 }
 # number FIELD: the value of a field of the last result.
-number() { sed -n "s/^${compare%% *} .* $1=\([0-9]*\).*/\1/p" "$out"; }
-damage() { # label, SQL that changes row_events
+number() { sed -n "s/^${compare%% *} \(.* \)\{0,1\}$1=\([0-9]*\).*/\2/p" "$out"; }
+damage() { # label, SQL that changes row_events or row_schemas
   label=$1
-  qs "CREATE TABLE keep AS TABLE row_events; $2" >/dev/null
+  qs "CREATE TABLE keep AS TABLE row_events; CREATE TABLE keep_schemas AS TABLE row_schemas; $2" >/dev/null
 }
-restore() { qs "TRUNCATE row_events; INSERT INTO row_events TABLE keep; DROP TABLE keep"; }
+restore() {
+  qs "TRUNCATE row_events, row_schemas; INSERT INTO row_events TABLE keep; INSERT INTO row_schemas TABLE keep_schemas;
+      DROP TABLE keep, keep_schemas"
+}
 # The last event of a row that still exists / that was deleted.
 last="SELECT DISTINCT ON (coalesce(event#>>'{after,id}', event#>>'{before,id}')) commit_lsn, event_index, event
       FROM row_events ORDER BY coalesce(event#>>'{after,id}', event#>>'{before,id}'), commit_lsn DESC, event_index DESC"
@@ -109,6 +113,13 @@ pass "a comparison that cannot be made ends with code 2, not with a verdict"
 # created before it; the pipeline has stopped, so the comparisons go up to where the sink is.
 label="reference"
 "$bin/verifier" reference start >"$out" 2>&1 || fail "the reference slot was not created"
+# Changes with a known shape, for the damages below: a row whose long value an UPDATE leaves
+# alone (the server then does not send it), and tables that are emptied.
+q "INSERT INTO accounts(code,balance) VALUES ('gone1',1),('gone2',2);
+INSERT INTO order_items(order_id,line,sku,memo)
+  SELECT 1, 1, 'a', string_agg(md5(random()::text), '') FROM generate_series(1,200);
+UPDATE order_items SET sku='b' WHERE order_id=1;
+TRUNCATE accounts, type_lab RESTART IDENTITY;"
 "$bin/producer" load --seed 3 --sessions 3 --transactions 80 --big-rows 300 --two-phase \
   --journal "$dir/journal" >"$out" 2>&1 || fail "the load failed"
 "$bin/cdc" --once 2>/dev/null
@@ -120,7 +131,12 @@ tx="SELECT commit_lsn, event_index, xid FROM row_events WHERE xid = (
 # An event made up for a damage: the columns it is inserted into, the schema version it
 # points to (the table has one), and the event itself with a marker, if one is given.
 into="commit_lsn, event_index, xid, relation_oid, schema_version, event"
-version="(SELECT relation_oid FROM row_schemas), (SELECT version FROM row_schemas)"
+version="(SELECT relation_oid FROM row_schemas WHERE table_name = 'orders'), (SELECT version FROM row_schemas WHERE table_name = 'orders')"
+# of TABLE: the condition that an event e is of that table.
+of() { echo "e.relation_oid = (SELECT relation_oid FROM row_schemas WHERE table_name = '$1' LIMIT 1)"; }
+# The UPDATE above, which has the key and not the long value.
+partial="SELECT commit_lsn, event_index FROM row_events e
+         WHERE $(of order_items) AND event->>'op' = 'UPDATE' AND event#>>'{key,order_id}' = '1'"
 event() { echo "'{\"v\":2,\"op\":\"INSERT\",\"key\":null,\"before\":null,\"after\":{\"id\":1,\"origin\":${1:+\"}${1:-null}${1:+\"}}}'"; }
 # One event of the load that has a new row.
 with_row="SELECT commit_lsn, event_index FROM row_events
@@ -166,6 +182,37 @@ expect 1 extra=0 misordered=0
 [ "$(number missing)" -ge 1 ] || fail "unrecorded schema version: missing=$(number missing)"
 restore
 pass "an event that points to a schema version that is not recorded is reported"
+
+# The key of the row before the change: without it nobody can say which row was changed.
+damage "removed key" "UPDATE row_events e SET event = jsonb_set(e.event, '{key}', 'null')
+  FROM ($partial) t WHERE (e.commit_lsn, e.event_index) = (t.commit_lsn, t.event_index)"
+[ "$(qs "SELECT count(*) FROM row_events e, keep k WHERE (e.commit_lsn, e.event_index) = (k.commit_lsn, k.event_index)
+         AND e.event->'key' = 'null' AND k.event->'key' <> 'null'")" = 1 ] || fail "removed key: the damage was not made"
+expect 1 missing=0 extra=0 different=1 misordered=0
+restore
+pass "an event without the key of its row is reported as different"
+
+# The server did not send the value; an event that has one made it up.
+damage "filled value" "UPDATE row_events e
+  SET event = jsonb_set(e.event - 'unchanged', '{after,memo}', '\"made up\"')
+  FROM ($partial) t WHERE (e.commit_lsn, e.event_index) = (t.commit_lsn, t.event_index) AND e.event ? 'unchanged'"
+[ "$(qs "SELECT count(*) FROM row_events e, keep k WHERE (e.commit_lsn, e.event_index) = (k.commit_lsn, k.event_index)
+         AND NOT e.event ? 'unchanged' AND k.event->'unchanged' = '[\"memo\"]'")" = 1 ] || fail "filled value: the damage was not made"
+expect 1 missing=0 extra=0 different=1 misordered=0
+restore
+pass "a value in the place of one that was not delivered is reported as different"
+
+damage "removed TRUNCATE" "DELETE FROM row_events e WHERE $(of type_lab) AND event->>'op' = 'TRUNCATE'"
+[ "$(qs "SELECT (SELECT count(*) FROM keep) - (SELECT count(*) FROM row_events)")" = 1 ] || fail "removed TRUNCATE: the damage was not made"
+expect 1 missing=1 extra=0 different=0 misordered=0
+restore
+pass "a removed TRUNCATE is reported as missing"
+
+damage "changed option of TRUNCATE" "UPDATE row_events e SET event = jsonb_set(e.event, '{cascade}', 'true')
+  WHERE $(of accounts) AND event->>'op' = 'TRUNCATE'"
+expect 1 missing=0 extra=0 different=1 misordered=0
+restore
+pass "a TRUNCATE with another option is reported as different"
 
 damage "changed old value" "UPDATE row_events e SET event = jsonb_set(e.event, '{before,customer}', '\"tampered\"')
   FROM (SELECT commit_lsn, event_index FROM row_events
@@ -216,6 +263,80 @@ expect 0 missing=0 extra=0 different=0 misordered=0
   fail "the reference slot is left after the comparison"
 "$bin/verifier" events >"$out" 2>&1 && fail "a comparison without a reference slot gave a verdict"
 pass "the reference slot is dropped after the comparison; without it there is no verdict"
+
+# The final state once more, now of every table of the load.
+compare=state
+label="undamaged state of the load"
+expect 0 missing=0 extra=0 different=0
+[ "$(number tables)" -ge 8 ] || fail "undamaged state of the load: tables=$(number tables)"
+pass "undamaged state of the load: $(grep '^state ' "$out")"
+
+damage "removed TRUNCATE" "DELETE FROM row_events e WHERE $(of accounts) AND event->>'op' = 'TRUNCATE'"
+expect 1 missing=0 extra=2 different=0
+restore
+pass "a removed TRUNCATE is reported as the rows that are still there"
+
+# The long value is in the INSERT only; the UPDATE after it says the value did not change.
+damage "removed source of a value" "DELETE FROM row_events e
+  WHERE $(of order_items) AND event->>'op' = 'INSERT' AND event#>>'{after,order_id}' = '1'"
+expect 1 missing=0 extra=0 different=1
+restore
+pass "a row whose value was not delivered and is in no earlier event is reported as different"
+
+damage "filled value" "UPDATE row_events e
+  SET event = jsonb_set(e.event - 'unchanged', '{after,memo}', '\"made up\"')
+  FROM ($partial) t WHERE (e.commit_lsn, e.event_index) = (t.commit_lsn, t.event_index)"
+expect 1 missing=0 extra=0 different=1
+restore
+pass "a made-up value in the last event of a row is reported as different"
+
+# The record of the schemas.
+compare=schemas
+label="undamaged schemas"
+expect 0 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0
+[ "$(number tables)" -ge 8 ] && [ "$(number tables)" = "$(number versions)" ] ||
+  fail "undamaged schemas: tables=$(number tables) versions=$(number versions)"
+pass "undamaged schemas: $(grep '^schemas ' "$out")"
+
+damage "removed schema version" "DELETE FROM row_schemas WHERE table_name = 'order_items'"
+expect 1 repeated=0 gaps=0 stray=0 stale=0
+[ "$(number unrecorded)" -ge 2 ] || fail "removed schema version: unrecorded=$(number unrecorded)"
+restore
+pass "events whose schema version is not recorded are reported"
+
+# What a restart would do if the schema the source sends again were taken for a new one.
+damage "repeated schema version" "INSERT INTO row_schemas
+  SELECT relation_oid, version + 1, schema_name, table_name, replica_identity, columns, first_commit_lsn
+  FROM row_schemas WHERE table_name = 'orders'"
+expect 1 repeated=1 gaps=0 unrecorded=0 stray=0 stale=0
+restore
+pass "a schema version equal to the one before it is reported as repeated"
+
+damage "skipped version number" "UPDATE row_schemas SET version = 3 WHERE table_name = 'accounts';
+  UPDATE row_events e SET schema_version = 3 WHERE $(of accounts)"
+expect 1 repeated=0 gaps=1 unrecorded=0 stray=0 stale=0
+restore
+pass "version numbers with a gap are reported"
+
+damage "column outside the version" "UPDATE row_events e SET event = jsonb_set(e.event, '{after,ghost}', '1')
+  FROM ($with_row) t WHERE (e.commit_lsn, e.event_index) = (t.commit_lsn, t.event_index)"
+expect 1 repeated=0 gaps=0 unrecorded=0 stray=1 stale=0
+restore
+pass "an event with a column its schema version does not have is reported as stray"
+
+damage "column missing from an event" "UPDATE row_events e SET event = e.event #- '{after,status}'
+  FROM ($with_row) t WHERE (e.commit_lsn, e.event_index) = (t.commit_lsn, t.event_index)"
+expect 1 repeated=0 gaps=0 unrecorded=0 stray=1 stale=0
+restore
+pass "an event without a column of its schema version is reported as stray"
+
+damage "another schema than the catalog's" "UPDATE row_schemas SET replica_identity = 'f' WHERE table_name = 'accounts'"
+expect 1 repeated=0 gaps=0 unrecorded=0 stray=0 stale=1
+restore
+pass "a newest schema version that is not what the catalog says is reported as stale"
+
+label="restored schemas"
+expect 0 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0
 
 compare="journal $dir/journal"
 label="undamaged journal"

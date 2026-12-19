@@ -6,7 +6,7 @@ use cdc_core::SLOT;
 use pgwire_replication::{Lsn, ReplicationClient, ReplicationConfig, TlsConfig};
 use tokio_postgres::config::Host;
 
-const PUBLICATION: &str = "row_lab_pub";
+pub const PUBLICATION: &str = "row_lab_pub";
 /// The server prints values as text, and how it prints them follows the session: the
 /// database or the role may have set another date style. These are the settings of
 /// PostgreSQL's own subscriber, with the time zone and the form of bytea fixed as well.

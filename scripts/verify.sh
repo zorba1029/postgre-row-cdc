@@ -4,7 +4,9 @@
 # pipeline is stored in the source (sep), the pipeline's role may replicate and nothing else
 # and owns nothing (role), an idle pipeline makes the source write no WAL (i7), a sink that
 # does not fit the source is refused (match), one pipeline per slot (one); condition 2 of
-# notes/v0.5-spec.md: logical messages do not stop the pipeline (msg).
+# notes/v0.5-spec.md: logical messages do not stop the pipeline (msg); conditions 4 to 7:
+# types come back as they went in, several tables in one transaction, keys and values that
+# are not delivered, TRUNCATE (multi).
 # The pipeline connects to the source as cdc_replicator in every condition.
 # Uses its own throw-away containers on ports 55433 (source) and 55443 (sink); the lab is not touched.
 #   BIG_ROWS=1000000  rows of the single large transaction (condition 9)
@@ -19,7 +21,7 @@ BIG_ROWS=${BIG_ROWS:-1000000}
 ROUNDS=${ROUNDS:-12}
 RSS_LIMIT_MB=${RSS_LIMIT_MB:-100}
 QUIET_SECS=${QUIET_SECS:-600}
-ONLY=${ONLY:-"4 msg 6 5 stop 3 9 match one 8 7 hang quiet load i7"}
+ONLY=${ONLY:-"4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi load i7"}
 LOAD_SEED=${LOAD_SEED:-1}
 LOAD_SESSIONS=${LOAD_SESSIONS:-6}
 LOAD_TRANSACTIONS=${LOAD_TRANSACTIONS:-300}
@@ -65,7 +67,7 @@ wait_events() { # count seconds
   done
   return 1
 }
-# Condition 2: the table rebuilt from the sink's row_events equals the source's public.orders.
+# Condition 2: every published table rebuilt from the sink's row_events equals the source's.
 state_ok() { "$bin/verifier" state >"$logs/state" 2>&1; }
 flush_is_checkpoint() {
   [ "$(q "SELECT confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name='row_lab_slot'")" = \
@@ -407,6 +409,105 @@ caught_up() {
   return 1
 }
 
+# tx_shape XID: the events of a transaction in their order, as "table op".
+tx_shape() {
+  qs "SELECT string_agg(s.table_name || ' ' || (e.event->>'op'), ', ' ORDER BY e.event_index)
+      FROM row_events e JOIN row_schemas s ON s.relation_oid = e.relation_oid AND s.version = e.schema_version
+      WHERE e.xid = $1"
+}
+# nth XID N FIELD: a field of the N-th event of a transaction (from 0), as JSON text.
+nth() { qs "SELECT coalesce((event->'$3')::text, 'absent') FROM row_events WHERE xid = $1 ORDER BY event_index OFFSET $2 LIMIT 1"; }
+
+cmulti() { # conditions 4 to 7 of v0.5: types, tables with every kind of identity in one transaction, TRUNCATE
+  pg_start
+  "$bin/verifier" reference start >"$logs/reference" 2>&1 || fail "multi the reference slot was not created"
+  consumer_start multi
+  sleep 2
+  alive || fail "multi consumer did not start"
+  # Condition 4. The ends of each type's range, and what another representation would lose.
+  q "INSERT INTO type_lab VALUES
+   (1, 'm', true, -32768, -2147483648, -9223372036854775808, 0.1, '-0', 1.50, 1234567890.12, '', 'abc', 'ab',
+    '00000000-0000-0000-0000-000000000000', '2026-12-19', '23:59:59.999999', '2026-12-19 15:00:00.123456',
+    '2026-12-19 15:00:00+09', '1 year 2 mons 3 days 04:05:06.789', '\\x00ff', '{\"a\": 1,  \"a\": 2}', 'null',
+    '{1,NULL,3}', 'ok', 5, '10.0.0.1'),
+   (2, 'm', false, 32767, 2147483647, 9223372036854775807, 'NaN', 1e308, 'NaN', -0.01, 'null', '', '   ',
+    'ffffffff-ffff-ffff-ffff-ffffffffffff', 'infinity', '24:00:00', 'infinity', '-infinity', '-1 day', '\\x',
+    'null', '{\"k\": null}', '{}', 'sad', 9223372036854775807, '::1'),
+   (3, NULL, NULL, NULL, NULL, NULL, '-Infinity', 5e-324, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+   (4, 'm', true, 0, 0, 0, 16777216, 1.7976931348623157e308, 1e-20, 0, E'tab\\there\\nline \\\\ back', '0123456789',
+    'xyz', NULL, '0044-03-15 BC', '00:00:00', '0001-01-01 00:00:00 BC', '1970-01-01 00:00:00+00', '178000000 years',
+    '\\xdeadbeef', '\"text\"', '\"null\"', '{{1,2},{3,4}}', 'happy', 0, '192.168.0.0/16');
+   UPDATE type_lab SET f8 = 0.30000000000000004, f4 = '-0', jb = '[]', i8 = 1 WHERE id = 2"
+  # Conditions 5 and 6. One transaction over tables that identify their rows in three ways.
+  q "BEGIN;
+   INSERT INTO orders(id,customer,total_cents) VALUES (9001,'multi',1);
+   INSERT INTO order_items SELECT 1, 1, 'm', 'sku-a', string_agg(md5(random()::text), '') FROM generate_series(1,200);
+   INSERT INTO order_items VALUES (1, 2, 'm', 'sku-b', NULL);
+   INSERT INTO accounts VALUES ('a1','m',10), ('a2','m',20);
+   COMMIT"
+  q "BEGIN;
+   UPDATE orders SET status='paid' WHERE id=9001;
+   UPDATE order_items SET sku='sku-c' WHERE order_id=1 AND line=1;
+   UPDATE order_items SET line=3 WHERE order_id=1 AND line=1;
+   UPDATE accounts SET code='a3' WHERE code='a1';
+   UPDATE accounts SET balance=21 WHERE code='a2';
+   INSERT INTO other VALUES (1);
+   DELETE FROM order_items WHERE order_id=1 AND line=2;
+   DELETE FROM accounts WHERE code='a2';
+   COMMIT"
+  caught_up 30 || fail "multi the pipeline did not catch up"
+  xid=$(qs "SELECT xid FROM row_events WHERE event->>'op' = 'DELETE' ORDER BY commit_lsn DESC LIMIT 1")
+  shape=$(tx_shape "$xid")
+  [ "$shape" = "orders UPDATE, order_items UPDATE, order_items UPDATE, accounts UPDATE, accounts UPDATE, order_items DELETE, accounts DELETE" ] ||
+    fail "multi the events of the transaction are: $shape"
+  # The whole row is the identity: the old row, and no key.
+  [ "$(nth "$xid" 0 key) $(qs "SELECT event#>>'{before,status}' FROM row_events WHERE xid = $xid AND event_index = 0")" = "null created" ] ||
+    fail "multi orders: key $(nth "$xid" 0 key)"
+  # The key did not change: no old row is sent, the key is the new row's, the long value is named.
+  [ "$(nth "$xid" 1 key) $(nth "$xid" 1 before) $(nth "$xid" 1 unchanged)" = '{"line": 1, "order_id": 1} null ["memo"]' ] ||
+    fail "multi unchanged key: $(nth "$xid" 1 key) $(nth "$xid" 1 before) $(nth "$xid" 1 unchanged)"
+  [ "$(qs "SELECT (event->'after' ? 'memo')::text FROM row_events WHERE xid = $xid AND event_index = 1")" = false ] ||
+    fail "multi a value that was not delivered is in the event"
+  # The key changed: the event has the key the row had before.
+  [ "$(nth "$xid" 2 key) $(qs "SELECT event#>>'{after,line}' FROM row_events WHERE xid = $xid AND event_index = 2") $(nth "$xid" 2 unchanged)" = '{"line": 1, "order_id": 1} 3 ["memo"]' ] ||
+    fail "multi changed key: $(nth "$xid" 2 key)"
+  [ "$(nth "$xid" 3 key) $(qs "SELECT event#>>'{after,code}' FROM row_events WHERE xid = $xid AND event_index = 3")" = '{"code": "a1"} a3' ] ||
+    fail "multi changed key of the index: $(nth "$xid" 3 key)"
+  # A DELETE has the key and nothing else.
+  [ "$(nth "$xid" 5 key) $(nth "$xid" 5 before) $(nth "$xid" 5 after)" = '{"line": 2, "order_id": 1} null null' ] ||
+    fail "multi delete: $(nth "$xid" 5 key) $(nth "$xid" 5 before)"
+  # Values as they are carried: numbers, and text where a number would lose something.
+  types=$(qs "SELECT concat_ws(' ', jsonb_typeof(event#>'{after,i8}'), event#>>'{after,i8}', jsonb_typeof(event#>'{after,f8}'),
+      event#>'{after,f8}', jsonb_typeof(event#>'{after,jb}'), event#>'{after,jb}', jsonb_typeof(event#>'{after,amount}'),
+      jsonb_typeof(event#>'{after,b}'), jsonb_typeof(event#>'{after,n}'), event#>'{after,m}')
+    FROM row_events WHERE event#>>'{after,id}' = '1' AND event->>'op' = 'INSERT'
+      AND relation_oid = (SELECT relation_oid FROM row_schemas WHERE table_name = 'type_lab')")
+  [ "$types" = 'number -9223372036854775808 string "-0" string "null" number boolean string "ok"' ] || fail "multi types: $types"
+  state_ok || fail "multi state differs before TRUNCATE"
+  [ "$(sed -n 's/^state .* rebuilt_rows=\([0-9]*\) .*/\1/p' "$logs/state")" = 7 ] || fail "multi rows: $(cat "$logs/state")"
+  # Condition 7. One TRUNCATE of three tables, one of which is not published.
+  q "TRUNCATE order_items, other, accounts RESTART IDENTITY CASCADE; INSERT INTO accounts VALUES ('after','m',1)"
+  q "TRUNCATE type_lab"
+  caught_up 30 || fail "multi the pipeline did not catch up after TRUNCATE"
+  truncated=$(qs "SELECT string_agg(s.table_name || ' ' || e.event_index || ' ' || (e.event->>'cascade') || ' ' || (e.event->>'restart_identity'), ', ' ORDER BY e.commit_lsn, e.event_index)
+    FROM row_events e JOIN row_schemas s ON s.relation_oid = e.relation_oid AND s.version = e.schema_version
+    WHERE e.event->>'op' = 'TRUNCATE'")
+  [ "$truncated" = "order_items 0 true true, accounts 1 true true, type_lab 0 false false" ] || fail "multi TRUNCATE events: $truncated"
+  [ "$(qs "SELECT count(DISTINCT commit_lsn) FROM row_events WHERE event->>'op' = 'TRUNCATE'")" = 2 ] ||
+    fail "multi the tables of one TRUNCATE are not in one transaction"
+  state_ok || fail "multi state differs after TRUNCATE"
+  [ "$(sed -n 's/^state .* rebuilt_rows=\([0-9]*\) .*/\1/p' "$logs/state")" = 2 ] || fail "multi rows after TRUNCATE: $(cat "$logs/state")"
+  "$bin/verifier" events --wait 60 >"$logs/events" 2>&1 || fail "multi the events differ from the reference"
+  "$bin/verifier" schemas >"$logs/schemas" 2>&1 || fail "multi the record of the schemas is not right"
+  [ "$(restarts multi)" = 0 ] || fail "multi the pipeline restarted"
+  kill -TERM "$cp"
+  wait "$cp" || fail "multi the pipeline did not stop cleanly"
+  pass "multi: 4 rows of 26 typed columns; a transaction over three kinds of identity in order ($shape); TRUNCATE of two published tables as two events"
+  pass "multi: $(grep '^events ' "$logs/events")"
+  pass "multi: $(grep '^state ' "$logs/state"); $(grep '^schemas ' "$logs/schemas")"
+}
+
 cload() { # the seeded workload: reproducible (condition 9 of v0.4) and stored as it was written
   load="load --seed $LOAD_SEED --sessions $LOAD_SESSIONS --transactions $LOAD_TRANSACTIONS --big-rows $LOAD_BIG_ROWS --two-phase"
   settings="-c logical_decoding_work_mem=64kB -c max_prepared_transactions=20 -c deadlock_timeout=100ms"
@@ -445,15 +546,26 @@ cload() { # the seeded workload: reproducible (condition 9 of v0.4) and stored a
   got=$(qs "SELECT count(*) || ' ' || count(DISTINCT event->'after'->>'origin') FROM row_events
     WHERE event->>'op'='INSERT' AND event->'after'->>'customer'='marker'")
   [ "$got" = "$want $want" ] || fail "load $want transactions committed, the sink has markers: $got"
+  # Every shape of event the other tables are there for (conditions 5 to 7 of v0.5).
+  shapes=$(qs "SELECT count(*) FILTER (WHERE e.event ? 'unchanged') || ' not delivered, ' ||
+      count(*) FILTER (WHERE e.event->>'op' = 'UPDATE' AND e.event->'key' <> 'null'
+                       AND NOT e.event->'after' @> (e.event->'key')) || ' changed keys, ' ||
+      count(*) FILTER (WHERE e.event->>'op' = 'TRUNCATE') || ' TRUNCATE, ' ||
+      count(DISTINCT e.relation_oid) || ' tables, ' ||
+      count(DISTINCT e.commit_lsn) FILTER (WHERE many.n >= 3) || ' transactions of three tables or more'
+    FROM row_events e JOIN (SELECT commit_lsn, count(DISTINCT relation_oid) AS n FROM row_events GROUP BY 1) many USING (commit_lsn)")
+  case " $shapes" in *" 0 "*) fail "load a shape of event did not occur: $shapes" ;; esac
   # Every change the server decoded, one by one, and what the generator recorded.
   "$bin/verifier" events --wait 120 >"$logs/events" 2>&1 || fail "load the events differ from the reference"
   "$bin/verifier" journal "$logs/journal" >"$logs/journal.out" 2>&1 || fail "load the events differ from the journal"
+  "$bin/verifier" schemas >"$logs/schemas" 2>&1 || fail "load the record of the schemas is not right"
   [ "$(q "SELECT count(*) FROM pg_replication_slots")" = 1 ] || fail "load the reference slot is left"
   kill -TERM "$cp"
   wait "$cp" || fail "load the pipeline did not stop cleanly"
   pass "load: two runs of seed $LOAD_SEED sent the same SQL; $result; $(events) events, state identical; $spilled transactions spilled to disk, $toasted long values"
   pass "load: $(grep '^events ' "$logs/events")"
   pass "load: $(grep '^journal ' "$logs/journal.out")"
+  pass "load: $shapes; $(grep '^schemas ' "$logs/schemas")"
 }
 
 c8() { # refuses to start when the slot is ahead of the checkpoint
@@ -537,6 +649,7 @@ if [ "$(events)" -gt 0 ]; then
                    OR jsonb_typeof(e.event#>'{after,customer}') <> 'string'))
                OR (e.event->'before' <> 'null' AND jsonb_typeof(e.event#>'{before,id}') <> 'number')")
   [ "$odd" = 0 ] || fail "schema: $odd events are not of format 2, or lack their transaction, time or schema version"
+  "$bin/verifier" schemas >"$logs/schemas" 2>&1 || fail "schema: the record of the schemas is not right"
   pass "schema: $(events) events of format 2, numbers as numbers, all pointing to one version that equals the catalog"
 fi
 # The role everything above ran with. The server must refuse it the table, and it must own
@@ -560,7 +673,7 @@ owned=$(q "SELECT (SELECT count(*) FROM pg_class WHERE relowner IN ('cdc_replica
 attrs=$(q "SELECT string_agg(rolname || ':' || rolsuper::int || rolcreatedb::int || rolcreaterole::int || rolbypassrls::int || rolreplication::int, ' ' ORDER BY rolname) FROM pg_roles WHERE rolname IN ('cdc_replicator','cdc_verifier')")
 [ "$attrs" = "cdc_replicator:00001 cdc_verifier:00001" ] || fail "role: attributes are $attrs"
 pass "role: the pipeline ran as cdc_replicator; the server refuses it reading and writing the table and creating objects; the roles own nothing"
-for c in match one 8 7 hang quiet load i7; do
+for c in match one 8 7 hang quiet multi load i7; do
   if wants $c; then c$c; fi
 done
 echo "ALL PASS: $ONLY"

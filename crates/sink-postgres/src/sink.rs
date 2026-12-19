@@ -364,7 +364,6 @@ impl PgSink {
     }
 
     async fn take(&mut self, row: RowEvent) -> Result<()> {
-        event::ensure_supported(&row.relation)?;
         let json = event::to_json(&row.relation, row.op, &row.old, row.new.as_ref())?;
         self.probe.reached(Point::BeforeSink);
         if self
