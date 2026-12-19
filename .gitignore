@@ -1,2 +1,7 @@
 /target
 /experiments/*/target
+# Tool state of editors and assistants, wherever it appears
+.omc/
+.atlas/
+.idea/
+.openidea/
