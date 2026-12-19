@@ -1,0 +1,18 @@
+Work a second review into the v0.5 spec; make a check of verify write WAL
+
+- notes/v0.5-spec.md: ten findings of a cloud review. The ones that change
+  the design: a sink skips events at or below the checkpoint it read when it
+  opened, or a commit that ended late would add schema versions on replay;
+  conversion goes by the OID of a built-in type, not by a type's name;
+  Change::Row cannot express a TRUNCATE; setup only adds tables to the
+  publication; whoever creates a published table grants it to the verifier;
+  versions are counted against the DDL that changed the schema.
+- scripts/verify.sh, check `one`: the part "superseded while idle" waited for
+  an idle advance without writing anything, and an idle advance needs the
+  source's WAL to move. It failed once in CI on main (the pipeline's log has
+  one line in 42 s). The check now writes to an unpublished table. Passed
+  three times afterwards; it also passed locally before, so this does not
+  prove the cause.
+- notes/dev-log-v0.5.md started.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>

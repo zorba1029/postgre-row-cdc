@@ -261,7 +261,9 @@ cone() { # one pipeline per slot and per sink
   qs "UPDATE row_checkpoint SET generation = generation + 1, owner = 'another-pipeline'"
   taken=$(qs "SELECT generation FROM row_checkpoint")
   qs "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name LIKE 'pg-row-cdc-sink%'" >/dev/null
-  # An idle pipeline uses its sink at the next idle advance, at most 10 s away.
+  # An idle pipeline uses its sink at the next idle advance, at most 10 s away, and there is
+  # an idle advance only when the source's WAL has moved: write something unpublished.
+  q "INSERT INTO other SELECT generate_series(1,100)"
   for _ in $(seq 1 40); do
     alive || break
     sleep 1
