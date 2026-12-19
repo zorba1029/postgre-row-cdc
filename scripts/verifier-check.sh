@@ -291,10 +291,11 @@ restore
 pass "a made-up value in the last event of a row is reported as different"
 
 # The record of the schemas.
-compare=schemas
+compare="schemas $dir/journal"
 label="undamaged schemas"
 expect 0 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0
-[ "$(number tables)" -ge 8 ] && [ "$(number tables)" = "$(number versions)" ] ||
+# The load changed schemas, so there are more versions than tables.
+[ "$(number tables)" -ge 8 ] && [ "$(number versions)" -gt "$(number tables)" ] ||
   fail "undamaged schemas: tables=$(number tables) versions=$(number versions)"
 pass "undamaged schemas: $(grep '^schemas ' "$out")"
 
@@ -335,8 +336,30 @@ expect 1 repeated=0 gaps=0 unrecorded=0 stray=0 stale=1
 restore
 pass "a newest schema version that is not what the catalog says is reported as stale"
 
+# A version that is not the newest of its table, recorded with another identity than the
+# DDL of the load gave the table then. Nothing but the journal says what it was.
+changed="SELECT relation_oid, version FROM row_schemas s
+         WHERE table_name LIKE 'load_r%' AND version > 1
+           AND version < (SELECT max(version) FROM row_schemas m WHERE m.relation_oid = s.relation_oid)
+         ORDER BY relation_oid, version LIMIT 1"
+[ -n "$(qs "$changed")" ] || fail "schemas: the load left no table with three versions"
+damage "another schema than the DDL made" "UPDATE row_schemas s SET replica_identity = 'i'
+  FROM ($changed) t WHERE (s.relation_oid, s.version) = (t.relation_oid, t.version)"
+expect 1 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=1
+restore
+pass "a schema version that is not what the DDL of the journal made is reported"
+
+compare=schemas
+label="schemas without the journal"
+damage "another schema than the DDL made" "UPDATE row_schemas s SET replica_identity = 'i'
+  FROM ($changed) t WHERE (s.relation_oid, s.version) = (t.relation_oid, t.version)"
+expect 0 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+restore
+pass "without the journal that damage is not seen: the journal is what the check adds"
+
+compare="schemas $dir/journal"
 label="restored schemas"
-expect 0 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0
+expect 0 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
 
 compare="journal $dir/journal"
 label="undamaged journal"

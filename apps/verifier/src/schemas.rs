@@ -8,11 +8,21 @@
 //!   them in the new row (or named as not delivered), none that the version does not have.
 //! - The newest version of a published table is what the source's catalog says now. Writes
 //!   are assumed to have stopped, with no change of a schema after the last change of a row.
+//! - With the journals of the load: the versions of a table that DDL changed are the schemas
+//!   the journal recorded after each DDL, one after the other. The load writes a row after
+//!   every DDL, so each of those schemas was sent. The schema the table had before its first
+//!   DDL is a version only if a row was written then, so it may be there or not.
 use crate::events::PUBLICATION;
 use anyhow::{Context, Result};
 use postgres::Client;
 use serde_json::{json, Value};
-use std::{collections::HashMap, fmt};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt,
+    fs::File,
+    io::{BufRead, BufReader},
+    path::PathBuf,
+};
 
 const EXAMPLES: i64 = 5;
 
@@ -36,12 +46,14 @@ pub struct Outcome {
     stray: i64,
     /// Published tables whose newest version is not what the catalog says.
     stale: i64,
+    /// Tables whose versions are not the schemas the journal recorded after each DDL.
+    ddl: i64,
     examples: Vec<String>,
 }
 
 impl Outcome {
     pub fn matches(&self) -> bool {
-        self.repeated + self.gaps + self.unrecorded + self.stray + self.stale == 0
+        self.repeated + self.gaps + self.unrecorded + self.stray + self.stale + self.ddl == 0
     }
 }
 
@@ -49,7 +61,7 @@ impl fmt::Display for Outcome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(
             f,
-            "schemas tables={} versions={} events={} repeated={} gaps={} unrecorded={} stray={} stale={}",
+            "schemas tables={} versions={} events={} repeated={} gaps={} unrecorded={} stray={} stale={} ddl={}",
             self.tables,
             self.versions,
             self.events,
@@ -57,7 +69,8 @@ impl fmt::Display for Outcome {
             self.gaps,
             self.unrecorded,
             self.stray,
-            self.stale
+            self.stale,
+            self.ddl
         )?;
         for example in &self.examples {
             writeln!(f, "{example}")?;
@@ -100,7 +113,47 @@ fn catalog(source: &mut Client) -> Result<HashMap<u32, Value>> {
     Ok(tables)
 }
 
-pub fn run(source: &mut Client, sink: &mut Client) -> Result<Outcome> {
+/// The schemas the journals recorded after each DDL that changed a table, in the order of
+/// the DDL, by `(schema, table)`.
+fn planned(journals: &[PathBuf]) -> Result<BTreeMap<(String, String), Vec<Value>>> {
+    // (run, session, seq) orders the DDL of a table: one session changes it.
+    let mut found: Vec<((u64, u64, u64), Value)> = vec![];
+    for path in journals {
+        let file = File::open(path).with_context(|| format!("journal {}", path.display()))?;
+        for line in BufReader::new(file).lines() {
+            let line = line?;
+            if !line.contains("\"ddl\":{") {
+                continue;
+            }
+            let entry: Value = serde_json::from_str(&line)
+                .with_context(|| format!("journal {}: {line:.200}", path.display()))?;
+            let number = |name: &str| {
+                entry[name]
+                    .as_u64()
+                    .context("a journal line without its place")
+            };
+            if entry["ddl"]["changed"] == json!(true) {
+                let at = (number("run")?, number("session")?, number("seq")?);
+                found.push((at, entry["ddl"]["schema"].clone()));
+            }
+        }
+    }
+    found.sort_by_key(|(at, _)| *at);
+    let mut tables: BTreeMap<(String, String), Vec<Value>> = BTreeMap::new();
+    for (_, schema) in found {
+        let name = |n: usize| schema[n].as_str().unwrap_or_default().to_string();
+        tables.entry((name(0), name(1))).or_default().push(schema);
+    }
+    Ok(tables)
+}
+
+/// Whether the versions of a table are what its DDL made: the schema after each DDL, with
+/// or without the schema the table had before the first one.
+fn made_by(recorded: &[Value], ddl: &[Value]) -> bool {
+    recorded == ddl || recorded.get(1..) == Some(ddl)
+}
+
+pub fn run(source: &mut Client, sink: &mut Client, journals: &[PathBuf]) -> Result<Outcome> {
     let mut examples = vec![];
     let counts = sink.query_one(
         "SELECT (SELECT count(DISTINCT relation_oid) FROM public.row_schemas),
@@ -188,6 +241,44 @@ pub fn run(source: &mut Client, sink: &mut Client) -> Result<Outcome> {
             }
         }
     }
+    let planned = planned(journals)?;
+    let mut ddl = 0;
+    if !planned.is_empty() {
+        let mut recorded: HashMap<(String, String), Vec<Value>> = HashMap::new();
+        for row in sink.query(
+            &format!(
+                "SELECT schema_name, table_name, ({CONTENT})::text
+                 FROM public.row_schemas ORDER BY relation_oid, version"
+            ),
+            &[],
+        )? {
+            let content: Value = serde_json::from_str(row.get(2))?;
+            recorded
+                .entry((row.get(0), row.get(1)))
+                .or_default()
+                .push(content);
+        }
+        for (table, schemas) in &planned {
+            let versions = recorded.get(table).map_or(&[][..], Vec::as_slice);
+            if !made_by(versions, schemas) {
+                ddl += 1;
+                if (examples.len() as i64) < EXAMPLES {
+                    let differs = (0..schemas.len()).rev().find(|at| {
+                        versions.len() < schemas.len() - at
+                            || versions[versions.len() - (schemas.len() - at)] != schemas[*at]
+                    });
+                    examples.push(format!(
+                        "ddl table={}.{} versions={} changed_by_ddl={} last_difference={}",
+                        table.0,
+                        table.1,
+                        versions.len(),
+                        schemas.len(),
+                        differs.map_or("none".to_string(), |at| schemas[at].to_string())
+                    ));
+                }
+            }
+        }
+    }
     for rows in [&repeated, &gaps] {
         examples.extend(
             rows.iter()
@@ -205,6 +296,7 @@ pub fn run(source: &mut Client, sink: &mut Client) -> Result<Outcome> {
         unrecorded,
         stray: strays,
         stale,
+        ddl,
         examples,
     })
 }
@@ -216,8 +308,8 @@ mod tests {
     #[test]
     fn the_outcome_names_every_kind_of_fault() {
         let outcome = |at: usize| {
-            let mut counts = [0i64; 5];
-            if at < 5 {
+            let mut counts = [0i64; 6];
+            if at < 6 {
                 counts[at] = 1;
             }
             Outcome {
@@ -229,16 +321,71 @@ mod tests {
                 unrecorded: counts[2],
                 stray: counts[3],
                 stale: counts[4],
+                ddl: counts[5],
                 examples: vec![],
             }
         };
         assert!(outcome(9).matches());
         assert_eq!(
             outcome(9).to_string(),
-            "schemas tables=2 versions=3 events=10 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0\n"
+            "schemas tables=2 versions=3 events=10 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0\n"
         );
-        for at in 0..5 {
+        for at in 0..6 {
             assert!(!outcome(at).matches());
         }
+    }
+
+    #[test]
+    fn the_versions_of_a_table_are_the_schemas_its_ddl_made() {
+        let (a, b, c) = (json!(["a"]), json!(["b"]), json!(["c"]));
+        // Every DDL made a version; the schema before the first DDL may be one or not.
+        assert!(made_by(&[b.clone(), c.clone()], &[b.clone(), c.clone()]));
+        assert!(made_by(
+            &[a.clone(), b.clone(), c.clone()],
+            &[b.clone(), c.clone()]
+        ));
+        // One is missing, one is there twice, one is another schema.
+        assert!(!made_by(&[a.clone(), b.clone()], &[b.clone(), c.clone()]));
+        assert!(!made_by(
+            &[b.clone(), c.clone(), c.clone()],
+            &[b.clone(), c.clone()]
+        ));
+        assert!(!made_by(
+            &[a.clone(), c.clone(), b.clone()],
+            &[b.clone(), c.clone()]
+        ));
+        assert!(!made_by(&[], &[b]));
+    }
+
+    #[test]
+    fn the_journal_gives_the_schemas_in_the_order_of_the_ddl() {
+        let dir = std::env::temp_dir().join(format!("verifier-schemas-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("journal");
+        let line = |seq: u64, changed: bool, mark: &str| {
+            json!({"run": 1, "session": 2, "seq": seq, "marker": null,
+                   "ddl": {"table": "public.t", "changed": changed, "schema": ["public", "t", mark, []]}})
+            .to_string()
+        };
+        let other = json!({"run": 1, "session": 2, "seq": 4, "marker": "r1.s2.t4", "ddl": null});
+        std::fs::write(
+            &path,
+            [
+                line(9, true, "f"),
+                other.to_string(),
+                line(3, true, "d"),
+                line(5, false, "d"),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        let tables = planned(&[path]).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let marks: Vec<&str> = tables[&("public".to_string(), "t".to_string())]
+            .iter()
+            .map(|s| s[2].as_str().unwrap())
+            .collect();
+        // In the order of the transactions, without the DDL that changed nothing.
+        assert_eq!(marks, ["d", "f"]);
     }
 }

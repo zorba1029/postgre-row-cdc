@@ -23,9 +23,11 @@ verifier events [--wait SECONDS] [--keep]
     up to where the sink is). Drops the reference slot afterwards unless --keep is given
 verifier journal FILE...
     compare the journals of `producer load` with the stored events
-verifier schemas
+verifier schemas [FILE...]
     check the recorded versions of the tables' schemas: no version repeated, every event with
-    the columns of its version, the newest version equal to the source's catalog
+    the columns of its version, the newest version equal to the source's catalog. With the
+    journals of `producer load`: every DDL that changed a table made one version, with the
+    schema the journal recorded
 
   VERIFIER_SOURCE_URL  where the published tables are; a role that may read them and replicate (cdc_verifier)
   VERIFIER_SINK_URL    where the stored events are
@@ -65,14 +67,14 @@ enum Command {
     ReferenceStop,
     Events { wait: Duration, keep: bool },
     Journal(Vec<PathBuf>),
-    Schemas,
+    Schemas(Vec<PathBuf>),
 }
 
 fn parse(args: &[String]) -> Result<Command> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     Ok(match words.as_slice() {
         ["state"] => Command::State,
-        ["schemas"] => Command::Schemas,
+        ["schemas", files @ ..] => Command::Schemas(files.iter().map(PathBuf::from).collect()),
         ["reference", "start"] => Command::ReferenceStart,
         ["reference", "stop"] => Command::ReferenceStop,
         ["events", rest @ ..] => {
@@ -120,8 +122,8 @@ fn run(command: Command) -> Result<bool> {
             print!("{outcome}");
             Ok(outcome.matches())
         }
-        Command::Schemas => {
-            let outcome = schemas::run(&mut source()?, &mut sink()?)?;
+        Command::Schemas(journals) => {
+            let outcome = schemas::run(&mut source()?, &mut sink()?, &journals)?;
             print!("{outcome}");
             Ok(outcome.matches())
         }
@@ -170,7 +172,11 @@ mod tests {
     #[test]
     fn commands() {
         assert_eq!(parsed("state").unwrap(), Command::State);
-        assert_eq!(parsed("schemas").unwrap(), Command::Schemas);
+        assert_eq!(parsed("schemas").unwrap(), Command::Schemas(vec![]));
+        assert_eq!(
+            parsed("schemas a").unwrap(),
+            Command::Schemas(vec!["a".into()])
+        );
         assert_eq!(parsed("reference start").unwrap(), Command::ReferenceStart);
         assert_eq!(parsed("reference stop").unwrap(), Command::ReferenceStop);
         assert_eq!(
@@ -194,7 +200,6 @@ mod tests {
         for wrong in [
             "",
             "state x",
-            "schemas x",
             "reference",
             "events --wait",
             "events --wait x",

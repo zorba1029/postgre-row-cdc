@@ -20,7 +20,8 @@ use tracing::{error, info};
 const USAGE: &str = "producer create CUSTOMER CENTS
 producer demo INTERVAL_MS
 producer load [--seed N] [--run N] [--sessions N] [--transactions N] [--big-rows N]
-              [--two-phase] [--pause-ms N] [--journal FILE] [--sql-log DIR] [--plan-only]
+              [--two-phase] [--ddl-one-in N] [--pause-ms N] [--journal FILE] [--sql-log DIR]
+              [--plan-only]
 
   load   a workload drawn from the seed: N sessions, each sending its transactions in a
          fixed order. --journal records the outcome of every transaction, --sql-log the SQL
@@ -47,6 +48,7 @@ fn load_options(args: &[String]) -> Result<load::Options> {
             transactions: 200,
             big_rows: 20_000,
             two_phase: false,
+            ddl_one_in: 30,
         },
         journal: None,
         sql_log: None,
@@ -64,6 +66,7 @@ fn load_options(args: &[String]) -> Result<load::Options> {
             "--transactions" => settings.transactions = value()?.parse()?,
             "--big-rows" => settings.big_rows = value()?.parse()?,
             "--two-phase" => settings.two_phase = true,
+            "--ddl-one-in" => settings.ddl_one_in = value()?.parse()?,
             "--journal" => options.journal = Some(value()?.into()),
             "--sql-log" => options.sql_log = Some(value()?.into()),
             "--plan-only" => options.plan_only = true,

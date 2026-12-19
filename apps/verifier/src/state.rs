@@ -47,7 +47,6 @@ struct Table {
     name: String,
     /// Number in the work database: `source_1`, `rebuilt_1`.
     n: usize,
-    identity: char,
     columns: Vec<Column>,
 }
 
@@ -75,7 +74,7 @@ fn tables(source: &mut Client) -> Result<Vec<Table>> {
          WHERE p.pubname = $1 ORDER BY 2",
         &[&PUBLICATION],
     )? {
-        let (oid, identity): (u32, String) = (row.get(0), row.get(2));
+        let oid: u32 = row.get(0);
         let columns = source
             .query(
                 "SELECT quote_ident(a.attname), a.attname::text,
@@ -108,7 +107,6 @@ fn tables(source: &mut Client) -> Result<Vec<Table>> {
         tables.push(Table {
             name: row.get(1),
             n: tables.len() + 1,
-            identity: identity.chars().next().context("no replica identity")?,
             columns,
         });
     }
@@ -192,16 +190,9 @@ fn typed(table: &Table, object: &str) -> String {
 /// The touches of a table with a key, and the rows that the last touch of their key decides
 /// alone. What is left in `pending` needs values of earlier events.
 fn touches_sql(table: &Table) -> String {
-    // The key before the change: in `key` when the identity names columns, in the old row
-    // when the identity is the whole row.
-    let old = key_of(
-        table,
-        if table.identity == 'f' {
-            "before"
-        } else {
-            "key"
-        },
-    );
+    // The key before the change: in `key` when the identity named columns at that change,
+    // in the old row when it was the whole row. Per event, because DDL can change it.
+    let old = key_of(table, "coalesce(key, before)");
     let new = key_of(table, "after");
     let name = literal(&table.name);
     format!(
@@ -418,12 +409,31 @@ pub fn run(source: &mut Client, sink: &mut Client, work: &mut Client) -> Result<
     // is not recorded has no table and is left out: its row is then missing.
     let events = copy(
         sink,
-        "SELECT quote_ident(s.schema_name) || '.' || quote_ident(s.table_name),
-                e.commit_lsn, e.event_index, e.event->>'op', nullif(e.event->'key', 'null'),
-                nullif(e.event->'before', 'null'), nullif(e.event->'after', 'null'),
+        // The table is known by the name of its newest version: it may have been renamed.
+        // A column that a later version does not have was dropped; if it is there again
+        // under the same name, the rows of before have NULL in it, so its values of then
+        // are left out (notes/v0.5-spec.md 3.7).
+        "WITH versions AS (
+           SELECT relation_oid, version,
+                  ARRAY(SELECT c->>'name' FROM jsonb_array_elements(columns) c) AS names
+           FROM public.row_schemas),
+         gone AS (
+           SELECT a.relation_oid, a.version,
+                  ARRAY(SELECT n FROM unnest(a.names) n
+                        WHERE EXISTS (SELECT FROM versions b
+                                      WHERE b.relation_oid = a.relation_oid AND b.version > a.version
+                                        AND NOT n = ANY (b.names))) AS names
+           FROM versions a),
+         newest AS (
+           SELECT DISTINCT ON (relation_oid) relation_oid,
+                  quote_ident(schema_name) || '.' || quote_ident(table_name) AS name
+           FROM public.row_schemas ORDER BY relation_oid, version DESC)
+         SELECT n.name, e.commit_lsn, e.event_index, e.event->>'op', nullif(e.event->'key', 'null'),
+                nullif(e.event->'before', 'null'), nullif(e.event->'after', 'null') - g.names,
                 e.event ? 'unchanged'
          FROM public.row_events e
-         JOIN public.row_schemas s ON s.relation_oid = e.relation_oid AND s.version = e.schema_version",
+         JOIN gone g ON g.relation_oid = e.relation_oid AND g.version = e.schema_version
+         JOIN newest n ON n.relation_oid = e.relation_oid",
         work,
         "verifier_work.events",
     )?;
@@ -493,7 +503,6 @@ mod tests {
         Table {
             name: "public.t".into(),
             n: 3,
-            identity,
             columns: vec![
                 column("tenant", "integer", identity != 'n'),
                 column("\"order id\"", "bigint", identity != 'n'),
@@ -506,16 +515,20 @@ mod tests {
     fn the_key_of_a_touch_is_the_whole_key() {
         let sql = touches_sql(&table('d'));
         // Before the change the key is in `key`, after it in the new row.
-        assert!(sql.contains("SELECT jsonb_build_array(key->'tenant', key->'order id') AS key"));
+        assert!(sql.contains(
+            "SELECT jsonb_build_array(coalesce(key, before)->'tenant', coalesce(key, before)->'order id') AS key"
+        ));
         assert!(sql
             .contains("SELECT jsonb_build_array(after->'tenant', after->'order id'), commit_lsn"));
         assert!(sql.contains(
             "SELECT (row->>'tenant')::integer, (row->>'order id')::bigint, (row->>'it''s')::text \
              FROM verifier_work.pending WHERE NOT partial"
         ));
-        // With the whole row as identity there is no `key`; the old row has it.
-        assert!(touches_sql(&table('f'))
-            .contains("SELECT jsonb_build_array(before->'tenant', before->'order id') AS key"));
+        // With the whole row as identity there is no `key`; the old row has it. Which of
+        // the two an event has is decided event by event.
+        assert!(touches_sql(&table('f')).contains(
+            "SELECT jsonb_build_array(coalesce(key, before)->'tenant', coalesce(key, before)->'order id') AS key"
+        ));
         assert!(compare_sql(&table('d'))
             .contains("ON s.tenant = r.tenant AND s.\"order id\" = r.\"order id\""));
         assert!(tables_sql(&table('d'))

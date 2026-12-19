@@ -47,6 +47,10 @@ pub struct Catalog {
     pub tables: HashMap<String, Table>,
     /// A domain's name as the plugin prints it, to the name of the type under it.
     pub domains: HashMap<String, String>,
+    /// For a table whose identity was changed while the reference was taken: the name and
+    /// the identity it had at a change, by the transaction and the place of the change in
+    /// it (from 1). The catalog has the identity of now only.
+    pub then: HashMap<(u32, i32), (String, Table)>,
 }
 
 /// A change as the pipeline must have stored it.
@@ -322,8 +326,15 @@ fn bare(name: &str, op: &str, flags: Option<Value>) -> Change {
     }
 }
 
-/// One line of the plugin's output.
+/// One line of the plugin's output, read with the catalog as it is now.
+#[cfg(test)]
 pub fn line(data: &str, catalog: &Catalog) -> Result<Line> {
+    line_at(data, catalog, None)
+}
+
+/// One line of the plugin's output. `at`: the transaction of the line and the place its
+/// change has among the changes of published tables in it.
+pub fn line_at(data: &str, catalog: &Catalog, at: Option<(u32, i32)>) -> Result<Line> {
     if let Some(rest) = data.strip_prefix("BEGIN ") {
         return Ok(Line::Begin(xid(rest)?));
     }
@@ -362,6 +373,12 @@ pub fn line(data: &str, catalog: &Catalog) -> Result<Line> {
     };
     let Some(table) = catalog.tables.get(name) else {
         return Ok(Line::Other);
+    };
+    // How the table identified its rows when this change was made, if that is known and
+    // may differ from now.
+    let table = match at.and_then(|at| catalog.then.get(&at)) {
+        Some((then, table)) if then == name => table,
+        _ => table,
     };
     let change = match op {
         "INSERT" => row(name, table, op, None, Some(tuple(rest, catalog)?.0))?,
@@ -418,6 +435,7 @@ mod tests {
                 ("cents".to_string(), "bigint".to_string()),
                 ("flag".to_string(), "boolean".to_string()),
             ]),
+            then: HashMap::new(),
         }
     }
 
@@ -546,6 +564,40 @@ mod tests {
             (c.key, c.before, c.after),
             (None, None, Some(json!({"v":1})))
         );
+    }
+
+    /// A table whose identity was the whole row at one change and is its key now.
+    #[test]
+    fn a_change_is_read_with_the_identity_the_table_had_then() {
+        let mut catalog = catalog();
+        let name = catalog
+            .tables
+            .iter()
+            .find(|(_, t)| t.identity == 'd' && t.key.len() == 1)
+            .map(|(name, t)| (name.clone(), t.key[0].clone()));
+        let (name, key) = name.expect("a table with a key of one column");
+        let full = Table {
+            identity: 'f',
+            key: vec![],
+        };
+        catalog.then.insert((7, 2), (name.clone(), full));
+        let data =
+            format!("table {name}: UPDATE: old-key: {key}[bigint]:1 new-tuple: {key}[bigint]:1");
+        let read = |at| match line_at(&data, &catalog, at).unwrap() {
+            Line::Changes(mut changes) => changes.remove(0),
+            other => panic!("{other:?}"),
+        };
+        // Then: the old row, and no key.
+        let then = read(Some((7, 2)));
+        assert_eq!(
+            (then.key, then.before),
+            (None, Some(json!({key.clone(): 1})))
+        );
+        // At another change, and without a place: as the catalog says now.
+        for at in [Some((7, 3)), None] {
+            let now = read(at);
+            assert_eq!((now.key, now.before), (Some(json!({key.clone(): 1})), None));
+        }
     }
 
     #[test]

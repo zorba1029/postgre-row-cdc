@@ -72,6 +72,8 @@ pub struct Settings {
     /// Whether some transactions are prepared first. The server needs
     /// `max_prepared_transactions` above 0 for it.
     pub two_phase: bool,
+    /// One transaction in this many changes the schema of the session's table; 0: none.
+    pub ddl_one_in: u64,
 }
 
 /// Keys: run, then session, then a counter. Session `HOT` is the rows all sessions share.
@@ -122,6 +124,20 @@ pub struct Transaction {
     /// Between `BEGIN` and the end.
     pub statements: Vec<Statement>,
     pub end: End,
+    /// Sent again until it is committed, whatever happens to the connection.
+    pub again: Option<Again>,
+}
+
+/// A transaction the rest of the plan relies on: every later statement on the session's
+/// table is written for the columns this one leaves (notes/v0.5-spec.md 3.11).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Again {
+    /// One DDL statement on `table`, of a form that gives the same schema when it is
+    /// carried out twice.
+    Ddl { table: String },
+    /// The first row written with the new schema; it makes the server send the schema.
+    /// `committed` finds a row if the transaction was committed.
+    Write { committed: String },
 }
 
 impl Transaction {
@@ -183,6 +199,15 @@ pub struct Session {
     own: Vec<i64>,
     /// Counter of the lines and codes this session has used.
     names: u64,
+    /// The session's own table as the DDL so far has left it: the columns that were added
+    /// and are still there, the number of columns ever added (a name is used once), whether
+    /// `v` is `int8` by now, and whether the identity is the whole row.
+    extra: Vec<String>,
+    added: u32,
+    wide: bool,
+    full: bool,
+    /// The last transaction was DDL: the next one writes a row with the new schema.
+    after_ddl: bool,
 }
 
 /// The tables of one session of one run; nobody else writes to them.
@@ -397,6 +422,11 @@ impl Session {
             typed: vec![],
             own: vec![],
             names: 0,
+            extra: vec![],
+            added: 0,
+            wide: false,
+            full: false,
+            after_ddl: false,
         }
     }
 
@@ -704,40 +734,126 @@ impl Session {
         }
     }
 
+    /// A value for `v` of the session's table: past `int4` once the column is `int8`.
+    fn own_v(&mut self) -> u64 {
+        let v = self.rng.below(1000);
+        if self.wide {
+            v + 5_000_000_000
+        } else {
+            v
+        }
+    }
+
+    /// An INSERT of `rows` rows into the session's table as its columns are now.
+    fn own_insert(&mut self, table: &str, origin: &str, v: u64, rows: u64) -> String {
+        let columns: String = self.extra.iter().map(|c| format!(",{c}")).collect();
+        let values: Vec<String> = (0..rows)
+            .map(|_| {
+                let (id, pad) = (self.key(), self.rng.text(12));
+                self.own.push(id);
+                let extra: String = (0..self.extra.len())
+                    .map(|_| match self.rng.one_in(4) {
+                        true => ",NULL".to_string(),
+                        false => format!(",{}", self.rng.below(1000)),
+                    })
+                    .collect();
+                format!("({id},'{origin}',{v},'{pad}'{extra})")
+            })
+            .collect();
+        format!(
+            "INSERT INTO {table}(id,origin,v,pad{columns}) VALUES {}",
+            values.join(",")
+        )
+    }
+
+    /// One DDL statement on the session's table, alone in its transaction. Only kinds after
+    /// which the events still give the table's rows (notes/v0.5-spec.md 3.7), in a form
+    /// that can be sent twice. A column name is never used again: a column that is dropped
+    /// and added under the same name looks like one column to whoever reads the events.
+    fn ddl(&mut self) -> Transaction {
+        let (table, _) = own_tables(self.settings.run, self.session);
+        let (kind, sql) = match self.rng.below(100) {
+            0..=39 => {
+                self.added += 1;
+                let column = format!("c{}", self.added);
+                let sql = format!("ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} int4");
+                self.extra.push(column);
+                ("ddl_add_column", sql)
+            }
+            40..=64 if !self.extra.is_empty() => {
+                let at = self.rng.below(self.extra.len() as u64) as usize;
+                let column = self.extra.remove(at);
+                (
+                    "ddl_drop_column",
+                    format!("ALTER TABLE {table} DROP COLUMN IF EXISTS {column}"),
+                )
+            }
+            65..=79 if !self.wide => {
+                self.wide = true;
+                (
+                    "ddl_widen",
+                    format!("ALTER TABLE {table} ALTER COLUMN v TYPE int8"),
+                )
+            }
+            _ => {
+                self.full = !self.full;
+                let identity = if self.full { "FULL" } else { "DEFAULT" };
+                (
+                    "ddl_identity",
+                    format!("ALTER TABLE {table} REPLICA IDENTITY {identity}"),
+                )
+            }
+        };
+        Transaction {
+            session: self.session,
+            seq: self.seq,
+            marker: None,
+            statements: vec![Statement {
+                n: 0,
+                kind,
+                body: Body::Sql(sql),
+                undone: false,
+            }],
+            end: End::Commit,
+            again: Some(Again::Ddl { table }),
+        }
+    }
+
     /// The session's own tables: the only ones it truncates, because TRUNCATE takes a lock
     /// that every other statement on the table waits for.
     fn own_step(&mut self, draft: &mut Draft) {
         let origin = draft.origin();
         let (table, log) = own_tables(self.settings.run, self.session);
         let known = self.pick(|s| &s.own);
-        let v = self.rng.below(1000);
+        let v = self.own_v();
         match (self.rng.below(100), known) {
             (0..=34, _) | (_, None) => {
-                let values: Vec<String> = (0..self.rng.between(1, 3))
-                    .map(|_| {
-                        let (id, pad) = (self.key(), self.rng.text(12));
-                        self.own.push(id);
-                        format!("({id},'{origin}',{v},'{pad}')")
-                    })
-                    .collect();
+                let rows = self.rng.between(1, 3);
+                let sql = self.own_insert(&table, &origin, v, rows);
+                draft.sql("insert_own", sql);
+            }
+            (35..=54, Some(id)) => {
+                // Sometimes a column that DDL added, if there is one.
+                let added = match self.extra.is_empty() || self.rng.one_in(2) {
+                    true => String::new(),
+                    false => {
+                        let at = self.rng.below(self.extra.len() as u64) as usize;
+                        format!(",{}={}", self.extra[at], self.rng.below(1000))
+                    }
+                };
                 draft.sql(
-                    "insert_own",
-                    format!(
-                        "INSERT INTO {table}(id,origin,v,pad) VALUES {}",
-                        values.join(",")
-                    ),
+                    "update_own",
+                    format!("UPDATE {table} SET v={v},origin='{origin}'{added} WHERE id={id}"),
                 );
             }
-            (35..=54, Some(id)) => draft.sql(
-                "update_own",
-                format!("UPDATE {table} SET v={v},origin='{origin}' WHERE id={id}"),
-            ),
             (55..=64, Some(id)) => {
                 draft.sql("delete_own", format!("DELETE FROM {table} WHERE id={id}"))
             }
             (65..=89, Some(_)) => {
                 // Without a key the table takes INSERT only: the server refuses to publish
                 // an UPDATE or DELETE of a row it cannot identify.
+                // The log's `v` stays `int4`: DDL changes the keyed table only.
+                let v = v % 1000;
                 let values: Vec<String> = (0..self.rng.between(1, 3))
                     .map(|_| format!("('{origin}',{v},'{}')", self.rng.text(12)))
                     .collect();
@@ -936,6 +1052,40 @@ impl Session {
             n: 0,
             undone: false,
         };
+        if self.after_ddl {
+            // The server sends a table's schema with the next change of the table. This
+            // change comes before another DDL can, so every schema the table had is seen.
+            self.after_ddl = false;
+            let id = self.fresh();
+            draft.sql(
+                "marker",
+                format!(
+                    "INSERT INTO public.orders(id,customer,total_cents,origin) VALUES ({id},'marker',0,'{tag}')"
+                ),
+            );
+            let (table, _) = own_tables(self.settings.run, self.session);
+            let (origin, v) = (draft.origin(), self.own_v());
+            let sql = self.own_insert(&table, &origin, v, 1);
+            draft.sql("insert_own", sql);
+            return Transaction {
+                session: self.session,
+                seq: self.seq,
+                marker: Some(tag),
+                statements: draft.statements,
+                end: End::Commit,
+                again: Some(Again::Write {
+                    committed: format!("SELECT 1 FROM public.orders WHERE id={id}"),
+                }),
+            };
+        }
+        // Not as the last transaction: the row that shows the schema must follow.
+        if self.settings.ddl_one_in > 0
+            && self.seq < self.settings.transactions
+            && self.rng.one_in(self.settings.ddl_one_in)
+        {
+            self.after_ddl = true;
+            return self.ddl();
+        }
         if self.rng.one_in(20) {
             // Only a table that is not published: the pipeline must store nothing for it.
             for _ in 0..self.rng.between(1, 3) {
@@ -951,6 +1101,7 @@ impl Session {
                 marker: None,
                 statements: draft.statements,
                 end: End::Commit,
+                again: None,
             };
         }
         let id = self.fresh();
@@ -975,6 +1126,7 @@ impl Session {
             marker: Some(tag),
             statements: draft.statements,
             end,
+            again: None,
         }
     }
 }
@@ -992,6 +1144,7 @@ mod tests {
             transactions: 400,
             big_rows: 2000,
             two_phase: true,
+            ddl_one_in: 30,
         }
     }
 
@@ -1033,7 +1186,7 @@ mod tests {
                 None => assert!(transaction
                     .statements
                     .iter()
-                    .all(|s| s.kind == "unpublished")),
+                    .all(|s| s.kind == "unpublished" || s.kind.starts_with("ddl_"))),
             }
         }
     }
@@ -1114,7 +1267,12 @@ mod tests {
         ]
         .into_iter()
         .chain(NEW_KINDS)
-        {
+        .chain([
+            "ddl_add_column",
+            "ddl_drop_column",
+            "ddl_widen",
+            "ddl_identity",
+        ]) {
             assert!(kinds.contains(kind), "{kind} never happens");
         }
         assert_eq!(ends.len(), 4, "{ends:?}");
@@ -1122,6 +1280,83 @@ mod tests {
             undone > 100,
             "{undone} statements inside a rolled back savepoint"
         );
+    }
+
+    /// DDL is alone in its transaction, is followed by a write to the same table that is
+    /// sent until it commits, and every later statement fits the columns it left.
+    #[test]
+    fn ddl_is_followed_by_a_row_with_the_new_schema() {
+        let mut long = settings(13);
+        long.transactions = 3000;
+        let mut plan = Session::new(long, 0);
+        let (table, _) = own_tables(1, 0);
+        let mut columns: Vec<String> = vec![];
+        let (mut seen, mut names) = (0, HashSet::new());
+        let mut expect_write = false;
+        for _ in 0..3000 {
+            let transaction = plan.next();
+            let sql: Vec<&String> = transaction
+                .statements
+                .iter()
+                .filter_map(|s| match &s.body {
+                    Body::Sql(sql) => Some(sql),
+                    Body::Copy { .. } => None,
+                })
+                .collect();
+            if expect_write {
+                expect_write = false;
+                assert!(matches!(transaction.again, Some(Again::Write { .. })));
+                assert_eq!(transaction.end, End::Commit);
+                assert!(
+                    sql[1].starts_with(&format!("INSERT INTO {table}(")),
+                    "{}",
+                    sql[1]
+                );
+            } else if let Some(Again::Ddl { table: of }) = &transaction.again {
+                assert_eq!((of, sql.len(), transaction.end), (&table, 1, End::Commit));
+                seen += 1;
+                expect_write = true;
+                if let Some(column) =
+                    sql[0].strip_prefix(&format!("ALTER TABLE {table} ADD COLUMN IF NOT EXISTS "))
+                {
+                    let column = column.trim_end_matches(" int4").to_string();
+                    assert!(names.insert(column.clone()), "{column} is added twice");
+                    columns.push(column);
+                } else if let Some(column) =
+                    sql[0].strip_prefix(&format!("ALTER TABLE {table} DROP COLUMN IF EXISTS "))
+                {
+                    let at = columns.iter().position(|c| c == column);
+                    columns.remove(at.expect("a column that is not there is dropped"));
+                }
+            } else {
+                assert_eq!(transaction.again, None);
+            }
+            // The columns an INSERT names are the columns the table has.
+            let list = format!("INSERT INTO {table}(id,origin,v,pad");
+            for sql in sql.iter().filter(|s| s.starts_with(&list)) {
+                let named: Vec<&str> = sql[list.len()..sql.find(')').unwrap()]
+                    .split(',')
+                    .filter(|c| !c.is_empty())
+                    .collect();
+                assert_eq!(named, columns, "{sql}");
+            }
+        }
+        assert!(seen > 50, "{seen} DDL statements");
+        // The last transaction is not DDL: nothing would show its schema.
+        for seed in 0..200 {
+            let mut short = settings(seed);
+            short.transactions = 20;
+            let mut plan = Session::new(short, 0);
+            let last = (0..20).map(|_| plan.next()).last().unwrap();
+            assert!(
+                !matches!(last.again, Some(Again::Ddl { .. })),
+                "seed {seed}"
+            );
+        }
+        let mut none = settings(13);
+        none.ddl_one_in = 0;
+        let mut plan = Session::new(none, 0);
+        assert!((0..500).all(|_| plan.next().again.is_none()));
     }
 
     #[test]

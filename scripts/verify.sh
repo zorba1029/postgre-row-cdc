@@ -6,7 +6,8 @@
 # does not fit the source is refused (match), one pipeline per slot (one); condition 2 of
 # notes/v0.5-spec.md: logical messages do not stop the pipeline (msg); conditions 4 to 7:
 # types come back as they went in, several tables in one transaction, keys and values that
-# are not delivered, TRUNCATE (multi).
+# are not delivered, TRUNCATE (multi); conditions 8 and 9: a changed schema is a new version,
+# once, wherever the pipeline dies (ddl), and the load changes schemas (load).
 # The pipeline connects to the source as cdc_replicator in every condition.
 # Uses its own throw-away containers on ports 55433 (source) and 55443 (sink); the lab is not touched.
 #   BIG_ROWS=1000000  rows of the single large transaction (condition 9)
@@ -21,7 +22,7 @@ BIG_ROWS=${BIG_ROWS:-1000000}
 ROUNDS=${ROUNDS:-12}
 RSS_LIMIT_MB=${RSS_LIMIT_MB:-100}
 QUIET_SECS=${QUIET_SECS:-600}
-ONLY=${ONLY:-"4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi load i7"}
+ONLY=${ONLY:-"4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi ddl load i7"}
 LOAD_SEED=${LOAD_SEED:-1}
 LOAD_SESSIONS=${LOAD_SESSIONS:-6}
 LOAD_TRANSACTIONS=${LOAD_TRANSACTIONS:-300}
@@ -508,6 +509,96 @@ cmulti() { # conditions 4 to 7 of v0.5: types, tables with every kind of identit
   pass "multi: $(grep '^state ' "$logs/state"); $(grep '^schemas ' "$logs/schemas")"
 }
 
+# versions TABLE: the recorded versions of a table that had this name, as "number:identity:columns".
+versions() {
+  qs "SELECT coalesce(string_agg(version || ':' || replica_identity::text || ':' ||
+        (SELECT string_agg(c->>'name', ',' ORDER BY n) FROM jsonb_array_elements(columns) WITH ORDINALITY AS t(c, n)),
+        ' ' ORDER BY version), '')
+      FROM row_schemas WHERE relation_oid = (SELECT relation_oid FROM row_schemas WHERE table_name = '$1' LIMIT 1)"
+}
+
+cddl() { # conditions 8 and 9 of v0.5: a changed schema is a new version, once, wherever the pipeline dies
+  pg_start
+  q "CREATE TABLE public.evolve(id bigint PRIMARY KEY, a int4, b text);
+     ALTER PUBLICATION row_lab_pub ADD TABLE public.evolve;
+     GRANT SELECT ON public.evolve TO cdc_verifier"
+  "$bin/verifier" reference start >"$logs/reference" 2>&1 || fail "ddl the reference slot was not created"
+  q "INSERT INTO evolve VALUES (1, 1, 'one')"
+  "$bin/cdc" --once >"$logs/ddl0" 2>&1 || fail "ddl the first run failed"
+  [ "$(versions evolve)" = "1:d:id,a,b" ] || fail "ddl versions at the start: $(versions evolve)"
+  # The transaction that uses a schema first, with the pipeline dying at each point of it.
+  # The source sends the transaction again, and the schema with it.
+  want="1:d:id,a,b"
+  columns="id,a,b"
+  i=1
+  for point in before-sink mid-sink after-sink after-feedback; do
+    i=$((i + 1))
+    columns="$columns,c$i"
+    want="$want $i:d:$columns"
+    q "ALTER TABLE evolve ADD COLUMN c$i int4; INSERT INTO evolve(id, a, c$i) VALUES ($i, $i, $i)"
+    rc=0
+    "$bin/cdc" --crash-at "$point" >"$logs/ddl-$point" 2>&1 || rc=$?
+    [ "$rc" = 86 ] || fail "ddl --crash-at $point exited with $rc"
+    "$bin/cdc" --once >>"$logs/ddl-$point" 2>&1 || fail "ddl the run after $point failed"
+    [ "$(versions evolve)" = "$want" ] || fail "ddl after a crash at $point the versions are: $(versions evolve)"
+    [ "$(qs "SELECT count(*) FROM row_events WHERE event#>>'{after,id}' = '$i' AND event->'after' ? 'c$i'")" = 1 ] ||
+      fail "ddl the row written after the DDL is not stored once with its new column ($point)"
+  done
+  "$bin/verifier" schemas >"$logs/schemas" 2>&1 || fail "ddl the record of the schemas is not right after the crashes"
+  # The kinds of change after which the events still give the rows: columns dropped and
+  # added, one of them under a name that was there before, a wider type, another identity,
+  # another name of the table.
+  consumer_start ddl
+  sleep 2
+  alive || fail "ddl consumer did not start"
+  q "ALTER TABLE evolve DROP COLUMN c2, DROP COLUMN c3, DROP COLUMN c4, DROP COLUMN c5;
+     UPDATE evolve SET a = a + 10 WHERE id = 2"
+  q "ALTER TABLE evolve DROP COLUMN b; INSERT INTO evolve VALUES (10, 10)"
+  # Row 1 had a value in b and is not written again: the events must not give it back.
+  q "ALTER TABLE evolve ADD COLUMN b text; INSERT INTO evolve VALUES (11, 11, 'again')"
+  q "ALTER TABLE evolve ALTER COLUMN a TYPE int8; UPDATE evolve SET a = 5000000000 WHERE id = 3"
+  q "ALTER TABLE evolve REPLICA IDENTITY FULL; UPDATE evolve SET b = 'full' WHERE id = 4; DELETE FROM evolve WHERE id = 5"
+  q "ALTER TABLE evolve REPLICA IDENTITY DEFAULT; UPDATE evolve SET id = 50 WHERE id = 10; DELETE FROM evolve WHERE id = 11"
+  q "ALTER TABLE evolve RENAME TO evolved; INSERT INTO evolved VALUES (12, 12, 'renamed'); UPDATE evolved SET b = 'last' WHERE id = 2"
+  # DDL inside a transaction, between two changes of the table.
+  q "BEGIN; INSERT INTO evolved VALUES (13, 13, 'before'); ALTER TABLE evolved ADD COLUMN z int4;
+     INSERT INTO evolved VALUES (14, 14, 'after', 1); COMMIT"
+  caught_up 30 || fail "ddl the pipeline did not catch up"
+  [ "$(restarts ddl)" = 0 ] || fail "ddl the pipeline restarted at a change of the schema"
+  # 6 has the columns of 1 again, 9 another type, 12 another name: each is a version.
+  want="$want 6:d:id,a,b 7:d:id,a 8:d:id,a,b 9:d:id,a,b 10:f:id,a,b 11:d:id,a,b 12:d:id,a,b 13:d:id,a,b,z"
+  [ "$(versions evolved)" = "$want" ] || fail "ddl versions: $(versions evolved)"
+  [ "$(qs "SELECT string_agg(table_name || ':' || (columns->1->>'type_oid'), ' ' ORDER BY version) FROM row_schemas
+           WHERE table_name LIKE 'evolve%' AND version IN (8, 9, 11, 12)")" = "evolve:23 evolve:20 evolve:20 evolved:20" ] ||
+    fail "ddl the versions do not record the type and the name"
+  state_ok || fail "ddl state differs"
+  [ "$(q "SELECT b FROM evolved WHERE id = 1") $(q "SELECT count(*) FROM evolved")" = " 8" ] ||
+    fail "ddl the source is not as the check expects: $(q "SELECT id, a, b FROM evolved ORDER BY id" | tr '\n' ' ')"
+  "$bin/verifier" events --wait 60 --keep >"$logs/events" 2>&1 || fail "ddl the events differ from the reference"
+  "$bin/verifier" schemas >"$logs/schemas" 2>&1 || fail "ddl the record of the schemas is not right"
+  first="$(grep '^events ' "$logs/events"); $(grep '^state ' "$logs/state")"
+  # The kinds after which they do not (notes/v0.5-spec.md 3.7): the DDL changes rows and
+  # no event says so. The pipeline goes on, every event is what the server decoded, and
+  # the state rebuilt from the events is not the source's.
+  q "ALTER TABLE evolved ADD COLUMN d int4 DEFAULT 7; UPDATE evolved SET a = 1 WHERE id = 2"
+  caught_up 30 || fail "ddl the pipeline did not catch up after ADD COLUMN DEFAULT"
+  rc=0
+  state_ok || rc=$?
+  [ "$rc" = 1 ] || fail "ddl state after ADD COLUMN DEFAULT: exit code $rc"
+  # Every row but the one that was written afterwards.
+  grep -q "^state .* missing=0 extra=0 different=$(($(q "SELECT count(*) FROM evolved") - 1))$" "$logs/state" ||
+    fail "ddl state after ADD COLUMN DEFAULT: $(grep '^state ' "$logs/state")"
+  q "ALTER TABLE evolved RENAME COLUMN b TO note; UPDATE evolved SET a = 2 WHERE id = 3"
+  caught_up 30 || fail "ddl the pipeline did not catch up after RENAME COLUMN"
+  alive || fail "ddl the pipeline ended"
+  "$bin/verifier" events --wait 60 >"$logs/events" 2>&1 || fail "ddl the events differ from the reference after DDL that changes rows"
+  "$bin/verifier" schemas >"$logs/schemas" 2>&1 || fail "ddl the record of the schemas is not right after DDL that changes rows"
+  kill -TERM "$cp"
+  wait "$cp" || fail "ddl the pipeline did not stop cleanly"
+  pass "ddl: a crash at each of four points of the transaction that uses a schema first left one version each; 13 versions of one table through added, dropped and re-added columns, a wider type, two identities and a new name; $first"
+  pass "ddl: after ADD COLUMN DEFAULT and RENAME COLUMN the events are still the server's ($(grep '^events ' "$logs/events" | sed 's/.*reference_events/reference_events/')); the rebuilt state differs, as the spec says"
+}
+
 cload() { # the seeded workload: reproducible (condition 9 of v0.4) and stored as it was written
   load="load --seed $LOAD_SEED --sessions $LOAD_SESSIONS --transactions $LOAD_TRANSACTIONS --big-rows $LOAD_BIG_ROWS --two-phase"
   settings="-c logical_decoding_work_mem=64kB -c max_prepared_transactions=20 -c deadlock_timeout=100ms"
@@ -558,7 +649,12 @@ cload() { # the seeded workload: reproducible (condition 9 of v0.4) and stored a
   # Every change the server decoded, one by one, and what the generator recorded.
   "$bin/verifier" events --wait 120 >"$logs/events" 2>&1 || fail "load the events differ from the reference"
   "$bin/verifier" journal "$logs/journal" >"$logs/journal.out" 2>&1 || fail "load the events differ from the journal"
-  "$bin/verifier" schemas >"$logs/schemas" 2>&1 || fail "load the record of the schemas is not right"
+  "$bin/verifier" schemas "$logs/journal" >"$logs/schemas" 2>&1 || fail "load the record of the schemas is not right"
+  # The load changed schemas, and each change is one version more than the tables have.
+  ddl=$(sed -n 's/.* ddl=\([0-9]*\) .*/\1/p' "$logs/load2")
+  [ "$ddl" -gt 10 ] || fail "load only $ddl DDL statements"
+  [ "$(qs "SELECT count(*) - count(DISTINCT relation_oid) FROM row_schemas")" = "$(grep -c '"changed":true' "$logs/journal")" ] ||
+    fail "load the versions are not one for each DDL that changed a schema"
   [ "$(q "SELECT count(*) FROM pg_replication_slots")" = 1 ] || fail "load the reference slot is left"
   kill -TERM "$cp"
   wait "$cp" || fail "load the pipeline did not stop cleanly"
@@ -673,7 +769,7 @@ owned=$(q "SELECT (SELECT count(*) FROM pg_class WHERE relowner IN ('cdc_replica
 attrs=$(q "SELECT string_agg(rolname || ':' || rolsuper::int || rolcreatedb::int || rolcreaterole::int || rolbypassrls::int || rolreplication::int, ' ' ORDER BY rolname) FROM pg_roles WHERE rolname IN ('cdc_replicator','cdc_verifier')")
 [ "$attrs" = "cdc_replicator:00001 cdc_verifier:00001" ] || fail "role: attributes are $attrs"
 pass "role: the pipeline ran as cdc_replicator; the server refuses it reading and writing the table and creating objects; the roles own nothing"
-for c in match one 8 7 hang quiet multi load i7; do
+for c in match one 8 7 hang quiet multi ddl load i7; do
   if wants $c; then c$c; fi
 done
 echo "ALL PASS: $ONLY"

@@ -6,11 +6,11 @@
 //! not, and neither may a statement inside a savepoint that was rolled back. A transaction
 //! whose connection was lost while it committed has an unknown outcome and says so.
 use crate::plan::{
-    own_tables, own_tables_sql, Body, End, Session, Settings, Statement, Transaction,
+    own_tables, own_tables_sql, Again, Body, End, Session, Settings, Statement, Transaction,
 };
 use anyhow::{Context, Result};
 use postgres::{Client, NoTls};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{
     fs::{self, File},
     io::{BufWriter, Write},
@@ -58,6 +58,8 @@ struct Totals {
     unknown: u64,
     /// Rolled back because a statement failed, not because the plan said so.
     failed: u64,
+    /// DDL statements that were carried out.
+    ddl: u64,
     reconnects: u64,
 }
 
@@ -67,6 +69,8 @@ const VERIFIER: &str = "cdc_verifier";
 
 /// How long a session keeps trying to reach the server again.
 const RECONNECT_FOR: Duration = Duration::from_secs(180);
+/// How long a transaction the plan relies on is sent again before the load gives up.
+const INSIST_FOR: Duration = Duration::from_secs(180);
 
 fn connect(url: &str) -> Result<Client> {
     Client::connect(url, NoTls).context("connecting to the source")
@@ -196,12 +200,125 @@ fn abandon_prepared(db: &mut Client, gid: &str) -> Result<bool> {
     Ok(prepared)
 }
 
+/// A table as a schema version of the sink describes it: schema, name, replica identity,
+/// and of each column the name, the type and whether the server marks it as part of the
+/// identity. Read for the journal only; the plan does not look at it.
+fn describe(db: &mut Client, table: &str) -> Result<Value, postgres::Error> {
+    let row = db.query_one(
+        "SELECT jsonb_build_array(n.nspname, c.relname, c.relreplident::text,
+                  (SELECT jsonb_agg(jsonb_build_object(
+                            'name', a.attname, 'type_oid', a.atttypid::int8, 'type_mod', a.atttypmod,
+                            'key', CASE c.relreplident
+                                     WHEN 'f' THEN true
+                                     WHEN 'n' THEN false
+                                     ELSE EXISTS (SELECT FROM pg_index i
+                                                  WHERE i.indrelid = c.oid AND a.attnum = ANY (i.indkey)
+                                                    AND CASE c.relreplident WHEN 'i' THEN i.indisreplident
+                                                                            ELSE i.indisprimary END)
+                                   END) ORDER BY a.attnum)
+                   FROM pg_attribute a
+                   WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped))::text
+         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE c.oid = to_regclass($1)",
+        &[&table],
+    )?;
+    Ok(serde_json::from_str(row.get(0)).unwrap_or(Value::Null))
+}
+
+/// Sends a transaction of the kind the plan relies on until it is committed. Returns the
+/// rows of its statements and, for DDL, what the journal records of it: the table, whether
+/// its schema is another one now, and the schema.
+fn insist(
+    db: &mut Client,
+    url: &str,
+    transaction: &Transaction,
+    again: &Again,
+    run: u64,
+    reconnects: &mut u64,
+) -> Result<(Vec<u64>, Option<Value>)> {
+    let started = Instant::now();
+    let mut before: Option<Value> = None;
+    let mut last = String::new();
+    while started.elapsed() < INSIST_FOR {
+        if db.is_closed() {
+            *db = reconnect(url, transaction.session)?;
+            *reconnects += 1;
+        }
+        if let (Again::Ddl { table }, None) = (again, &before) {
+            // Before the first attempt: a later one may find the statement carried out.
+            match describe(db, table) {
+                Ok(schema) => before = Some(schema),
+                Err(e) => {
+                    last = code(&e);
+                    thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
+            }
+        }
+        let (outcome, rows, error) = execute(db, transaction, run);
+        let committed = match (outcome, again) {
+            (Outcome::Committed, _) => true,
+            // Carried out or not: the statement can be sent again.
+            (_, Again::Ddl { .. }) => false,
+            (Outcome::RolledBack, Again::Write { .. }) => false,
+            (Outcome::Unknown, Again::Write { committed }) => {
+                *db = reconnect(url, transaction.session)?;
+                *reconnects += 1;
+                match db.query_opt(committed.as_str(), &[]) {
+                    Ok(found) => found.is_some(),
+                    Err(e) => {
+                        // Not known yet; sending it again would be refused if it is there.
+                        warn!(error = %code(&e), "could not see whether the transaction is committed; again");
+                        thread::sleep(Duration::from_millis(200));
+                        let found = reconnect(url, transaction.session)?
+                            .query_opt(committed.as_str(), &[])
+                            .with_context(|| format!("looking for {}", transaction.gid(run)))?;
+                        found.is_some()
+                    }
+                }
+            }
+        };
+        if committed {
+            let Again::Ddl { table } = again else {
+                return Ok((rows, None));
+            };
+            // The schema the DDL left. Nothing else changes this table.
+            loop {
+                if db.is_closed() {
+                    *db = reconnect(url, transaction.session)?;
+                    *reconnects += 1;
+                }
+                match describe(db, table) {
+                    Ok(schema) => {
+                        let changed = before.as_ref() != Some(&schema);
+                        let ddl = json!({"table": table, "changed": changed, "schema": schema});
+                        return Ok((rows, Some(ddl)));
+                    }
+                    Err(e) if started.elapsed() < INSIST_FOR => {
+                        warn!(error = %code(&e), "could not read the schema after DDL; again");
+                        thread::sleep(Duration::from_millis(200));
+                    }
+                    Err(e) => return Err(e).context("reading the schema after DDL"),
+                }
+            }
+        }
+        last = error.unwrap_or_default();
+        thread::sleep(Duration::from_millis(200));
+    }
+    anyhow::bail!(
+        "{} was not committed within {} s: {last}",
+        transaction.gid(run),
+        INSIST_FOR.as_secs()
+    )
+}
+
 fn journal_line(
     settings: &Settings,
     transaction: &Transaction,
     outcome: Outcome,
     rows: &[u64],
     error: Option<&str>,
+    ddl: Option<&Value>,
 ) -> String {
     let statements: Vec<_> = transaction
         .statements
@@ -226,6 +343,8 @@ fn journal_line(
         "outcome": outcome.name(),
         "error": error,
         "statements": statements,
+        // Of a DDL transaction: the table, whether its schema changed, and the schema.
+        "ddl": ddl,
     })
     .to_string()
 }
@@ -265,7 +384,23 @@ fn session(
             *connection = reconnect(url, number)?;
             totals.reconnects += 1;
         }
-        let (mut outcome, rows, error) = execute(connection, &transaction, settings.run);
+        let mut ddl = None;
+        let (mut outcome, rows, error) = match &transaction.again {
+            None => execute(connection, &transaction, settings.run),
+            Some(again) => {
+                let (rows, record) = insist(
+                    connection,
+                    url,
+                    &transaction,
+                    again,
+                    settings.run,
+                    &mut totals.reconnects,
+                )?;
+                totals.ddl += u64::from(record.is_some());
+                ddl = record;
+                (Outcome::Committed, rows, None)
+            }
+        };
         if outcome == Outcome::Unknown {
             // The old connection may not have noticed yet that it is dead.
             *connection = reconnect(url, number)?;
@@ -283,7 +418,14 @@ fn session(
             }
         }
         if let Some(journal) = journal.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
-            let line = journal_line(&settings, &transaction, outcome, &rows, error.as_deref());
+            let line = journal_line(
+                &settings,
+                &transaction,
+                outcome,
+                &rows,
+                error.as_deref(),
+                ddl.as_ref(),
+            );
             writeln!(journal, "{line}")?;
             if outcome != Outcome::RolledBack {
                 // A committed transaction that the journal does not know would be reported
@@ -420,11 +562,12 @@ pub fn run(options: &Options, url: &str) -> Result<()> {
         totals.rolled_back += one.rolled_back;
         totals.unknown += one.unknown;
         totals.failed += one.failed;
+        totals.ddl += one.ddl;
         totals.reconnects += one.reconnects;
     }
     println!(
         "load seed={} run={} sessions={} transactions={} committed={} rolled_back={} \
-         failed={} unknown={} reconnects={} seconds={:.1}",
+         failed={} unknown={} reconnects={} ddl={} seconds={:.1}",
         settings.seed,
         settings.run,
         settings.sessions,
@@ -434,6 +577,7 @@ pub fn run(options: &Options, url: &str) -> Result<()> {
         totals.failed,
         totals.unknown,
         totals.reconnects,
+        totals.ddl,
         started.elapsed().as_secs_f32()
     );
     Ok(())

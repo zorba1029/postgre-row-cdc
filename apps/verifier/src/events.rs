@@ -89,11 +89,17 @@ pub fn stop(source: &mut Client) -> Result<bool> {
 pub const PUBLICATION: &str = "row_lab_pub";
 
 /// The published tables with how each identifies its rows, and the domains with the type
-/// under each: what the lines of the reference are read with. All of it from the source's
-/// catalog as it is now, so the publication and the identities must not have changed since
-/// the reference was started.
-fn catalog(source: &mut Client) -> Result<Catalog> {
+/// under each: what the lines of the reference are read with. The publication and the
+/// domains are those of the source's catalog as it is now.
+///
+/// The catalog has no past. For a table whose schema was recorded more than once, the name
+/// and the identity it had at each change from `from` on are taken from the sink's record
+/// of the schemas, by the version the stored event at that place points to. This leans on
+/// what the pipeline recorded; `verifier schemas` with the journal of the load checks
+/// that record against what the DDL made (notes/v0.5-spec.md 3.10).
+fn catalog(source: &mut Client, sink: &mut Client, from: &str) -> Result<Catalog> {
     let mut catalog = Catalog::default();
+    let mut published = std::collections::HashSet::new();
     for row in source.query(
         "SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname), c.relreplident::text,
                 coalesce((SELECT array_agg(a.attname::text ORDER BY k.ord)
@@ -103,7 +109,7 @@ fn catalog(source: &mut Client) -> Result<Catalog> {
                           WHERE i.indrelid = c.oid
                             AND CASE c.relreplident WHEN 'd' THEN i.indisprimary
                                                     WHEN 'i' THEN i.indisreplident ELSE false END),
-                         '{}')
+                         '{}'), c.oid
          FROM pg_publication_tables p
          JOIN pg_namespace n ON n.nspname = p.schemaname
          JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = p.tablename
@@ -111,6 +117,7 @@ fn catalog(source: &mut Client) -> Result<Catalog> {
         &[&PUBLICATION],
     )? {
         let identity: String = row.get(1);
+        published.insert(row.get::<_, u32>(3));
         catalog.tables.insert(
             row.get(0),
             Table {
@@ -134,6 +141,52 @@ fn catalog(source: &mut Client) -> Result<Catalog> {
         &[],
     )? {
         catalog.domains.insert(row.get(0), row.get(1));
+    }
+    let mut versions = std::collections::HashMap::new();
+    for row in sink.query(
+        "SELECT relation_oid, version, quote_ident(schema_name) || '.' || quote_ident(table_name),
+                replica_identity::text,
+                ARRAY(SELECT c->>'name' FROM jsonb_array_elements(columns) c WHERE (c->>'key')::boolean)
+         FROM public.row_schemas
+         WHERE relation_oid IN (SELECT relation_oid FROM public.row_schemas GROUP BY 1 HAVING count(*) > 1)
+         ORDER BY relation_oid, version DESC",
+        &[],
+    )? {
+        let (oid, version): (u32, i32) = (row.get(0), row.get(1));
+        if !published.contains(&oid) {
+            continue;
+        }
+        let (name, identity): (String, String) = (row.get(2), row.get(3));
+        let identity = identity.chars().next().context("no replica identity")?;
+        let table = Table {
+            identity,
+            // Marked on every column when the identity is the whole row; no key then.
+            key: match identity {
+                'd' | 'i' => row.get(4),
+                _ => vec![],
+            },
+        };
+        // A table that was renamed is in the reference under the name it had.
+        catalog.tables.entry(name.clone()).or_insert_with(|| table.clone());
+        versions.insert((oid, version), (name, table));
+    }
+    if !versions.is_empty() {
+        for row in sink.query(
+            &format!(
+                "SELECT xid, seq::int4, relation_oid, schema_version
+                 FROM (SELECT xid, relation_oid, schema_version,
+                              row_number() OVER (PARTITION BY xid ORDER BY commit_lsn, event_index) AS seq
+                       FROM public.row_events WHERE commit_lsn >= '{from}' AND xid IS NOT NULL) e
+                 WHERE relation_oid IN (SELECT relation_oid FROM public.row_schemas
+                                        GROUP BY 1 HAVING count(*) > 1)"
+            ),
+            &[],
+        )? {
+            let (xid, seq): (i64, i32) = (row.get(0), row.get(1));
+            if let Some(then) = versions.get(&(row.get(2), row.get(3))) {
+                catalog.then.insert((xid as u32, seq), then.clone());
+            }
+        }
     }
     Ok(catalog)
 }
@@ -175,11 +228,19 @@ fn unescape(field: &str) -> String {
 
 /// Reads the slot up to `upto` without consuming it and appends what it holds for the
 /// published tables to the reference. Returns the number of transactions and changes added.
-fn load(source: &mut Client, work: &mut Client, upto: &str) -> Result<(u64, u64)> {
+fn load(
+    source: &mut Client,
+    sink: &mut Client,
+    work: &mut Client,
+    upto: &str,
+) -> Result<(u64, u64)> {
     ensure!(
         upto.chars().all(|c| c.is_ascii_hexdigit() || c == '/'),
         "not a position: {upto}"
     );
+    let from: String = work
+        .query_one("SELECT upto_lsn::text FROM verifier_ref.range", &[])?
+        .get(0);
     let mut ord: i64 = work
         .query_one(
             "SELECT coalesce(max(ord), 0) FROM verifier_ref.transactions",
@@ -194,7 +255,7 @@ fn load(source: &mut Client, work: &mut Client, upto: &str) -> Result<(u64, u64)
              SET timezone = 'UTC'; SET bytea_output = 'hex'",
         )
         .context("setting how the reference prints values")?;
-    let catalog = catalog(source)?;
+    let catalog = catalog(source, sink, &from)?;
     let mut tx = work.transaction()?;
     let reader = source
         .copy_out(&format!(
@@ -211,7 +272,9 @@ fn load(source: &mut Client, work: &mut Client, upto: &str) -> Result<(u64, u64)
     let mut row = String::new();
     for data in BufReader::new(reader).lines() {
         let data = unescape(&data?);
-        match decoding::line(&data, &catalog).with_context(|| format!("line {data:.200}"))? {
+        // The place the next change of a published table has in its transaction.
+        let at = open.map(|(xid, seq)| (xid, seq + 1));
+        match decoding::line_at(&data, &catalog, at).with_context(|| format!("line {data:.200}"))? {
             Line::Begin(xid) => {
                 ensure!(open.is_none(), "BEGIN {xid} inside a transaction");
                 open = Some((xid, 0));
@@ -451,7 +514,7 @@ fn compare(
         )?
         .get(0);
     if behind {
-        let (transactions, changes) = load(source, work, &upto)?;
+        let (transactions, changes) = load(source, sink, work, &upto)?;
         info!(transactions, changes, %upto, "reference read");
         advance(source, &upto)?;
     }
