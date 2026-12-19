@@ -1,6 +1,10 @@
 //! The replication connection as a [`Source`]: receives, decodes and reports positions.
-use crate::{classify, pgoutput::Decoder, streaming::replication_config};
-use anyhow::{bail, Result};
+use crate::{
+    classify,
+    pgoutput::{from_postgres_time, Decoder},
+    streaming::{self, replication_config},
+};
+use anyhow::Result;
 use cdc_core::{Durable, Error, Point, Probe, Source, SourceEvent};
 use pgwire_replication::{FeedbackObserver, Lsn, ReplicationClient, ReplicationEvent};
 use std::{
@@ -75,8 +79,7 @@ impl PgSource {
                     probe.reached(Point::AfterFeedback);
                 }
             }));
-        let mut client = ReplicationClient::connect(config).await?;
-        client.wait_started().await?;
+        let client = streaming::open(config).await?;
         debug!(start = %Lsn(start), silence_limit = ?server_timeout, "replication started");
         Ok(Self {
             client,
@@ -95,16 +98,25 @@ impl PgSource {
             };
             trace!(?received, "received");
             let change = match received {
-                ReplicationEvent::Begin { xid, final_lsn, .. } => {
-                    Some(self.decoder.begin(xid, final_lsn.as_u64())?)
-                }
+                ReplicationEvent::Begin {
+                    xid,
+                    final_lsn,
+                    commit_time_micros,
+                } => Some(self.decoder.begin(
+                    xid,
+                    final_lsn.as_u64(),
+                    from_postgres_time(commit_time_micros),
+                )?),
                 ReplicationEvent::Commit { lsn, end_lsn, .. } => {
                     Some(self.decoder.commit(lsn.as_u64(), end_lsn.as_u64())?)
                 }
                 // A Relation message only fills the decoder's cache.
                 ReplicationEvent::XLogData { data, .. } => self.decoder.decode(&data)?,
+                // The replication client always asks for logical messages
+                // (`pg_logical_emit_message`). They are nobody's row change.
                 ReplicationEvent::Message { prefix, .. } => {
-                    bail!("unexpected logical message {prefix}")
+                    debug!(%prefix, "logical message dropped");
+                    None
                 }
                 ReplicationEvent::KeepAlive { wal_end, .. } => {
                     return Ok(Some(SourceEvent::KeepAlive {

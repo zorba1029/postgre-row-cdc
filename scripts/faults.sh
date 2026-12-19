@@ -126,8 +126,10 @@ fi
 
 if wants servers; then
   n=$(restarts)
-  q "SELECT pg_terminate_backend(pid) FROM pg_stat_replication WHERE application_name='pg-row-cdc'" >/dev/null
-  noticed "walsender" "$n" 20 || fail "walsender: its end was not noticed"
+  # How many were told to end, and what is there afterwards: this check has failed twice
+  # (notes/dev-log-v0.4.md Step 10, notes/dev-log-v0.5.md Step 5) without saying which.
+  ended=$(q "SELECT count(*) FILTER (WHERE pg_terminate_backend(pid)) FROM pg_stat_replication WHERE application_name='pg-row-cdc'")
+  noticed "walsender" "$n" 20 || fail "walsender: its end was not noticed ($ended told to end at $(date -u +%H:%M:%S) minus 20 s; walsenders now: $(q "SELECT coalesce(string_agg(pid || ' ' || coalesce(application_name, '-') || ' ' || coalesce(state, '-') || ' ' || coalesce(wait_event, '-') || ' started ' || backend_start::time(0), ', '), 'none') FROM pg_stat_activity WHERE backend_type = 'walsender'"))"
   recovered "walsender" 120
   # A transaction that has written to the table is open when the source goes down, besides
   # whatever the sessions of the load have open. Nothing of it may reach the sink.
@@ -227,10 +229,13 @@ kill -TERM "$cp"
 wait "$cp" || fail "the pipeline did not stop cleanly"
 "$bin/verifier" state >"$logs/state" 2>&1 || fail "the state differs"
 # shellcheck disable=SC2046
+"$bin/verifier" schemas $(ls "$logs"/journal.[0-9]*) >"$logs/schemas" 2>&1 || fail "the record of the schemas is not right"
+# shellcheck disable=SC2046
 "$bin/verifier" journal $(ls "$logs"/journal.[0-9]*) >"$logs/journal.out" 2>&1 || fail "the events differ from the journal"
 [ "$(q "SELECT count(*) FROM pg_replication_slots")" = 1 ] || fail "the reference slot is left"
 pass "load: $runs runs, $reconnects reconnects of its sessions, $unknown transactions with unknown outcome; the pipeline restarted $(restarts) times"
 pass "$(grep '^state ' "$logs/state")"
 pass "$(grep '^events ' "$logs/events")"
 pass "$(grep '^journal ' "$logs/journal.out")"
+pass "$(grep '^schemas ' "$logs/schemas")"
 echo "ALL PASS: $ONLY"

@@ -18,8 +18,12 @@ pub type Lsn = u64;
 pub struct Column {
     pub name: String,
     pub type_oid: u32,
+    /// Name of the type: of a built-in type from the source's table, of any other from what
+    /// the server said. For a domain it is the base type. `schema.name` outside `pg_catalog`.
+    pub type_name: String,
     pub type_mod: i32,
-    /// Part of the replica identity key.
+    /// What the server marked as part of the replica identity. With identity FULL that is
+    /// every column.
     pub is_key: bool,
 }
 
@@ -33,21 +37,97 @@ pub struct Relation {
     pub columns: Vec<Column>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Cell {
+/// One column of a row. Booleans and numbers are values; everything else is the text the
+/// server printed under the session settings the source fixes.
+#[derive(Debug, Clone)]
+pub enum Value {
     Null,
+    Bool(bool),
+    Int(i64),
+    /// Finite only: NaN and the infinities stay `Text`.
+    Float(f64),
     Text(String),
     /// An unchanged TOAST value the server did not send.
     Unchanged,
 }
 
-pub type Tuple = Vec<Cell>;
+/// Floats are compared by their bits, so that a value equals itself and `-0.0` differs from
+/// `0.0`: equality here means "the same value was delivered".
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Null, Self::Null) | (Self::Unchanged, Self::Unchanged) => true,
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Int(a), Self::Int(b)) => a == b,
+            (Self::Float(a), Self::Float(b)) => a.to_bits() == b.to_bits(),
+            (Self::Text(a), Self::Text(b)) => a == b,
+            _ => false,
+        }
+    }
+}
 
+impl Eq for Value {}
+
+/// As long as the relation's columns, in their order.
+pub type Tuple = Vec<Value>;
+
+/// What the server sent of the row before the change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Old {
+    /// Nothing: an INSERT, or an UPDATE that left the replica identity as it was.
+    None,
+    /// The replica identity only; every other column is `Null`.
+    Key(Tuple),
+    /// The whole row (replica identity FULL).
+    Full(Tuple),
+}
+
+impl Old {
+    pub fn tuple(&self) -> Option<&Tuple> {
+        match self {
+            Self::None => None,
+            Self::Key(tuple) | Self::Full(tuple) => Some(tuple),
+        }
+    }
+}
+
+/// The operation of a row change in the stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowOp {
+    Insert,
+    Update,
+    Delete,
+}
+
+/// The operation of an event handed to a sink.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Op {
     Insert,
     Update,
     Delete,
+    /// The table was emptied. No row is carried.
+    Truncate {
+        cascade: bool,
+        restart_identity: bool,
+    },
+}
+
+impl From<RowOp> for Op {
+    fn from(op: RowOp) -> Self {
+        match op {
+            RowOp::Insert => Self::Insert,
+            RowOp::Update => Self::Update,
+            RowOp::Delete => Self::Delete,
+        }
+    }
+}
+
+/// The source transaction an event belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TxInfo {
+    pub xid: u32,
+    /// When it committed: microseconds since 1970-01-01 UTC.
+    pub commit_time: i64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -56,13 +136,20 @@ pub enum Change {
         xid: u32,
         /// LSN of the commit record; equals `commit_lsn` of the matching `Commit`.
         final_lsn: Lsn,
+        /// Microseconds since 1970-01-01 UTC.
+        commit_time: i64,
     },
     Row {
         relation: Arc<Relation>,
-        op: Op,
-        /// Old tuple ('O') or key tuple ('K'); `relation.identity` says which.
-        before: Option<Tuple>,
-        after: Option<Tuple>,
+        op: RowOp,
+        old: Old,
+        new: Option<Tuple>,
+    },
+    /// One statement emptied these tables.
+    Truncate {
+        relations: Vec<Arc<Relation>>,
+        cascade: bool,
+        restart_identity: bool,
     },
     Commit {
         commit_lsn: Lsn,
@@ -156,6 +243,14 @@ mod tests {
         assert!(lost.is_transient());
         assert_eq!(lost.to_string(), "connection lost");
         assert!(!Error::fatal("bad tag").is_transient());
+    }
+
+    #[test]
+    fn a_float_equals_itself_and_keeps_its_sign() {
+        assert_eq!(Value::Float(1.5), Value::Float(1.5));
+        assert_ne!(Value::Float(0.0), Value::Float(-0.0));
+        assert_ne!(Value::Int(1), Value::Float(1.0));
+        assert_ne!(Value::Null, Value::Unchanged);
     }
 
     #[test]

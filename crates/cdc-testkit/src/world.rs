@@ -1,7 +1,7 @@
 //! The state that outlives a run of the pipeline: the server's script and confirmed
 //! position, what the sink has stored, and the record of what happened.
 use crate::{Rng, Script};
-use cdc_core::{Lsn, RowEvent, SourceId};
+use cdc_core::{Lsn, Relation, RowEvent, SourceId};
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex, MutexGuard},
@@ -175,6 +175,16 @@ pub enum Record {
     SlotBusy,
 }
 
+/// One version of a table's schema as the sink recorded it (notes/v0.5-spec.md 3.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Schema {
+    pub relation: Arc<Relation>,
+    /// From 1 for each table.
+    pub number: u32,
+    /// The transaction whose event used it first.
+    pub first: Lsn,
+}
+
 pub struct State {
     pub script: Script,
     pub mode: SinkMode,
@@ -205,13 +215,20 @@ pub struct State {
     late: Option<Late>,
     /// What the sink holds, in the order it was stored.
     pub store: Vec<RowEvent>,
+    /// The schema version each stored event points to, in the same order.
+    pub versions: Vec<u32>,
+    /// The schema versions the sink recorded, in the order it recorded them.
+    pub schemas: Vec<Schema>,
     keys: HashSet<(Lsn, u32)>,
     /// Position the sink recorded. Starts where the slot was when the sink was set up.
     pub checkpoint: Lsn,
     /// Highest position a successful `commit` covered.
     pub durable: Lsn,
-    /// Row changes the source sent in this run that the sink has not been given yet.
+    /// Changes with rows or tables the source sent in this run that the sink has not been
+    /// given yet. A TRUNCATE of several tables is one change and several events.
     pub in_flight: usize,
+    /// The events of the script that are not the first of their change.
+    pub(crate) continued: HashSet<(Lsn, u32)>,
     pub max_in_flight: usize,
     /// Reports of a position the sink had not made durable: `(reported, durable)`.
     pub reports_ahead: Vec<(Lsn, Lsn)>,
@@ -230,10 +247,29 @@ pub struct State {
     pub stop_requested: bool,
 }
 
+/// The first `kept` events of what a sink had written, and of the schema versions it made
+/// those the events point to.
+pub(crate) fn front(
+    mut events: Vec<(RowEvent, u32)>,
+    mut schemas: Vec<Schema>,
+    kept: usize,
+) -> (Vec<(RowEvent, u32)>, Vec<Schema>) {
+    events.truncate(kept);
+    schemas.retain(|s| {
+        let points = |(e, n): &(RowEvent, u32)| e.relation.oid == s.relation.oid && *n == s.number;
+        events.iter().any(points)
+    });
+    (events, schemas)
+}
+
 struct Late {
-    events: Vec<RowEvent>,
+    events: Vec<(RowEvent, u32)>,
+    schemas: Vec<Schema>,
     position: Lsn,
     generation: u64,
+    /// It ends only when the next sink is opened, which waits for it: after the pipeline
+    /// has read where to start. The source then sends again what this commit stored.
+    at_open: bool,
 }
 
 /// What happens to the process during one life, counted in calls so that it can land
@@ -258,12 +294,19 @@ impl State {
         }
     }
 
-    /// Stores events the way the sink's mode does.
-    pub(crate) fn keep(&mut self, events: impl IntoIterator<Item = RowEvent>) {
-        for event in events {
-            let new = self.keys.insert((event.commit_lsn, event.index));
+    /// Stores events the way the sink's mode does, each with the number of its schema
+    /// version, and the schema versions that were made for them.
+    pub(crate) fn keep(
+        &mut self,
+        events: impl IntoIterator<Item = (RowEvent, u32)>,
+        schemas: impl IntoIterator<Item = Schema>,
+    ) {
+        self.schemas.extend(schemas);
+        for (event, version) in events {
+            let new = self.keys.insert((event.position, event.index));
             if new || self.mode == SinkMode::Append {
                 self.store.push(event);
+                self.versions.push(version);
             }
         }
     }
@@ -290,19 +333,30 @@ impl State {
     }
 
     /// A commit hangs; what it carries may be stored later.
-    pub(crate) fn hang_late(&mut self, events: Vec<RowEvent>, position: Lsn, generation: u64) {
+    pub(crate) fn hang_late(
+        &mut self,
+        events: Vec<(RowEvent, u32)>,
+        schemas: Vec<Schema>,
+        position: Lsn,
+        generation: u64,
+    ) {
         self.land(true);
+        let at_open = self.rng.one_in(2);
         self.late = Some(Late {
             events,
+            schemas,
             position,
             generation,
+            at_open,
         });
     }
 
     /// Lets the commit that hangs finish, or with `now` unset only sometimes.
     fn land(&mut self, now: bool) {
-        if self.late.is_none() || !(now || self.rng.one_in(4)) {
-            return;
+        match &self.late {
+            None => return,
+            Some(late) if !now && (late.at_open || !self.rng.one_in(4)) => return,
+            Some(_) => {}
         }
         let Some(late) = self.late.take() else { return };
         // Stored unless the sink was replaced or opened again meanwhile, or the server gave
@@ -311,12 +365,13 @@ impl State {
             self.sink_home.is_some() && self.generation == late.generation && !self.rng.one_in(3);
         let events = late.events.len();
         if stored {
-            self.keep(late.events);
+            self.keep(late.events, late.schemas);
             self.committed(late.position, events);
         } else if self.mode == SinkMode::Append && self.sink_home.is_some() {
             // A log keeps any front part of what was written.
             let kept = self.rng.between(0, events as u64) as usize;
-            self.keep(late.events.into_iter().take(kept));
+            let (events, schemas) = front(late.events, late.schemas, kept);
+            self.keep(events, schemas);
         }
         self.record.push(Record::LateCommit {
             position: late.position,
@@ -350,6 +405,8 @@ impl State {
             Disaster::SlotLost => self.slot_lost = true,
             Disaster::SinkReplaced => {
                 self.store.clear();
+                self.versions.clear();
+                self.schemas.clear();
                 self.keys.clear();
                 self.sink_home = None;
                 self.checkpoint = 0;
@@ -372,6 +429,14 @@ impl World {
         // As after `cdc setup`: the slot exists and the sink was initialised at its position.
         let confirmed = script.origin;
         let source = SourceId::new("system", "lab");
+        let mut continued = HashSet::new();
+        for t in &script.transactions {
+            let mut index = 0;
+            for step in &t.steps {
+                continued.extend((1..step.events() as u32).map(|k| (t.commit_lsn, index + k)));
+                index += step.events() as u32;
+            }
+        }
         Self(
             Arc::new(Mutex::new(State {
                 script,
@@ -392,10 +457,13 @@ impl World {
                 names: 0,
                 late: None,
                 store: vec![],
+                versions: vec![],
+                schemas: vec![],
                 keys: HashSet::new(),
                 checkpoint: confirmed,
                 durable: confirmed,
                 in_flight: 0,
+                continued,
                 max_in_flight: 0,
                 reports_ahead: vec![],
                 holds_sink: false,

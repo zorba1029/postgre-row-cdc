@@ -34,7 +34,7 @@ for i in 1 2 3 4 5 6; do
   if grep -q ' event op=DELETE ' "$logs/consumer"; then
     id=$(sed -n 's/.* order op=INSERT id=\([0-9]*\) .*/\1/p' "$logs/producer" | head -n 1)
     test -n "$id"
-    ops=$(grep -F "\"id\":\"$id\"" "$logs/consumer" | sed -n 's/.* event op=\([A-Z]*\) .*/\1/p' | paste -sd, -)
+    ops=$(grep -E "\"id\":$id[,}]" "$logs/consumer" | sed -n 's/.* event op=\([A-Z]*\) .*/\1/p' | paste -sd, -)
     test "$ops" = INSERT,UPDATE,DELETE
     echo "PASS order=$id $ops"
     exit 0

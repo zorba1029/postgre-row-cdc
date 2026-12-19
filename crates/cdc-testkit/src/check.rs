@@ -1,7 +1,7 @@
 //! Checks what a run left behind against the script.
-use crate::World;
-use cdc_core::Lsn;
-use std::collections::HashMap;
+use crate::{sink::Numbering, Schema, SinkMode, World};
+use cdc_core::{Lsn, RowEvent};
+use std::collections::{HashMap, HashSet};
 
 type Key = (Lsn, u32);
 
@@ -26,6 +26,34 @@ pub enum Violation {
     Stalled { confirmed: Lsn, end: Lsn },
     /// One writer (S6): a pipeline opened the sink again after another one had replaced it.
     TookSinkBack { times: u32 },
+    /// Schema versions (notes/v0.5-spec.md 3.4): a stored event points to a version that is
+    /// not recorded, or that is not the definition the event came with,
+    WrongVersion { key: Key },
+    /// or a version of a table is recorded twice,
+    VersionTwice { oid: u32, number: u32 },
+    /// or the versions recorded for a table are not the ones its stored events made, one
+    /// after the other: a transaction that was delivered again must not add one.
+    Versions {
+        oid: u32,
+        recorded: usize,
+        expected: usize,
+    },
+}
+
+/// The schema versions a correct sink records for these events, and the number each event
+/// points to.
+pub(crate) fn numbered(events: &[RowEvent]) -> (Vec<u32>, Vec<Schema>) {
+    let mut numbering = Numbering::default();
+    let mut schemas = vec![];
+    let numbers = events
+        .iter()
+        .map(|e| {
+            let (number, made) = numbering.number(&e.relation, e.position);
+            schemas.extend(made);
+            number
+        })
+        .collect();
+    (numbers, schemas)
 }
 
 /// `limit` is the number of rows the pipeline may hold between source and sink.
@@ -36,7 +64,7 @@ pub fn check(world: &World, limit: usize) -> Vec<Violation> {
     let order: HashMap<Key, usize> = expected
         .iter()
         .enumerate()
-        .map(|(n, e)| ((e.commit_lsn, e.index), n))
+        .map(|(n, e)| ((e.position, e.index), n))
         .collect();
     let mut violations = vec![];
 
@@ -44,7 +72,7 @@ pub fn check(world: &World, limit: usize) -> Vec<Violation> {
     let mut first: HashMap<Key, usize> = HashMap::new();
     let mut last: Option<(usize, Key)> = None;
     for (at, event) in state.store.iter().enumerate() {
-        let key = (event.commit_lsn, event.index);
+        let key = (event.position, event.index);
         if let Some(&earlier) = first.get(&key) {
             if state.store[earlier] != *event {
                 violations.push(Violation::Conflict { key });
@@ -68,11 +96,69 @@ pub fn check(world: &World, limit: usize) -> Vec<Violation> {
         last = Some((n, key));
     }
     for event in &expected {
-        let key = (event.commit_lsn, event.index);
+        let key = (event.position, event.index);
         if !first.contains_key(&key) {
             violations.push(Violation::Missing { key });
         }
     }
+
+    // Every stored event points to a recorded version that is its definition.
+    let mut recorded: HashMap<(u32, u32), &Schema> = HashMap::new();
+    for schema in &state.schemas {
+        let at = (schema.relation.oid, schema.number);
+        if recorded.insert(at, schema).is_some() {
+            violations.push(Violation::VersionTwice {
+                oid: at.0,
+                number: at.1,
+            });
+        }
+    }
+    let mut wrong = HashSet::new();
+    for (event, number) in state.store.iter().zip(&state.versions) {
+        let version = recorded.get(&(event.relation.oid, *number));
+        if version.is_none_or(|v| v.relation != event.relation) {
+            wrong.insert((event.position, event.index));
+        }
+    }
+    // Where events and position are stored together, a transaction is stored once, and the
+    // versions are exactly those the stored events make in the script's order, with the
+    // same numbers. A log may hold a transaction twice, with an older definition after a
+    // newer one, which is a version of its own by the rule.
+    if state.mode == SinkMode::Transactional {
+        let stored: Vec<RowEvent> = expected
+            .iter()
+            .filter(|e| first.contains_key(&(e.position, e.index)))
+            .cloned()
+            .collect();
+        let (numbers, schemas) = numbered(&stored);
+        for (event, number) in stored.iter().zip(numbers) {
+            let key = (event.position, event.index);
+            if state.versions[first[&key]] != number {
+                wrong.insert(key);
+            }
+        }
+        let of = |all: &[Schema], oid: u32| -> Vec<Schema> {
+            let of_table = all.iter().filter(|s| s.relation.oid == oid);
+            of_table.cloned().collect()
+        };
+        let mut tables: Vec<u32> = state.schemas.iter().map(|s| s.relation.oid).collect();
+        tables.extend(schemas.iter().map(|s| s.relation.oid));
+        tables.sort_unstable();
+        tables.dedup();
+        for oid in tables {
+            let (recorded, expected) = (of(&state.schemas, oid), of(&schemas, oid));
+            if recorded != expected {
+                violations.push(Violation::Versions {
+                    oid,
+                    recorded: recorded.len(),
+                    expected: expected.len(),
+                });
+            }
+        }
+    }
+    let mut wrong: Vec<Key> = wrong.into_iter().collect();
+    wrong.sort_unstable();
+    violations.extend(wrong.into_iter().map(|key| Violation::WrongVersion { key }));
 
     if state.taken_back > 0 {
         violations.push(Violation::TookSinkBack {
@@ -102,7 +188,7 @@ pub fn check(world: &World, limit: usize) -> Vec<Violation> {
 mod tests {
     use super::*;
     use crate::{FakeConnector, Script, Shape, SinkMode};
-    use cdc_core::{Cell, Connector, Durable, Source};
+    use cdc_core::{Connector, Durable, Source, Value};
 
     const LIMIT: usize = 1030;
 
@@ -113,7 +199,8 @@ mod tests {
             let mut state = world.state();
             let events = state.script.events();
             let end = state.script.last_end();
-            state.keep(events);
+            let (numbers, schemas) = numbered(&events);
+            state.keep(events.into_iter().zip(numbers), schemas);
             state.committed(end, 0);
             state.confirm(end);
         }
@@ -134,8 +221,14 @@ mod tests {
     #[test]
     fn repeats_with_the_same_content_pass() {
         let world = correct(SinkMode::Append);
-        let again = world.state().store[3..9].to_vec();
-        world.state().keep(again);
+        let again = {
+            let state = world.state();
+            let events = state.store[3..9].iter().cloned();
+            events
+                .zip(state.versions[3..9].to_vec())
+                .collect::<Vec<_>>()
+        };
+        world.state().keep(again, []);
         assert_eq!(kinds(&world), vec![]);
     }
 
@@ -143,10 +236,11 @@ mod tests {
     fn detects_a_missing_event() {
         let world = correct(SinkMode::Transactional);
         let gone = world.state().store.remove(7);
+        world.state().versions.remove(7);
         assert_eq!(
             kinds(&world),
             vec![Violation::Missing {
-                key: (gone.commit_lsn, gone.index)
+                key: (gone.position, gone.index)
             }]
         );
     }
@@ -155,9 +249,10 @@ mod tests {
     fn detects_a_repeat_with_other_content() {
         let world = correct(SinkMode::Append);
         let mut other = world.state().store[7].clone();
-        other.after = Some(vec![Cell::Null]);
-        let key = (other.commit_lsn, other.index);
-        world.state().store.push(other);
+        other.new = Some(vec![Value::Null]);
+        let key = (other.position, other.index);
+        let version = world.state().versions[7];
+        world.state().keep([(other, version)], []);
         assert_eq!(kinds(&world), vec![Violation::Conflict { key }]);
     }
 
@@ -165,9 +260,10 @@ mod tests {
     fn detects_a_changed_order() {
         let world = correct(SinkMode::Transactional);
         world.state().store.swap(7, 8);
+        world.state().versions.swap(7, 8);
         let (moved, after) = {
             let state = world.state();
-            let key = |n: usize| (state.store[n].commit_lsn, state.store[n].index);
+            let key = |n: usize| (state.store[n].position, state.store[n].index);
             (key(8), key(7))
         };
         assert_eq!(
@@ -181,17 +277,92 @@ mod tests {
         let world = correct(SinkMode::Transactional);
         let mut made_up = world.state().store[7].clone();
         made_up.index = 9_000_000;
-        let key = (made_up.commit_lsn, made_up.index);
-        world.state().store.push(made_up);
+        let key = (made_up.position, made_up.index);
+        let version = world.state().versions[7];
+        world.state().keep([(made_up, version)], []);
         assert_eq!(kinds(&world), vec![Violation::Unknown { key }]);
 
         let world = correct(SinkMode::Transactional);
-        world.state().store[7].xid += 1;
+        world.state().store[7].tx.as_mut().unwrap().xid += 1;
         let key = {
             let state = world.state();
-            (state.store[7].commit_lsn, state.store[7].index)
+            (state.store[7].position, state.store[7].index)
         };
         assert_eq!(kinds(&world), vec![Violation::Altered { key }]);
+    }
+
+    /// A table whose definition was replaced by another one in the script, with the
+    /// place of the first event stored with its second version.
+    fn replaced(world: &World) -> (u32, usize) {
+        let state = world.state();
+        let second = state.schemas.iter().find(|s| s.number == 2).unwrap();
+        let oid = second.relation.oid;
+        let mut stored = state.store.iter().zip(&state.versions);
+        let at = stored
+            .position(|(e, n)| e.relation.oid == oid && *n == 2)
+            .unwrap();
+        (oid, at)
+    }
+
+    #[test]
+    fn detects_an_event_that_points_to_another_version() {
+        for mode in [SinkMode::Transactional, SinkMode::Append] {
+            let world = correct(mode);
+            let (_, at) = replaced(&world);
+            let key = {
+                let mut state = world.state();
+                state.versions[at] = 1;
+                (state.store[at].position, state.store[at].index)
+            };
+            assert_eq!(kinds(&world), vec![Violation::WrongVersion { key }]);
+            // A version that is not recorded at all.
+            world.state().versions[at] = 99;
+            assert_eq!(kinds(&world), vec![Violation::WrongVersion { key }]);
+        }
+    }
+
+    #[test]
+    fn detects_a_version_made_for_a_transaction_that_was_delivered_again() {
+        // What a sink would do that numbered the definition of a transaction it has
+        // stored already: the first definition again, as one more version.
+        let world = correct(SinkMode::Transactional);
+        let (oid, _) = replaced(&world);
+        let (recorded, again) = {
+            let state = world.state();
+            let of_table = || state.schemas.iter().filter(|s| s.relation.oid == oid);
+            let mut again = of_table().next().unwrap().clone();
+            again.number = of_table().count() as u32 + 1;
+            (of_table().count(), again)
+        };
+        world.state().schemas.push(again.clone());
+        let found = Violation::Versions {
+            oid,
+            recorded: recorded + 1,
+            expected: recorded,
+        };
+        assert_eq!(kinds(&world), vec![found]);
+        // The same number twice.
+        world.state().schemas.pop();
+        let twice = world.state().schemas[0].clone();
+        world.state().schemas.push(twice.clone());
+        let found = kinds(&world);
+        assert!(found.contains(&Violation::VersionTwice {
+            oid: twice.relation.oid,
+            number: twice.number
+        }));
+        // A version that is missing: its events point to nothing.
+        let world = correct(SinkMode::Transactional);
+        world
+            .state()
+            .schemas
+            .retain(|s| s.relation.oid != oid || s.number != 2);
+        let found = kinds(&world);
+        assert!(found
+            .iter()
+            .any(|v| matches!(v, Violation::Versions { oid: o, .. } if *o == oid)));
+        assert!(found
+            .iter()
+            .any(|v| matches!(v, Violation::WrongVersion { .. })));
     }
 
     #[tokio::test(start_paused = true)]
@@ -226,14 +397,16 @@ mod tests {
             big_one_in: 0,
             big_rows: 0,
         };
+        // Counted in changes: a TRUNCATE of several tables is one of them.
+        let changes = |script: &Script| script.transactions[0].steps.len();
         let mut script = Script::generate(5, shape);
-        while script.rows() <= LIMIT {
-            script = Script::generate(script.rows() as u64 + 17, shape);
+        while changes(&script) <= LIMIT {
+            script = Script::generate(changes(&script) as u64 + 17, shape);
         }
-        let rows = script.rows();
+        let rows = changes(&script);
         let world = World::new(script, SinkMode::Transactional, 1);
         let (mut source, _sink) = FakeConnector::new(world.clone()).open(0).await.unwrap();
-        // A keepalive, Begin, every row, Commit.
+        // A keepalive, Begin, every change, Commit.
         for _ in 0..rows + 3 {
             source.next().await.unwrap();
         }

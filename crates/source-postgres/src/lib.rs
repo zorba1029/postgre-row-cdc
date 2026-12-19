@@ -5,6 +5,7 @@ pub mod pgoutput;
 mod pgoutput_properties;
 mod source;
 pub mod streaming;
+mod types;
 
 pub use source::PgSource;
 
@@ -103,6 +104,28 @@ pub async fn slot_state(db: &Client) -> Result<Option<SlotState>, Error> {
         }))
     };
     state.await.map_err(classify)
+}
+
+/// What the publication publishes (`insert, update, delete, truncate`, in that order, as
+/// far as it does) and how many tables it has now; `None` if there is no such publication.
+/// Without the publication the server accepts the start of the stream and fails at the
+/// first change, so its absence has to be found here.
+pub async fn publication(db: &Client) -> Result<Option<(String, i64)>, Error> {
+    let read = async {
+        let row = db
+            .query_opt(
+                "SELECT concat_ws(', ', CASE WHEN pubinsert THEN 'insert' END,
+                                  CASE WHEN pubupdate THEN 'update' END,
+                                  CASE WHEN pubdelete THEN 'delete' END,
+                                  CASE WHEN pubtruncate THEN 'truncate' END),
+                        (SELECT count(*) FROM pg_publication_tables t WHERE t.pubname = p.pubname)
+                 FROM pg_publication p WHERE p.pubname = $1",
+                &[&streaming::PUBLICATION],
+            )
+            .await?;
+        Ok(row.map(|row| (row.get(0), row.get(1))))
+    };
+    read.await.map_err(classify)
 }
 
 /// End of the server's WAL right now.

@@ -1,5 +1,6 @@
-//! Event-by-event comparison: every change the server decoded for the table must be in the
-//! sink, in the same transaction, at the same place, with the same values, and nothing else.
+//! Event-by-event comparison: every change the server decoded for a published table must be
+//! in the sink, in the same transaction, at the same place, of the same table, with the same
+//! key and values, and nothing else.
 //!
 //! The reference is a second replication slot with the `test_decoding` plugin, read through
 //! SQL. It is created while nothing writes (`reference start`), so that it and the
@@ -11,7 +12,7 @@
 //! the order of transactions is compared separately. The reference and the pipeline share
 //! the server's logical decoding: what both get wrong the same way, this comparison does not
 //! see (the journal comparison does not depend on it).
-use crate::decoding::{self, Line};
+use crate::decoding::{self, Catalog, Line, Table};
 use crate::state::copy;
 use anyhow::{bail, ensure, Context, Result};
 use postgres::Client;
@@ -25,7 +26,6 @@ use tracing::{info, warn};
 
 /// `cdc setup source` warns about slots with this prefix that are left on the source.
 pub const SLOT: &str = "verifier_reference";
-const TABLE: &str = "public.orders";
 const EXAMPLES: i64 = 5;
 
 fn slot_exists(source: &mut Client) -> Result<bool> {
@@ -52,7 +52,8 @@ pub fn start(source: &mut Client, work: &mut Client) -> Result<String> {
          -- ord: the place of the transaction in the order of commits.
          CREATE UNLOGGED TABLE verifier_ref.transactions (xid bigint PRIMARY KEY, ord bigint NOT NULL);
          CREATE UNLOGGED TABLE verifier_ref.changes (
-           xid bigint NOT NULL, seq integer NOT NULL, op text NOT NULL, before jsonb, after jsonb)",
+           xid bigint NOT NULL, seq integer NOT NULL, tbl text NOT NULL, op text NOT NULL,
+           key jsonb, before jsonb, after jsonb, unchanged jsonb, flags jsonb)",
     )
     .context("creating schema verifier_ref")?;
     let from: String = source
@@ -82,6 +83,112 @@ pub fn stop(source: &mut Client) -> Result<bool> {
         .execute("SELECT pg_drop_replication_slot($1)", &[&SLOT])
         .context("dropping the reference slot")?;
     Ok(true)
+}
+
+/// The publication whose tables the pipeline collects.
+pub const PUBLICATION: &str = "row_lab_pub";
+
+/// The published tables with how each identifies its rows, and the domains with the type
+/// under each: what the lines of the reference are read with. The publication and the
+/// domains are those of the source's catalog as it is now.
+///
+/// The catalog has no past. For a table whose schema was recorded more than once, the name
+/// and the identity it had at each change from `from` on are taken from the sink's record
+/// of the schemas, by the version the stored event at that place points to. This leans on
+/// what the pipeline recorded; `verifier schemas` with the journal of the load checks
+/// that record against what the DDL made (notes/v0.5-spec.md 3.10).
+fn catalog(source: &mut Client, sink: &mut Client, from: &str) -> Result<Catalog> {
+    let mut catalog = Catalog::default();
+    let mut published = std::collections::HashSet::new();
+    for row in source.query(
+        "SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname), c.relreplident::text,
+                coalesce((SELECT array_agg(a.attname::text ORDER BY k.ord)
+                          FROM pg_index i
+                          CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
+                          JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+                          WHERE i.indrelid = c.oid
+                            AND CASE c.relreplident WHEN 'd' THEN i.indisprimary
+                                                    WHEN 'i' THEN i.indisreplident ELSE false END),
+                         '{}'), c.oid
+         FROM pg_publication_tables p
+         JOIN pg_namespace n ON n.nspname = p.schemaname
+         JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = p.tablename
+         WHERE p.pubname = $1",
+        &[&PUBLICATION],
+    )? {
+        let identity: String = row.get(1);
+        published.insert(row.get::<_, u32>(3));
+        catalog.tables.insert(
+            row.get(0),
+            Table {
+                identity: identity.chars().next().context("no replica identity")?,
+                key: row.get(2),
+            },
+        );
+    }
+    ensure!(
+        !catalog.tables.is_empty(),
+        "the publication {PUBLICATION} has no table, or does not exist"
+    );
+    for row in source.query(
+        "WITH RECURSIVE base(oid, under) AS (
+           SELECT oid, typbasetype FROM pg_type WHERE typtype = 'd'
+           UNION ALL
+           SELECT b.oid, t.typbasetype FROM base b JOIN pg_type t ON t.oid = b.under
+           WHERE t.typtype = 'd')
+         SELECT format_type(b.oid, NULL), format_type(b.under, NULL)
+         FROM base b JOIN pg_type t ON t.oid = b.under WHERE t.typtype <> 'd'",
+        &[],
+    )? {
+        catalog.domains.insert(row.get(0), row.get(1));
+    }
+    let mut versions = std::collections::HashMap::new();
+    for row in sink.query(
+        "SELECT relation_oid, version, quote_ident(schema_name) || '.' || quote_ident(table_name),
+                replica_identity::text,
+                ARRAY(SELECT c->>'name' FROM jsonb_array_elements(columns) c WHERE (c->>'key')::boolean)
+         FROM public.row_schemas
+         WHERE relation_oid IN (SELECT relation_oid FROM public.row_schemas GROUP BY 1 HAVING count(*) > 1)
+         ORDER BY relation_oid, version DESC",
+        &[],
+    )? {
+        let (oid, version): (u32, i32) = (row.get(0), row.get(1));
+        if !published.contains(&oid) {
+            continue;
+        }
+        let (name, identity): (String, String) = (row.get(2), row.get(3));
+        let identity = identity.chars().next().context("no replica identity")?;
+        let table = Table {
+            identity,
+            // Marked on every column when the identity is the whole row; no key then.
+            key: match identity {
+                'd' | 'i' => row.get(4),
+                _ => vec![],
+            },
+        };
+        // A table that was renamed is in the reference under the name it had.
+        catalog.tables.entry(name.clone()).or_insert_with(|| table.clone());
+        versions.insert((oid, version), (name, table));
+    }
+    if !versions.is_empty() {
+        for row in sink.query(
+            &format!(
+                "SELECT xid, seq::int4, relation_oid, schema_version
+                 FROM (SELECT xid, relation_oid, schema_version,
+                              row_number() OVER (PARTITION BY xid ORDER BY commit_lsn, event_index) AS seq
+                       FROM public.row_events WHERE commit_lsn >= '{from}' AND xid IS NOT NULL) e
+                 WHERE relation_oid IN (SELECT relation_oid FROM public.row_schemas
+                                        GROUP BY 1 HAVING count(*) > 1)"
+            ),
+            &[],
+        )? {
+            let (xid, seq): (i64, i32) = (row.get(0), row.get(1));
+            if let Some(then) = versions.get(&(row.get(2), row.get(3))) {
+                catalog.then.insert((xid as u32, seq), then.clone());
+            }
+        }
+    }
+    Ok(catalog)
 }
 
 /// COPY's text format, one field.
@@ -119,19 +226,36 @@ fn unescape(field: &str) -> String {
     out
 }
 
-/// Reads the slot up to `upto` without consuming it and appends what it holds for the table
-/// to the reference. Returns the number of transactions and changes added.
-fn load(source: &mut Client, work: &mut Client, upto: &str) -> Result<(u64, u64)> {
+/// Reads the slot up to `upto` without consuming it and appends what it holds for the
+/// published tables to the reference. Returns the number of transactions and changes added.
+fn load(
+    source: &mut Client,
+    sink: &mut Client,
+    work: &mut Client,
+    upto: &str,
+) -> Result<(u64, u64)> {
     ensure!(
         upto.chars().all(|c| c.is_ascii_hexdigit() || c == '/'),
         "not a position: {upto}"
     );
+    let from: String = work
+        .query_one("SELECT upto_lsn::text FROM verifier_ref.range", &[])?
+        .get(0);
     let mut ord: i64 = work
         .query_one(
             "SELECT coalesce(max(ord), 0) FROM verifier_ref.transactions",
             &[],
         )?
         .get(0);
+    // The plugin prints values as the session that reads the slot is set; these are the
+    // settings the pipeline's replication session has.
+    source
+        .batch_execute(
+            "SET datestyle = 'ISO'; SET intervalstyle = 'postgres'; SET extra_float_digits = 3;
+             SET timezone = 'UTC'; SET bytea_output = 'hex'",
+        )
+        .context("setting how the reference prints values")?;
+    let catalog = catalog(source, sink, &from)?;
     let mut tx = work.transaction()?;
     let reader = source
         .copy_out(&format!(
@@ -140,15 +264,17 @@ fn load(source: &mut Client, work: &mut Client, upto: &str) -> Result<(u64, u64)
         ))
         .context("reading the reference slot")?;
     let mut writer =
-        tx.copy_in("COPY verifier_ref.changes (xid, seq, op, before, after) FROM STDIN")?;
-    // (transaction id, changes of the table so far) of the transaction being read.
+        tx.copy_in("COPY verifier_ref.changes (xid, seq, tbl, op, key, before, after, unchanged, flags) FROM STDIN")?;
+    // (transaction id, changes of published tables so far) of the transaction being read.
     let mut open: Option<(u32, i32)> = None;
     let mut transactions = String::new();
     let (mut count, mut changes) = (0u64, 0u64);
     let mut row = String::new();
     for data in BufReader::new(reader).lines() {
         let data = unescape(&data?);
-        match decoding::line(&data, TABLE).with_context(|| format!("line {data:.200}"))? {
+        // The place the next change of a published table has in its transaction.
+        let at = open.map(|(xid, seq)| (xid, seq + 1));
+        match decoding::line_at(&data, &catalog, at).with_context(|| format!("line {data:.200}"))? {
             Line::Begin(xid) => {
                 ensure!(open.is_none(), "BEGIN {xid} inside a transaction");
                 open = Some((xid, 0));
@@ -156,28 +282,39 @@ fn load(source: &mut Client, work: &mut Client, upto: &str) -> Result<(u64, u64)
             Line::Commit(xid) => {
                 let (began, seq) = open.take().context("COMMIT without BEGIN")?;
                 ensure!(began == xid, "COMMIT {xid} ends transaction {began}");
-                // pgoutput sends nothing for a transaction that did not touch the table.
+                // pgoutput sends nothing for a transaction that touched no published table.
                 if seq > 0 {
                     ord += 1;
                     count += 1;
                     transactions.push_str(&format!("{xid}\t{ord}\n"));
                 }
             }
-            Line::Change { op, before, after } => {
+            Line::Changes(found) => {
                 let (xid, seq) = open.as_mut().context("a change outside a transaction")?;
-                *seq += 1;
-                changes += 1;
-                row.clear();
-                row.push_str(&format!("{xid}\t{seq}\t{op}"));
-                for side in [before, after] {
+                for change in found {
+                    *seq += 1;
+                    changes += 1;
+                    row.clear();
+                    row.push_str(&format!("{xid}\t{seq}\t"));
+                    escape(&change.table, &mut row);
                     row.push('\t');
-                    match side {
-                        Some(value) => escape(&value.to_string(), &mut row),
-                        None => row.push_str("\\N"),
+                    row.push_str(&change.op);
+                    for side in [
+                        change.key,
+                        change.before,
+                        change.after,
+                        change.unchanged,
+                        change.flags,
+                    ] {
+                        row.push('\t');
+                        match side {
+                            Some(value) => escape(&value.to_string(), &mut row),
+                            None => row.push_str("\\N"),
+                        }
                     }
+                    row.push('\n');
+                    writer.write_all(row.as_bytes())?;
                 }
-                row.push('\n');
-                writer.write_all(row.as_bytes())?;
             }
             Line::Other => {}
         }
@@ -279,12 +416,19 @@ mod sink {
     }
 
     pub fn events(from: &str, upto: &str) -> String {
+        // The table of an event is in the schema version it points to; an event that
+        // points to none is not found here and shows as missing.
         format!(
-            "SELECT xid, row_number() OVER (PARTITION BY xid ORDER BY commit_lsn, event_index),
-                    commit_lsn, event->>'op',
-                    nullif(event->'before', 'null'), nullif(event->'after', 'null')
-             FROM public.row_events
-             WHERE event->>'table' = '{TABLE}' AND commit_lsn >= '{from}' AND commit_lsn < '{upto}'"
+            "SELECT e.xid, row_number() OVER (PARTITION BY e.xid ORDER BY e.commit_lsn, e.event_index),
+                    e.commit_lsn, quote_ident(s.schema_name) || '.' || quote_ident(s.table_name),
+                    e.event->>'op', nullif(e.event->'key', 'null'), nullif(e.event->'before', 'null'),
+                    nullif(e.event->'after', 'null'), e.event->'unchanged',
+                    CASE WHEN e.event->>'op' = 'TRUNCATE'
+                         THEN jsonb_build_object('cascade', e.event->'cascade',
+                                                 'restart_identity', e.event->'restart_identity') END
+             FROM public.row_events e
+             JOIN public.row_schemas s ON s.relation_oid = e.relation_oid AND s.version = e.schema_version
+             WHERE e.commit_lsn >= '{from}' AND e.commit_lsn < '{upto}'"
         )
     }
 }
@@ -293,14 +437,18 @@ const COMPARE: &str = "
 CREATE UNLOGGED TABLE verifier_ref.differences AS
 SELECT CASE WHEN s.xid IS NULL THEN 'missing' WHEN r.xid IS NULL THEN 'extra' ELSE 'different' END AS kind,
        coalesce(r.xid, s.xid) AS xid, coalesce(r.seq, s.seq) AS seq,
-       r.op AS reference_op, r.before AS reference_before, r.after AS reference_after,
-       s.op AS sink_op, s.before AS sink_before, s.after AS sink_after
+       concat_ws(' ', r.tbl, r.op, 'key=' || r.key::text, 'before=' || r.before::text,
+                 'after=' || r.after::text, 'unchanged=' || r.unchanged::text, r.flags::text) AS reference,
+       concat_ws(' ', s.tbl, s.op, 'key=' || s.key::text, 'before=' || s.before::text,
+                 'after=' || s.after::text, 'unchanged=' || s.unchanged::text, s.flags::text) AS sink
 FROM verifier_ref.changes r FULL JOIN verifier_ref.sink s ON r.xid = s.xid AND r.seq = s.seq
-WHERE r.xid IS NULL OR s.xid IS NULL OR r.op IS DISTINCT FROM s.op
+WHERE r.xid IS NULL OR s.xid IS NULL OR r.tbl IS DISTINCT FROM s.tbl OR r.op IS DISTINCT FROM s.op
+   OR r.key IS DISTINCT FROM s.key
    -- The plugin leaves the NULL columns out of an old row; a column that is absent there
    -- and NULL in the sink is the same value.
    OR jsonb_strip_nulls(r.before) IS DISTINCT FROM jsonb_strip_nulls(s.before)
-   OR r.after IS DISTINCT FROM s.after;
+   OR r.after IS DISTINCT FROM s.after
+   OR r.unchanged IS DISTINCT FROM s.unchanged OR r.flags IS DISTINCT FROM s.flags;
 -- Among the transactions both have: the place in the order of commits.
 CREATE UNLOGGED TABLE verifier_ref.misordered AS
 SELECT xid, reference_place, sink_place FROM (
@@ -366,7 +514,7 @@ fn compare(
         )?
         .get(0);
     if behind {
-        let (transactions, changes) = load(source, work, &upto)?;
+        let (transactions, changes) = load(source, sink, work, &upto)?;
         info!(transactions, changes, %upto, "reference read");
         advance(source, &upto)?;
     }
@@ -377,8 +525,8 @@ fn compare(
     work.batch_execute(
         "DROP TABLE IF EXISTS verifier_ref.sink, verifier_ref.differences, verifier_ref.misordered;
          CREATE UNLOGGED TABLE verifier_ref.sink (
-           xid bigint NOT NULL, seq integer NOT NULL, commit_lsn pg_lsn NOT NULL, op text NOT NULL,
-           before jsonb, after jsonb)",
+           xid bigint NOT NULL, seq integer NOT NULL, commit_lsn pg_lsn NOT NULL, tbl text NOT NULL,
+           op text NOT NULL, key jsonb, before jsonb, after jsonb, unchanged jsonb, flags jsonb)",
     )?;
     copy(sink, &sink::events(&from, &upto), work, "verifier_ref.sink")?;
     work.batch_execute(COMPARE).context("comparing")?;
@@ -397,8 +545,8 @@ fn compare(
     let mut examples = vec![];
     for row in work.query(
         "SELECT format('%s xid=%s seq=%s reference=%s sink=%s', kind, xid, seq,
-                       coalesce(left(concat_ws(' ', reference_op, reference_before, reference_after), 300), '-'),
-                       coalesce(left(concat_ws(' ', sink_op, sink_before, sink_after), 300), '-'))
+                       coalesce(left(nullif(reference, ''), 300), '-'),
+                       coalesce(left(nullif(sink, ''), 300), '-'))
          FROM (SELECT *, row_number() OVER (PARTITION BY kind ORDER BY xid, seq) AS n
                FROM verifier_ref.differences) d
          WHERE n <= $1 ORDER BY kind, n",

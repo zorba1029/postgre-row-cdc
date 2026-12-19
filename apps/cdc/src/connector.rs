@@ -6,7 +6,7 @@ use sink_postgres::{Claim, PgSink};
 use source_postgres::PgSource;
 use std::sync::Arc;
 use tokio_postgres::Client;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 pub struct PgConnector {
     source_url: String,
@@ -21,6 +21,8 @@ pub struct PgConnector {
     /// opened it, itself only. Any other owner is a pipeline that opened the sink later,
     /// and this one must not take it back (S6).
     claim: Claim,
+    /// What the publication publishes and how many tables it has, as the start check saw it.
+    publication: Option<(String, i64)>,
 }
 
 impl PgConnector {
@@ -33,6 +35,7 @@ impl PgConnector {
             source: None,
             sink: None,
             claim: Claim { owner, from: None },
+            publication: None,
         }
     }
 
@@ -96,6 +99,14 @@ impl Connector for PgConnector {
                 "source and sink are the same database ({id}); the sink must be a different one"
             )));
         }
+        // Without the publication the stream starts and fails at the first change.
+        let Some((publishes, tables)) = source_postgres::publication(source).await? else {
+            return Err(Error::fatal(anyhow!(
+                "the publication {} does not exist on the source; run `cdc setup source`",
+                source_postgres::streaming::PUBLICATION
+            )));
+        };
+        self.publication = Some((publishes, tables));
         // A commit of a superseded sink fails by itself. This is for the pipeline that was
         // superseded while it had nothing to commit and is starting again for another reason.
         // `PgSink::connect` compares once more, in the statement that opens the sink.
@@ -125,6 +136,11 @@ impl Connector for PgConnector {
             // learning it, and must then not be taken for another pipeline's.
             let found = sink_postgres::owner(sink).await?.unwrap_or_default();
             self.claim.from = Some(vec![self.claim.owner.clone(), found]);
+        }
+        if let Some((publishes, tables)) = &self.publication {
+            // A publication without TRUNCATE, or without tables yet, is the operator's choice.
+            info!(publication = %source_postgres::streaming::PUBLICATION, %publishes, tables,
+                "collecting what the publication publishes");
         }
         let sink = PgSink::connect(&self.sink_url, self.probe.clone(), &self.claim).await?;
         // From here on nobody else may have it. The sink is opened even if the source fails.

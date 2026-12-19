@@ -4,8 +4,10 @@
 //! commit of the sink. It gives every row its key `(commit_lsn, index)` and commits only
 //! between two source transactions.
 use anyhow::{ensure, Context, Result};
-use cdc_core::{lsn, Change, Durable, Error, Lsn, RowEvent, Sink};
-use std::{future::Future, time::Duration};
+use cdc_core::{
+    lsn, Change, Durable, Error, Lsn, Old, Op, Relation, RowEvent, Sink, Tuple, TxInfo,
+};
+use std::{future::Future, sync::Arc, time::Duration};
 use tokio::{
     sync::{mpsc, watch},
     time::Instant,
@@ -34,8 +36,9 @@ async fn bounded<T>(what: &str, call: impl Future<Output = Result<T, Error>>) ->
 
 /// The source transaction being received.
 struct Current {
-    xid: u32,
+    tx: TxInfo,
     commit_lsn: Lsn,
+    /// Events handed to the sink so far: the index of the next one.
     rows: u32,
 }
 
@@ -78,12 +81,41 @@ impl<K: Sink> SinkActor<K> {
         Ok(())
     }
 
+    /// Gives the event its key and hands it to the sink.
+    async fn write(
+        &mut self,
+        relation: Arc<Relation>,
+        op: Op,
+        old: Old,
+        new: Option<Tuple>,
+    ) -> Result<()> {
+        let current = self.current.as_mut().context("row outside transaction")?;
+        let event = RowEvent {
+            position: current.commit_lsn,
+            index: current.rows,
+            tx: Some(current.tx),
+            relation,
+            op,
+            old,
+            new,
+        };
+        current.rows += 1;
+        bounded("write", self.sink.write(event)).await?;
+        self.rows += 1;
+        self.since.get_or_insert_with(Instant::now);
+        Ok(())
+    }
+
     async fn handle(&mut self, change: Change, mailbox_empty: bool) -> Result<()> {
         match change {
-            Change::Begin { xid, final_lsn } => {
+            Change::Begin {
+                xid,
+                final_lsn,
+                commit_time,
+            } => {
                 ensure!(self.current.is_none(), "BEGIN inside a transaction");
                 self.current = Some(Current {
-                    xid,
+                    tx: TxInfo { xid, commit_time },
                     commit_lsn: final_lsn,
                     rows: 0,
                 });
@@ -91,23 +123,22 @@ impl<K: Sink> SinkActor<K> {
             Change::Row {
                 relation,
                 op,
-                before,
-                after,
+                old,
+                new,
+            } => self.write(relation, op.into(), old, new).await?,
+            // One event per table, in the order the server named them.
+            Change::Truncate {
+                relations,
+                cascade,
+                restart_identity,
             } => {
-                let current = self.current.as_mut().context("row outside transaction")?;
-                let event = RowEvent {
-                    commit_lsn: current.commit_lsn,
-                    index: current.rows,
-                    xid: current.xid,
-                    relation,
-                    op,
-                    before,
-                    after,
+                let op = Op::Truncate {
+                    cascade,
+                    restart_identity,
                 };
-                current.rows += 1;
-                bounded("write", self.sink.write(event)).await?;
-                self.rows += 1;
-                self.since.get_or_insert_with(Instant::now);
+                for relation in relations {
+                    self.write(relation, op, Old::None, None).await?;
+                }
             }
             Change::Commit {
                 commit_lsn,

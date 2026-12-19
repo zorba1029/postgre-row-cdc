@@ -4,10 +4,13 @@
 use crate::source_url;
 use anyhow::{anyhow, bail, Result};
 use cdc_core::{lsn, Change, SLOT};
-use pgwire_replication::{Lsn, ReplicationClient, ReplicationEvent};
+use pgwire_replication::{Lsn, ReplicationEvent};
 use postgres::Client;
 use sink_postgres::event;
-use source_postgres::{pgoutput::Decoder, streaming::replication_config};
+use source_postgres::{
+    pgoutput::{from_postgres_time, Decoder},
+    streaming::replication_config,
+};
 use tracing::info;
 
 /// Prints the replication stream. With `once`, stops when the server reports that it has
@@ -26,13 +29,20 @@ pub fn run(db: &mut Client, once: bool) -> Result<()> {
         .enable_all()
         .build()?
         .block_on(async {
-            let mut client = ReplicationClient::connect(config).await?;
-            client.wait_started().await?;
+            let mut client = source_postgres::streaming::open(config).await?;
             let mut decoder = Decoder::default();
             while let Some(received) = client.recv().await? {
                 match received {
-                    ReplicationEvent::Begin { xid, final_lsn, .. } => {
-                        decoder.begin(xid, final_lsn.as_u64())?;
+                    ReplicationEvent::Begin {
+                        xid,
+                        final_lsn,
+                        commit_time_micros,
+                    } => {
+                        decoder.begin(
+                            xid,
+                            final_lsn.as_u64(),
+                            from_postgres_time(commit_time_micros),
+                        )?;
                         info!(xid, final_lsn = %final_lsn, "BEGIN");
                     }
                     ReplicationEvent::Commit {
@@ -47,20 +57,32 @@ pub fn run(db: &mut Client, once: bool) -> Result<()> {
                         Some(Change::Row {
                             relation,
                             op,
-                            before,
-                            after,
+                            old,
+                            new,
                         }) => {
-                            let event =
-                                event::to_json(&relation, op, before.as_ref(), after.as_ref())?;
+                            let event = event::to_json(&relation, op.into(), &old, new.as_ref())?;
                             info!(
                                 op = %event["op"].as_str().unwrap_or("?"),
+                                table = %format_args!("{}.{}", relation.schema, relation.name),
                                 wal = %wal_start,
+                                key = %event["key"],
                                 before = %event["before"],
                                 after = %event["after"],
                                 "event"
                             );
                         }
-                        None => info!(bytes = data.len(), "RELATION"),
+                        Some(Change::Truncate {
+                            relations,
+                            cascade,
+                            restart_identity,
+                        }) => {
+                            let tables: Vec<String> = relations
+                                .iter()
+                                .map(|r| format!("{}.{}", r.schema, r.name))
+                                .collect();
+                            info!(tables = %tables.join(","), cascade, restart_identity, "TRUNCATE");
+                        }
+                        None => info!(bytes = data.len(), "RELATION, TYPE or ORIGIN"),
                         Some(other) => bail!("unexpected {other:?}"),
                     },
                     ReplicationEvent::KeepAlive {
@@ -74,7 +96,7 @@ pub fn run(db: &mut Client, once: bool) -> Result<()> {
                         }
                     }
                     ReplicationEvent::Message { prefix, .. } => {
-                        bail!("unexpected logical message {prefix}")
+                        info!(%prefix, "logical message (the pipeline drops it)");
                     }
                     ReplicationEvent::StoppedAt { .. } => break,
                 }

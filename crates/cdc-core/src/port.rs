@@ -1,7 +1,7 @@
 //! The interfaces between the pipeline and the outside: where changes come from, where
 //! events go, and how both are opened again after a failure. The pipeline (`cdc-engine`)
 //! depends on these only; `cdc-testkit` implements them without a database.
-use crate::{Change, Error, Lsn, Op, Relation, Tuple};
+use crate::{Change, Error, Lsn, Old, Op, Relation, Tuple, TxInfo};
 use std::{fmt, future::Future, sync::Arc, time::Duration};
 
 /// What the sink has made durable. Every change at or before `lsn` is stored.
@@ -12,18 +12,21 @@ pub struct Durable {
     pub with_events: bool,
 }
 
-/// One row change with its key. `(commit_lsn, index)` is the same every time the source
-/// sends the transaction again, so a sink can recognise a repeated event.
+/// One event with its key. `(position, index)` is the same every time the source sends the
+/// transaction again, so a sink can recognise a repeated event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowEvent {
-    pub commit_lsn: Lsn,
-    /// Position of the row inside its transaction, from 0.
+    /// Of an event from the stream: the LSN of its transaction's commit record.
+    pub position: Lsn,
+    /// Place of the event inside its transaction, from 0.
     pub index: u32,
-    pub xid: u32,
+    /// The source transaction. Every event from the stream has one; `None` is for rows that
+    /// were not read from the stream.
+    pub tx: Option<TxInfo>,
     pub relation: Arc<Relation>,
     pub op: Op,
-    pub before: Option<Tuple>,
-    pub after: Option<Tuple>,
+    pub old: Old,
+    pub new: Option<Tuple>,
 }
 
 #[derive(Debug, PartialEq, Eq)]

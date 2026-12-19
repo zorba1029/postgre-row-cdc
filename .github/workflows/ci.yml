@@ -65,3 +65,11 @@ jobs:
           rustup default stable
       - name: Faults
         run: make faults
+      # The logs of the pipeline, the load and the comparisons; nothing but generated data.
+      - name: Keep the logs of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: faults-logs
+          path: target/faults-logs
+          retention-days: 7
