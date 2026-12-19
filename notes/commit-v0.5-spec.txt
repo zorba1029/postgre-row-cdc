@@ -1,0 +1,18 @@
+Add the v0.5 spec draft: event model, types, schema versions, DDL
+
+Step 1 of Phase 5 (notes/pg-row-dev-plan-spec.md), not yet agreed.
+
+- notes/v0.5-spec.md replaces the draft of 2026-12-18: typed values in the
+  internal model, old tuples as none/key/full, TRUNCATE, schema versions
+  recorded by the sink, what a schema change shows in the stream, the
+  verifier and the load generator on several tables, fewer round trips per
+  sink transaction, PostgreSQL versions. Thirteen decisions are proposed.
+- Server behaviour was checked in a throw-away container first (key flags
+  per replica identity, Type messages, the Relation sent after a restart,
+  TRUNCATE, session options on a replication connection, and that a streamed
+  transaction is sent again from its start after a reconnect).
+- One independent review is worked in (section 10).
+- The phase plan: streaming of transactions in progress is proposed for
+  Phase 9; the cost of a round trip moves from Phase 8 to Step 6 here.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
