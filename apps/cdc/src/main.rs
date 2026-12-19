@@ -1,41 +1,78 @@
 mod connector;
-mod polling;
 mod tap;
 
-use anyhow::ensure;
-use anyhow::{bail, Context, Result};
-use cdc_core::{NoProbe, Point, Probe};
+use anyhow::{bail, ensure, Context, Result};
+use cdc_core::{NoProbe, Point, Probe, SLOT};
 use cdc_engine::supervisor;
 use cdc_telemetry as logging;
-use postgres::{Client, NoTls};
+use postgres::{config::Host, Client, NoTls};
 use std::sync::Arc;
 use std::{
     env,
     process::ExitCode,
     time::{SystemTime, UNIX_EPOCH},
 };
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
-const USAGE: &str = "cdc setup | inspect
+const USAGE: &str = "cdc setup             both of the following
+cdc setup source      create the table, publication, slot and the two roles on the source
+cdc setup sink        create the tables on the sink and initialise it for the source
+cdc inspect           print the events stored in the sink
 cdc tap [--once]      print the replication stream, store nothing
-cdc [--mode polling|streaming] [--once] [--crash-at before-sink|mid-sink|after-sink|after-feedback]";
+cdc [--once] [--crash-at before-sink|mid-sink|after-sink|after-feedback]
 
-pub fn database_url() -> String {
-    env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgresql://postgres:local_only@127.0.0.1:55432/row_lab".into())
+  CDC_SOURCE_URL        the database changes are read from, as a role that may replicate
+                        and nothing else (`setup source` creates cdc_replicator)
+  CDC_SINK_URL          the database events and the checkpoint are stored in
+  CDC_SOURCE_ADMIN_URL  used by `setup source` only: creates objects and roles on the source
+  CDC_REPLICATOR_PASSWORD, CDC_VERIFIER_PASSWORD
+                        used by `setup source` only, for a role it creates
+Without them the lab databases of compose.yaml and the lab password are used.";
+
+const LAB_SOURCE: &str = "postgresql://cdc_replicator:local_only@127.0.0.1:55432/row_lab";
+const LAB_SOURCE_ADMIN: &str = "postgresql://postgres:local_only@127.0.0.1:55432/row_lab";
+const LAB_PASSWORD: &str = "local_only";
+/// The roles `setup source` creates: the pipeline's, and the verifier's, which may also read
+/// the published table. Neither may write anything.
+const REPLICATOR: (&str, &str) = ("cdc_replicator", "CDC_REPLICATOR_PASSWORD");
+const VERIFIER: (&str, &str) = ("cdc_verifier", "CDC_VERIFIER_PASSWORD");
+const LAB_SINK: &str = "postgresql://postgres:local_only@127.0.0.1:55436/row_sink";
+
+/// Where changes are read from.
+pub fn source_url() -> String {
+    env::var("CDC_SOURCE_URL").unwrap_or_else(|_| LAB_SOURCE.into())
 }
 
-fn connect() -> Result<Client, postgres::Error> {
-    Client::connect(&database_url(), NoTls)
+/// Where events and the checkpoint are stored.
+fn sink_url() -> String {
+    env::var("CDC_SINK_URL").unwrap_or_else(|_| LAB_SINK.into())
 }
 
-/// One consumer per slot: every mode shares the slot and the sink tables.
-/// The lock lives as long as this connection.
-fn lock(db: &mut Client) -> Result<()> {
+/// The connection `setup source` creates the source's objects with.
+fn source_admin_url() -> String {
+    env::var("CDC_SOURCE_ADMIN_URL").unwrap_or_else(|_| LAB_SOURCE_ADMIN.into())
+}
+
+fn connect(url: &str, what: &str) -> Result<Client> {
+    Client::connect(url, NoTls).with_context(|| format!("connecting to the {what}"))
+}
+
+/// Host, port and database a URL points at.
+fn target(url: &str) -> Result<(Vec<Host>, Vec<u16>, Option<String>)> {
+    let config: postgres::Config = url.parse().context("invalid connection URL")?;
+    Ok((
+        config.get_hosts().to_vec(),
+        config.get_ports().to_vec(),
+        config.get_dbname().map(String::from),
+    ))
+}
+
+/// The pipeline exists to take changes out of the source. Storing them in the database
+/// they came from would put the write load, and a feedback loop through the WAL, back on it.
+fn ensure_separate(source: &str, sink: &str) -> Result<()> {
     ensure!(
-        db.query_one("SELECT pg_try_advisory_lock(7042219)", &[])?
-            .get::<_, bool>(0),
-        "consumer already running"
+        target(source)? != target(sink)?,
+        "CDC_SOURCE_URL and CDC_SINK_URL point at the same database; the sink must be a different one"
     );
     Ok(())
 }
@@ -56,7 +93,6 @@ async fn stop_requested() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-/// The streaming pipeline. Its connector holds the advisory lock on its own connection.
 /// `--crash-at`: ends the process with code 86 at one point, to test replay.
 struct CrashProbe(Point);
 
@@ -78,7 +114,11 @@ fn stream(once: bool, crash_at: Option<Point>) -> Result<()> {
         Some(point) => Arc::new(CrashProbe(point)),
         None => Arc::new(NoProbe),
     };
-    let mut connector = connector::PgConnector::new(database_url(), probe);
+    let (source, sink) = (source_url(), sink_url());
+    ensure_separate(&source, &sink)?;
+    // One name per process: start time and process id.
+    let owner = format!("{seed:x}-{}", std::process::id());
+    let mut connector = connector::PgConnector::new(source, sink, probe, owner);
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -90,20 +130,103 @@ fn stream(once: bool, crash_at: Option<Point>) -> Result<()> {
         ))
 }
 
-fn setup(db: &mut Client) -> Result<()> {
-    db.batch_execute(include_str!("../../../sql/source.sql"))?;
-    db.batch_execute(include_str!("../../../sql/sink.sql"))?;
-    if db
-        .query_opt(
-            "SELECT 1 FROM pg_replication_slots WHERE slot_name='row_lab_slot'",
-            &[],
+/// A role that may log in and replicate. One that exists is left as it is.
+fn role(db: &mut Client, (name, variable): (&str, &str)) -> Result<()> {
+    let exists = db
+        .query_opt("SELECT 1 FROM pg_roles WHERE rolname=$1", &[&name])?
+        .is_some();
+    if exists {
+        info!(role = %name, "the role exists; left unchanged");
+        return Ok(());
+    }
+    let password = env::var(variable).unwrap_or_else(|_| LAB_PASSWORD.into());
+    // CREATE ROLE takes no parameters; the server quotes the values.
+    let create: String = db
+        .query_one(
+            "SELECT format('CREATE ROLE %I LOGIN REPLICATION PASSWORD %L', $1::text, $2::text)",
+            &[&name, &password],
         )?
-        .is_none()
-    {
+        .get(0);
+    db.batch_execute(&create)?;
+    info!(role = %name, "role created: may log in and replicate");
+    Ok(())
+}
+
+/// Everything that is created on the source, with the administrator's connection. The
+/// pipeline itself never creates or changes anything there.
+fn setup_source() -> Result<()> {
+    let mut db = connect(&source_admin_url(), "source")?;
+    db.batch_execute(include_str!("../../../sql/source.sql"))?;
+    role(&mut db, REPLICATOR)?;
+    role(&mut db, VERIFIER)?;
+    // The verifier compares the table with what the sink holds; the pipeline reads no table.
+    db.batch_execute(&format!("GRANT SELECT ON public.orders TO {}", VERIFIER.0))?;
+    let existed = db
+        .query_opt(
+            "SELECT 1 FROM pg_replication_slots WHERE slot_name=$1",
+            &[&SLOT],
+        )?
+        .is_some();
+    if existed {
+        // Whatever an earlier sink held of this slot is not in a sink initialised now.
+        warn!(slot = %SLOT, "the slot exists; left unchanged");
+    } else {
         db.query_one(
-            "SELECT slot_name FROM pg_create_logical_replication_slot('row_lab_slot','pgoutput')",
-            &[],
+            "SELECT slot_name FROM pg_create_logical_replication_slot($1,'pgoutput')",
+            &[&SLOT],
         )?;
+        info!(slot = %SLOT, "slot created");
+    }
+    // The verifier's reference slot is dropped when its comparison ends. One that is left
+    // (the verifier was killed) is read by nobody and keeps the source's WAL for ever.
+    for row in db.query(
+        "SELECT slot_name::text, pg_size_pretty(pg_current_wal_lsn() - restart_lsn)
+         FROM pg_replication_slots WHERE slot_name LIKE 'verifier\\_%' AND NOT active",
+        &[],
+    )? {
+        let (slot, kept): (String, Option<String>) = (row.get(0), row.get(1));
+        warn!(%slot, wal_kept = %kept.unwrap_or_default(),
+            "a slot of the verifier is left on the source and holds back its WAL; \
+             `verifier reference stop` drops it");
+    }
+    Ok(())
+}
+
+/// Creates the sink's tables and records which source and which position it starts with.
+/// It reads the source with the pipeline's own connection: what the pipeline may not see,
+/// `setup sink` does not need.
+fn setup_sink() -> Result<()> {
+    let (source, sink) = (source_url(), sink_url());
+    ensure_separate(&source, &sink)?;
+    let mut db = connect(&source, "source")?;
+    // What the sink is initialised with: the source it belongs to and the slot's position.
+    let home = db.query_opt(
+        "SELECT (SELECT system_identifier::text FROM pg_control_system()),
+                current_database()::text,
+                (SELECT timeline_id FROM pg_control_checkpoint()),
+                confirmed_flush_lsn::text
+         FROM pg_replication_slots WHERE slot_name=$1",
+        &[&SLOT],
+    )?;
+    let home = home.context("the slot does not exist on the source; run `cdc setup source`")?;
+    let (system, database, timeline): (String, String, i32) =
+        (home.get(0), home.get(1), home.get(2));
+    let position: Option<String> = home.get(3);
+    let position = position.context("the slot has no confirmed position")?;
+
+    let mut db = connect(&sink, "sink")?;
+    db.batch_execute(include_str!("../../../sql/sink.sql"))?;
+    // An initialised sink is left as it is, whatever it says: only the start check decides
+    // whether it fits this source.
+    let initialised = db.execute(
+        "INSERT INTO public.row_checkpoint(slot_name,system_identifier,database,timeline,generation,end_lsn)
+         VALUES ($1,$2,$3,$4,0,$5::text::pg_lsn) ON CONFLICT (slot_name) DO NOTHING",
+        &[&SLOT, &system, &database, &timeline, &position],
+    )? == 1;
+    if initialised {
+        info!(source = %format_args!("{system}/{database}"), %position, "sink initialised");
+    } else {
+        info!("the sink was initialised before; left unchanged");
     }
     Ok(())
 }
@@ -126,14 +249,12 @@ fn inspect(db: &mut Client) -> Result<()> {
 
 #[derive(Debug, PartialEq)]
 struct Options {
-    streaming: bool,
     once: bool,
     crash_at: Option<Point>,
 }
 
 fn parse(args: &[String]) -> Result<Options> {
     let mut options = Options {
-        streaming: true,
         once: false,
         crash_at: None,
     };
@@ -141,13 +262,6 @@ fn parse(args: &[String]) -> Result<Options> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--once" => options.once = true,
-            "--mode" => {
-                options.streaming = match args.next().map(String::as_str) {
-                    Some("polling") => false,
-                    Some("streaming") => true,
-                    _ => bail!("--mode takes polling | streaming"),
-                }
-            }
             "--crash-at" => {
                 let point = args.next().context(USAGE)?;
                 options.crash_at = Some(
@@ -156,16 +270,21 @@ fn parse(args: &[String]) -> Result<Options> {
                         .map_err(|e: String| anyhow::anyhow!("--crash-at takes {e}"))?,
                 )
             }
-            // v0.1 spelling, still used by smoke.sh
-            "--crash-after-sink" => options.crash_at = Some(Point::AfterSink),
             _ => bail!(USAGE),
         }
     }
     Ok(options)
 }
 
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum Part {
+    Both,
+    Source,
+    Sink,
+}
+
 enum Command {
-    Setup,
+    Setup(Part),
     Inspect,
     Tap { once: bool },
     Run(Options),
@@ -173,7 +292,12 @@ enum Command {
 
 fn command(args: &[String]) -> Result<Command> {
     Ok(match args {
-        [cmd] if cmd == "setup" => Command::Setup,
+        [cmd] if cmd == "setup" => Command::Setup(Part::Both),
+        [cmd, part] if cmd == "setup" => Command::Setup(match part.as_str() {
+            "source" => Part::Source,
+            "sink" => Part::Sink,
+            _ => bail!(USAGE),
+        }),
         [cmd] if cmd == "inspect" => Command::Inspect,
         [cmd, rest @ ..] if cmd == "tap" => Command::Tap {
             once: match rest {
@@ -188,23 +312,20 @@ fn command(args: &[String]) -> Result<Command> {
 
 fn execute(command: Command) -> Result<()> {
     match command {
-        Command::Setup => {
-            setup(&mut connect()?)?;
-            info!("setup done: schema, publication and replication slot exist");
+        Command::Setup(part) => {
+            if part != Part::Sink {
+                setup_source()?;
+                info!("setup done on the source: table, publication, slot, roles");
+            }
+            if part != Part::Source {
+                setup_sink()?;
+                info!("setup done on the sink: tables and checkpoint");
+            }
             Ok(())
         }
-        Command::Inspect => inspect(&mut connect()?),
-        Command::Tap { once } => {
-            let mut db = connect()?;
-            lock(&mut db)?;
-            tap::run(&mut db, once)
-        }
-        Command::Run(options) if options.streaming => stream(options.once, options.crash_at),
-        Command::Run(options) => {
-            let mut db = connect()?;
-            lock(&mut db)?;
-            polling::run(&mut db, options.once, options.crash_at)
-        }
+        Command::Inspect => inspect(&mut connect(&sink_url(), "sink")?),
+        Command::Tap { once } => tap::run(&mut connect(&source_url(), "source")?, once),
+        Command::Run(options) => stream(options.once, options.crash_at),
     }
 }
 
@@ -237,34 +358,57 @@ mod tests {
     }
 
     #[test]
+    fn setup_takes_one_side_or_both() {
+        let part = |s: &str| match command(&args(s)) {
+            Ok(Command::Setup(part)) => Some(part),
+            _ => None,
+        };
+        assert_eq!(part("setup"), Some(Part::Both));
+        assert_eq!(part("setup source"), Some(Part::Source));
+        assert_eq!(part("setup sink"), Some(Part::Sink));
+        assert_eq!(part("setup both"), None);
+        assert_eq!(part("setup source sink"), None);
+    }
+
+    #[test]
     fn parses_flags() {
         assert_eq!(
             parse(&args("")).unwrap(),
             Options {
-                streaming: true,
                 once: false,
                 crash_at: None
             }
         );
         assert_eq!(
-            parse(&args("--mode polling --once --crash-at mid-sink")).unwrap(),
+            parse(&args("--once --crash-at mid-sink")).unwrap(),
             Options {
-                streaming: false,
                 once: true,
                 crash_at: Some(Point::MidSink)
             }
         );
-        assert_eq!(
-            parse(&args("--once --crash-after-sink")).unwrap().crash_at,
-            Some(Point::AfterSink)
-        );
+    }
+
+    #[test]
+    fn source_and_sink_must_differ() {
+        let lab = "postgresql://postgres:local_only@127.0.0.1:55432/row_lab";
+        assert!(ensure_separate(LAB_SOURCE, LAB_SINK).is_ok());
+        assert!(ensure_separate(lab, lab).is_err());
+        // Another user of the same database is still the same database.
+        assert!(ensure_separate(lab, "postgresql://other:x@127.0.0.1:55432/row_lab").is_err());
+        // Another database of the same server is allowed.
+        assert!(ensure_separate(
+            lab,
+            "postgresql://postgres:local_only@127.0.0.1:55432/row_sink"
+        )
+        .is_ok());
+        assert!(ensure_separate("not a url", lab).is_err());
     }
 
     #[test]
     fn rejects_unknown_arguments() {
         for bad in [
-            "--mode",
-            "--mode kafka",
+            "--mode polling",
+            "--crash-after-sink",
             "--crash-at",
             "--crash-at later",
             "--fast",

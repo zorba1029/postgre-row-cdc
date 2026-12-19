@@ -1,7 +1,7 @@
 //! The state that outlives a run of the pipeline: the server's script and confirmed
 //! position, what the sink has stored, and the record of what happened.
 use crate::{Rng, Script};
-use cdc_core::{Lsn, RowEvent};
+use cdc_core::{Lsn, RowEvent, SourceId};
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex, MutexGuard},
@@ -16,8 +16,8 @@ pub enum SinkMode {
     /// like the PostgreSQL sink. What was not committed is gone after a failure.
     Transactional,
     /// Events are appended and cannot be taken back, like a log. After a failure any front
-    /// part of what was written may have been kept. The sink records no position: a run
-    /// starts where the slot is.
+    /// part of what was written may have been kept. The position is recorded after the
+    /// events, in a step of its own that can fail or be cut off by a crash.
     Append,
 }
 
@@ -44,6 +44,67 @@ pub struct Faults {
     /// The server sends a keepalive in the middle of a transaction, with a position that
     /// may be past the end of that transaction.
     pub keepalive_in_transaction: u32,
+    /// After a life ended, the server keeps the slot marked as in use for up to this many
+    /// seconds (virtual time) of the next life: it has not yet noticed that the connection
+    /// is gone.
+    pub slot_busy: u32,
+    /// One in this many commits of a superseded sink fails in a way that looks transient:
+    /// the store cannot tell yet why it failed. The connector then knows before it opens
+    /// the sink again. Seen on Kafka (notes/kafka-contract-report.md).
+    pub superseded_unclear: u32,
+    /// A write to the sink never returns: the connection is open, the sink says nothing.
+    pub write_hangs: u32,
+    /// A commit never returns. Nothing was stored, or everything was, or it is stored
+    /// later, after the pipeline has given the call up (S2).
+    pub commit_hangs: u32,
+    /// The source stops sending for good, keepalives included, without an error.
+    pub source_silent: u32,
+    /// Opening the sink succeeded but the answer was lost: the connector does not know
+    /// that the sink is its own now.
+    pub open_unconfirmed: u32,
+    /// Reading the start state or opening a connection never returns.
+    pub connect_hangs: u32,
+}
+
+/// Something that happens outside the process and that the next start must refuse to run
+/// with, because changes were lost or would be stored in the wrong place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Disaster {
+    /// The server removed WAL the slot still needed.
+    SlotLost,
+    /// The sink was lost and replaced by an empty one.
+    SinkReplaced,
+    /// The connection settings now lead to another source.
+    OtherSource,
+    /// A standby was promoted, or the source was restored to a point in time.
+    Promoted,
+    /// The source was taken back to an earlier state, slot included.
+    Rewound,
+    /// Another pipeline reads the slot.
+    SlotTaken,
+}
+
+impl Disaster {
+    pub const ALL: [Self; 6] = [
+        Self::SlotLost,
+        Self::SinkReplaced,
+        Self::OtherSource,
+        Self::Promoted,
+        Self::Rewound,
+        Self::SlotTaken,
+    ];
+
+    /// Words of the error the pipeline must end with.
+    pub fn refusal(self) -> &'static str {
+        match self {
+            Self::SlotLost => "replication slot",
+            Self::SinkReplaced => "not initialised",
+            Self::OtherSource => "a different source",
+            Self::Promoted => "is on timeline",
+            Self::Rewound => "beyond the end of the source's WAL",
+            Self::SlotTaken => "in use by another connection",
+        }
+    }
 }
 
 /// What happened, in order. Two runs of one seed leave the same record.
@@ -51,19 +112,67 @@ pub struct Faults {
 pub enum Record {
     Inspected,
     ConnectFailed,
-    Opened { start: Lsn, from: Lsn },
+    Opened {
+        start: Lsn,
+        from: Lsn,
+    },
     SourceLost,
-    Reported { lsn: Lsn, with_events: bool },
-    Confirmed { lsn: Lsn },
-    SourceClosed { lsn: Lsn },
+    Reported {
+        lsn: Lsn,
+        with_events: bool,
+    },
+    Confirmed {
+        lsn: Lsn,
+    },
+    SourceClosed {
+        lsn: Lsn,
+    },
     WriteFailed,
-    Committed { position: Lsn, events: usize },
-    CommitFailed { stored: bool },
-    Discarded { events: usize, kept: usize },
-    SinkLost { events: usize, kept: usize },
-    Crashed { call: u64 },
-    StopRequested { call: u64 },
-    SlotLost { call: u64 },
+    Committed {
+        position: Lsn,
+        events: usize,
+    },
+    CommitFailed {
+        stored: bool,
+    },
+    Discarded {
+        events: usize,
+        kept: usize,
+    },
+    SinkLost {
+        events: usize,
+        kept: usize,
+    },
+    Crashed {
+        call: u64,
+    },
+    StopRequested {
+        call: u64,
+    },
+    Struck {
+        disaster: Disaster,
+    },
+    /// Another pipeline opened the sink.
+    RivalOpened {
+        call: u64,
+    },
+    /// A commit of a sink that is no longer the newest was turned down.
+    Superseded,
+    /// A call of the sink that never returns.
+    SinkHung {
+        commit: bool,
+    },
+    /// A commit the pipeline had given up was stored after all, or lost for good.
+    LateCommit {
+        position: Lsn,
+        events: usize,
+        stored: bool,
+    },
+    SourceSilent,
+    ConnectHung,
+    /// The sink was opened and the answer was lost.
+    OpenUnconfirmed,
+    SlotBusy,
 }
 
 pub struct State {
@@ -71,14 +180,34 @@ pub struct State {
     pub mode: SinkMode,
     pub rng: Rng,
     pub faults: Faults,
+    /// The source the process is connected to, and its timeline.
+    pub source: SourceId,
+    pub timeline: u32,
     /// The slot's confirmed position. Never moves back.
     pub confirmed: Lsn,
     pub slot_lost: bool,
+    /// How long into this life the slot still shows the connection of the previous one,
+    slot_busy: Duration,
+    /// counted from the first look at the slot in this life.
+    slot_busy_from: Option<tokio::time::Instant>,
+    /// What struck from outside, once it has.
+    pub struck: Option<Disaster>,
+    /// The source and timeline the sink was set up for; `None`: not initialised.
+    pub sink_home: Option<(SourceId, u32)>,
+    /// Number of the newest sink that was opened. Only that one may commit.
+    pub generation: u64,
+    /// The name of the pipeline that opened the sink last; 0: none has.
+    pub holder: u64,
+    /// The name of the running process, and the last name given out.
+    pub me: u64,
+    names: u64,
+    /// A commit that hangs and may still be stored.
+    late: Option<Late>,
     /// What the sink holds, in the order it was stored.
     pub store: Vec<RowEvent>,
     keys: HashSet<(Lsn, u32)>,
-    /// Position recorded by a transactional sink.
-    pub checkpoint: Option<Lsn>,
+    /// Position the sink recorded. Starts where the slot was when the sink was set up.
+    pub checkpoint: Lsn,
     /// Highest position a successful `commit` covered.
     pub durable: Lsn,
     /// Row changes the source sent in this run that the sink has not been given yet.
@@ -86,6 +215,12 @@ pub struct State {
     pub max_in_flight: usize,
     /// Reports of a position the sink had not made durable: `(reported, durable)`.
     pub reports_ahead: Vec<(Lsn, Lsn)>,
+    /// This process has opened the sink in its current life,
+    holds_sink: bool,
+    /// and another pipeline opened the sink after that.
+    superseded: bool,
+    /// Times this pipeline opened the sink again after that.
+    pub taken_back: u32,
     pub record: Vec<Record>,
     /// Calls into the source, the sink and the connector since `arm`.
     calls: u64,
@@ -93,6 +228,12 @@ pub struct State {
     /// The process has stopped: no call returns any more.
     pub crashed: bool,
     pub stop_requested: bool,
+}
+
+struct Late {
+    events: Vec<RowEvent>,
+    position: Lsn,
+    generation: u64,
 }
 
 /// What happens to the process during one life, counted in calls so that it can land
@@ -103,8 +244,10 @@ pub struct Plan {
     pub crash_at: Option<u64>,
     /// A stop is requested at this call (Ctrl+C).
     pub stop_at: Option<u64>,
-    /// The server invalidates the slot at this call.
-    pub lose_slot_at: Option<u64>,
+    /// At this call something happens that the next start must refuse to run with.
+    pub disaster_at: Option<(u64, Disaster)>,
+    /// At this call another pipeline opens the sink.
+    pub rival_at: Option<u64>,
 }
 
 impl State {
@@ -125,12 +268,97 @@ impl State {
         }
     }
 
+    /// Records the position. The events it covers have been stored before.
     pub(crate) fn committed(&mut self, position: Lsn, events: usize) {
-        if self.mode == SinkMode::Transactional {
-            self.checkpoint = Some(self.checkpoint.map_or(position, |c| c.max(position)));
-        }
+        self.checkpoint = self.checkpoint.max(position);
         self.durable = self.durable.max(position);
         self.record.push(Record::Committed { position, events });
+    }
+
+    /// A sink is opened by the running process: it gets the next generation.
+    pub(crate) fn sink_opened(&mut self) -> u64 {
+        // What an earlier sink still had under way is decided before the new one exists:
+        // afterwards nothing of it may be stored (S6).
+        self.land(true);
+        if self.superseded {
+            self.taken_back += 1;
+        }
+        self.holds_sink = true;
+        self.holder = self.me;
+        self.generation += 1;
+        self.generation
+    }
+
+    /// A commit hangs; what it carries may be stored later.
+    pub(crate) fn hang_late(&mut self, events: Vec<RowEvent>, position: Lsn, generation: u64) {
+        self.land(true);
+        self.late = Some(Late {
+            events,
+            position,
+            generation,
+        });
+    }
+
+    /// Lets the commit that hangs finish, or with `now` unset only sometimes.
+    fn land(&mut self, now: bool) {
+        if self.late.is_none() || !(now || self.rng.one_in(4)) {
+            return;
+        }
+        let Some(late) = self.late.take() else { return };
+        // Stored unless the sink was replaced or opened again meanwhile, or the server gave
+        // the call up as well.
+        let stored =
+            self.sink_home.is_some() && self.generation == late.generation && !self.rng.one_in(3);
+        let events = late.events.len();
+        if stored {
+            self.keep(late.events);
+            self.committed(late.position, events);
+        } else if self.mode == SinkMode::Append && self.sink_home.is_some() {
+            // A log keeps any front part of what was written.
+            let kept = self.rng.between(0, events as u64) as usize;
+            self.keep(late.events.into_iter().take(kept));
+        }
+        self.record.push(Record::LateCommit {
+            position: late.position,
+            events,
+            stored,
+        });
+    }
+
+    /// Whether a connection still reads the slot, as the next look at it shows.
+    pub(crate) fn slot_in_use(&mut self) -> bool {
+        if self.struck == Some(Disaster::SlotTaken) {
+            return true;
+        }
+        let from = *self
+            .slot_busy_from
+            .get_or_insert_with(tokio::time::Instant::now);
+        if from.elapsed() < self.slot_busy {
+            self.record.push(Record::SlotBusy);
+            return true;
+        }
+        false
+    }
+
+    fn strike(&mut self, disaster: Disaster) {
+        if self.struck.is_some() {
+            return;
+        }
+        self.struck = Some(disaster);
+        self.record.push(Record::Struck { disaster });
+        match disaster {
+            Disaster::SlotLost => self.slot_lost = true,
+            Disaster::SinkReplaced => {
+                self.store.clear();
+                self.keys.clear();
+                self.sink_home = None;
+                self.checkpoint = 0;
+            }
+            Disaster::OtherSource => self.source = SourceId::new("another-system", "lab"),
+            Disaster::Promoted => self.timeline += 1,
+            // What the server reports from now on is derived where it is read.
+            Disaster::Rewound | Disaster::SlotTaken => {}
+        }
     }
 }
 
@@ -141,22 +369,38 @@ pub struct World(Arc<Mutex<State>>, Arc<Notify>);
 impl World {
     /// `seed` drives the faults and delays; the script has its own seed.
     pub fn new(script: Script, mode: SinkMode, seed: u64) -> Self {
+        // As after `cdc setup`: the slot exists and the sink was initialised at its position.
         let confirmed = script.origin;
+        let source = SourceId::new("system", "lab");
         Self(
             Arc::new(Mutex::new(State {
                 script,
                 mode,
                 rng: Rng::new(seed),
                 faults: Faults::default(),
+                source: source.clone(),
+                timeline: 1,
                 confirmed,
                 slot_lost: false,
+                slot_busy: Duration::ZERO,
+                slot_busy_from: None,
+                struck: None,
+                sink_home: Some((source, 1)),
+                generation: 0,
+                holder: 0,
+                me: 0,
+                names: 0,
+                late: None,
                 store: vec![],
                 keys: HashSet::new(),
-                checkpoint: None,
-                durable: 0,
+                checkpoint: confirmed,
+                durable: confirmed,
                 in_flight: 0,
                 max_in_flight: 0,
                 reports_ahead: vec![],
+                holds_sink: false,
+                superseded: false,
+                taken_back: 0,
                 record: vec![],
                 calls: 0,
                 plan: Plan::default(),
@@ -191,6 +435,25 @@ impl World {
         state.plan = plan;
         state.crashed = false;
         state.stop_requested = false;
+        // A new process has a new name and holds nothing, so nothing can be taken from it
+        // or back by it.
+        state.names += 1;
+        state.me = state.names;
+        state.holds_sink = false;
+        state.superseded = false;
+        // The connection of the previous life may still be known to the server.
+        let busy = state.faults.slot_busy;
+        state.slot_busy = if busy > 0 {
+            Duration::from_millis(state.rng.between(0, 1000 * u64::from(busy)))
+        } else {
+            Duration::ZERO
+        };
+        state.slot_busy_from = None;
+    }
+
+    /// Lets `disaster` happen now, unless one already has.
+    pub fn strike(&self, disaster: Disaster) {
+        self.state().strike(disaster);
     }
 
     /// Completes when the process has died.
@@ -220,9 +483,19 @@ impl World {
             let mut state = self.state();
             state.calls += 1;
             let call = state.calls;
-            if state.plan.lose_slot_at == Some(call) {
-                state.slot_lost = true;
-                state.record.push(Record::SlotLost { call });
+            if let Some((at, disaster)) = state.plan.disaster_at {
+                if at == call {
+                    state.strike(disaster);
+                }
+            }
+            state.land(false);
+            if state.plan.rival_at == Some(call) {
+                state.land(true);
+                state.names += 1;
+                state.holder = state.names;
+                state.generation += 1;
+                state.superseded = state.holds_sink;
+                state.record.push(Record::RivalOpened { call });
             }
             if state.plan.stop_at == Some(call) {
                 state.stop_requested = true;
@@ -242,13 +515,17 @@ impl World {
 
     /// A slow call of the sink.
     pub(crate) async fn stall(&self) {
-        let stalls = {
+        // Longer than a healthy source may be silent, shorter than a call may take.
+        let stall = {
             let mut state = self.state();
             let rate = state.faults.sink_stalls;
-            state.rng.one_in(rate)
+            state
+                .rng
+                .one_in(rate)
+                .then(|| Duration::from_secs(state.rng.between(1, 25)))
         };
-        if stalls {
-            tokio::time::sleep(Duration::from_secs(5)).await;
+        if let Some(stall) = stall {
+            tokio::time::sleep(stall).await;
         }
     }
 

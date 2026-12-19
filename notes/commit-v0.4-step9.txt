@@ -1,0 +1,28 @@
+Compare event by event and against the load's journal
+
+Step 9 of notes/v0.4-spec.md (3.7, condition 7).
+
+- verifier reference start|stop, verifier events: a second slot with the
+  test_decoding plugin is the reference. It is read without consuming it,
+  stored in the work database, and only then moved. Events are matched by
+  transaction id and place within the transaction; the order of transactions
+  is compared separately. The slot is dropped when the comparison ends.
+- verifier journal FILE...: a transaction the load generator recorded as
+  committed is in the sink once, one it rolled back has left nothing, neither
+  has a statement inside a rolled back savepoint, and a statement has as many
+  rows in the sink as the server reported to the generator.
+- The parser of test_decoding's output is the verifier's own; the verifier
+  still shares no code with the pipeline (check-deps.sh).
+- test_decoding prints the old row without its NULL columns, so the old rows
+  are compared without them.
+- cdc setup source names a slot of the verifier that was left behind.
+- verify.sh `load` runs all three comparisons; verifier-check.sh damages the
+  events in thirteen more ways and expects each to be reported.
+
+Checked: make check; make verifier-check; verify.sh ONLY="4 3 load": 1,428
+transactions and 518,119 events without a difference in any comparison.
+
+Not run: a verifier that dies between storing the reference and moving the
+slot.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>

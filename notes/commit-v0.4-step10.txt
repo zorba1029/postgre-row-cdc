@@ -1,0 +1,28 @@
+Inject faults under load, through a proxy; compare afterwards
+
+Step 10 of notes/v0.4-spec.md (3.8, conditions 5 and 8).
+
+- scripts/faults.sh (make faults): the load generator writes while the
+  pipeline is killed at four points and by a signal, the walsender is ended,
+  source and sink restart, the sink is unreachable for a minute, and the
+  network to each server is silent (both ways and one way each), late, narrow
+  and reset, through Toxiproxy. Then the verifier's three comparisons.
+- cdc-engine: a source that ends the stream is a transient error, not a clean
+  stop; closing the source is bounded (15 s).
+- cdc: while the sink cannot be reached, the log says how much WAL the source
+  keeps for the slot.
+- producer: an answer lost at commit is told by the error as well as by the
+  closed connection; a transaction left prepared is rolled back after
+  reconnecting; --pause-ms.
+- A lab on other ports is another Compose project: make up with SOURCE_PORT
+  set no longer recreates the default lab.
+
+Checked: make check, make sim, verify.sh ONLY="4 6 5 stop 3", and make faults
+three times in a row: about 10,000 transactions and 150,000 events each, 15
+restarts of the pipeline, no difference in any comparison.
+
+Open: one earlier run stalled for 20 s after the walsender was ended, before
+the engine changes; it was not reproduced and its cause is not known. The
+script now keeps the pipeline's debug log when it fails.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>

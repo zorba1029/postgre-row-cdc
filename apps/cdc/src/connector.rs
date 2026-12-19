@@ -1,35 +1,70 @@
-//! Puts the PostgreSQL source and the PostgreSQL sink together. Both use the same database
-//! for now (notes/pg-row-dev-plan-spec.md, Phase 4 separates them).
+//! Puts the PostgreSQL source and the PostgreSQL sink together. They are different
+//! databases: nothing is written to the source (notes/v0.4-spec.md).
+use anyhow::anyhow;
 use cdc_core::{Connector, Error, Lsn, Probe, StartState};
-use sink_postgres::PgSink;
+use sink_postgres::{Claim, PgSink};
 use source_postgres::PgSource;
 use std::sync::Arc;
 use tokio_postgres::Client;
-use tracing::debug;
+use tracing::{debug, warn};
 
 pub struct PgConnector {
-    url: String,
+    source_url: String,
+    sink_url: String,
     probe: Arc<dyn Probe>,
-    /// SQL connection for the start check. It holds the advisory lock that allows one
-    /// pipeline per slot; if it is lost, both are taken again before the next run.
-    control: Option<Client>,
+    /// SQL connection to the source for the start check. It only reads.
+    source: Option<Client>,
+    /// SQL connection to the sink for the start check.
+    sink: Option<Client>,
+    /// The name of this process in the sink, and whom it may take the sink from. Once it
+    /// has tried to open the sink, that is itself and the owner it found then; once it has
+    /// opened it, itself only. Any other owner is a pipeline that opened the sink later,
+    /// and this one must not take it back (S6).
+    claim: Claim,
 }
 
 impl PgConnector {
-    pub fn new(url: String, probe: Arc<dyn Probe>) -> Self {
+    /// `owner` must differ from the name of every other process.
+    pub fn new(source_url: String, sink_url: String, probe: Arc<dyn Probe>, owner: String) -> Self {
         Self {
-            url,
+            source_url,
+            sink_url,
             probe,
-            control: None,
+            source: None,
+            sink: None,
+            claim: Claim { owner, from: None },
         }
     }
 
-    async fn control(&mut self) -> Result<&Client, Error> {
-        if self.control.as_ref().is_none_or(Client::is_closed) {
-            self.control = Some(source_postgres::connect(&self.url).await?);
-            debug!("control connection opened");
+    fn superseded(&self, now: &str) -> Error {
+        Error::fatal(anyhow!(
+            "superseded: another pipeline ({now}) opened this sink after this one ({}). \
+             Only one pipeline may write to a sink",
+            self.claim.owner
+        ))
+    }
+}
+
+impl PgConnector {
+    /// While the sink is away the pipeline cannot say where its checkpoint is, but the
+    /// source can say what the wait costs it: the WAL after the position its slot has
+    /// confirmed, which is the last checkpoint the pipeline reported.
+    async fn report_kept(&self) {
+        let Some(source) = &self.source else { return };
+        let (Ok(Some(slot)), Ok(wal_end)) = (
+            source_postgres::slot_state(source).await,
+            source_postgres::wal_end(source).await,
+        ) else {
+            return;
+        };
+        if let Some(confirmed) = slot.confirmed {
+            warn!(
+                confirmed = %cdc_core::lsn(confirmed),
+                wal_end = %cdc_core::lsn(wal_end),
+                behind_bytes = wal_end.saturating_sub(confirmed),
+                "the sink cannot be reached; the source keeps the WAL after the slot's confirmed position"
+            );
         }
-        Ok(self.control.as_ref().expect("set above"))
     }
 }
 
@@ -38,17 +73,64 @@ impl Connector for PgConnector {
     type Sink = PgSink;
 
     async fn inspect(&mut self) -> Result<StartState, Error> {
-        let db = self.control().await?;
+        if self.source.as_ref().is_none_or(Client::is_closed) {
+            self.source = Some(source_postgres::connect(&self.source_url).await?);
+            debug!("control connection to the source opened");
+        }
+        if self.sink.as_ref().is_none_or(Client::is_closed) {
+            match sink_postgres::connect(&self.sink_url).await {
+                Ok(sink) => self.sink = Some(sink),
+                Err(e) => {
+                    self.report_kept().await;
+                    return Err(e);
+                }
+            }
+            debug!("control connection to the sink opened");
+        }
+        let source = self.source.as_ref().expect("set above");
+        let sink = self.sink.as_ref().expect("set above");
+        let (id, timeline) = source_postgres::identity(source).await?;
+        // The URLs can name one database in two ways; what the two servers say cannot.
+        if source_postgres::identity(sink).await?.0 == id {
+            return Err(Error::fatal(anyhow!(
+                "source and sink are the same database ({id}); the sink must be a different one"
+            )));
+        }
+        // A commit of a superseded sink fails by itself. This is for the pipeline that was
+        // superseded while it had nothing to commit and is starting again for another reason.
+        // `PgSink::connect` compares once more, in the statement that opens the sink.
+        if let (Some(from), Some(now)) = (&self.claim.from, sink_postgres::owner(sink).await?) {
+            if !from.contains(&now) {
+                return Err(self.superseded(&now));
+            }
+        }
+        // The sink first: what it recorded is then never newer than the WAL end read after it.
+        let sink = sink_postgres::state(sink).await?;
         Ok(StartState {
-            checkpoint: sink_postgres::checkpoint(db).await?,
-            slot: source_postgres::slot_state(db).await?,
-            wal_end: source_postgres::wal_end(db).await?,
+            source: id,
+            timeline,
+            slot: source_postgres::slot_state(source).await?,
+            wal_end: source_postgres::wal_end(source).await?,
+            sink,
         })
     }
 
     async fn open(&mut self, start: Lsn) -> Result<(PgSource, PgSink), Error> {
-        let sink = PgSink::connect(&self.url, self.probe.clone()).await?;
-        let source = PgSource::connect(&self.url, start, self.probe.clone()).await?;
+        let (Some(source), Some(sink)) = (&self.source, &self.sink) else {
+            return Err(Error::transient(anyhow!("`open` before `inspect`")));
+        };
+        let server_timeout = source_postgres::wal_sender_timeout(source).await?;
+        if self.claim.from.is_none() {
+            // Set before the sink is opened: the opening may succeed without this process
+            // learning it, and must then not be taken for another pipeline's.
+            let found = sink_postgres::owner(sink).await?.unwrap_or_default();
+            self.claim.from = Some(vec![self.claim.owner.clone(), found]);
+        }
+        let sink = PgSink::connect(&self.sink_url, self.probe.clone(), &self.claim).await?;
+        // From here on nobody else may have it. The sink is opened even if the source fails.
+        self.claim.from = Some(vec![self.claim.owner.clone()]);
+        let source =
+            PgSource::connect(&self.source_url, start, self.probe.clone(), server_timeout).await?;
         Ok((source, sink))
     }
 }

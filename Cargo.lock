@@ -109,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "cdc"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "cdc-core",
@@ -127,11 +127,11 @@ dependencies = [
 
 [[package]]
 name = "cdc-core"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "cdc-engine"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "cdc-core",
@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "cdc-telemetry"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "tracing",
  "tracing-subscriber",
@@ -149,7 +149,7 @@ dependencies = [
 
 [[package]]
 name = "cdc-testkit"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cdc-core",
  "cdc-engine",
@@ -693,11 +693,12 @@ dependencies = [
 
 [[package]]
 name = "producer"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "cdc-telemetry",
  "postgres",
+ "serde_json",
  "tracing",
 ]
 
@@ -922,7 +923,7 @@ dependencies = [
 
 [[package]]
 name = "sink-postgres"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "cdc-core",
@@ -962,7 +963,7 @@ dependencies = [
 
 [[package]]
 name = "source-postgres"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "cdc-core",
@@ -1219,6 +1220,17 @@ name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
+
+[[package]]
+name = "verifier"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "cdc-telemetry",
+ "postgres",
+ "serde_json",
+ "tracing",
+]
 
 [[package]]
 name = "version_check"

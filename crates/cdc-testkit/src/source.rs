@@ -8,6 +8,8 @@ use std::time::Duration;
 
 /// How often the idle server tells its position.
 const KEEPALIVE: Duration = Duration::from_secs(1);
+/// A healthy server is never silent for longer than this.
+const SILENCE_LIMIT: Duration = Duration::from_secs(10);
 
 enum Step {
     /// Possibly a keepalive from the unpublished WAL in front of the transaction.
@@ -24,6 +26,8 @@ pub struct FakeSource {
     step: Step,
     /// The last position handed over that has not reached the server yet.
     handed: Lsn,
+    /// The connection is dead without an error: nothing arrives any more.
+    silent: bool,
 }
 
 impl FakeSource {
@@ -44,6 +48,7 @@ impl FakeSource {
             transaction,
             step: Step::Gap,
             handed: 0,
+            silent: false,
         }
     }
 }
@@ -51,6 +56,17 @@ impl FakeSource {
 impl Source for FakeSource {
     async fn next(&mut self) -> Result<Option<SourceEvent>, Error> {
         self.world.pause().await;
+        if !self.silent {
+            let mut state = self.world.state();
+            let faults = state.faults;
+            self.silent = state.rng.one_in(faults.source_silent);
+            if self.silent {
+                state.record.push(Record::SourceSilent);
+            }
+        }
+        if self.silent {
+            return std::future::pending().await;
+        }
         let done = self.transaction >= self.world.state().script.transactions.len();
         if done {
             tokio::time::sleep(KEEPALIVE).await;
@@ -133,6 +149,10 @@ impl Source for FakeSource {
             }
         };
         Ok(Some(SourceEvent::Change(change)))
+    }
+
+    fn silence_limit(&self) -> Option<Duration> {
+        Some(SILENCE_LIMIT)
     }
 
     fn report(&mut self, durable: Durable) {

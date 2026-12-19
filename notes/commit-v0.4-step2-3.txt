@@ -1,0 +1,91 @@
+Add the verifier; separate source and sink; remove the polling mode
+
+Steps 2 and 3 of Phase 4 (notes/v0.4-spec.md) in one commit: both changed
+the same scripts.
+
+== Step 2: Add the verifier: final-state comparison replaces state-check.sql ==
+
+The verdict of every fault-injection script was one SQL file that joined
+row_events with public.orders inside one database. Once source and sink
+are different instances that join is impossible, so the verdict moves
+into a program first, before anything is separated (v0.4-spec, step 2).
+
+apps/verifier (new)
+- `verifier state` rebuilds the table from the stored events and
+  compares it with the source table. Exit code 0: equal, 1: differences,
+  2: the comparison could not be made. One line of counts on stdout and
+  up to five examples per kind (missing, extra, different).
+- Three connections: VERIFIER_SOURCE_URL, VERIFIER_SINK_URL,
+  VERIFIER_WORK_URL. All fall back to DATABASE_URL for now.
+- PostgreSQL does the work. Source rows and events are streamed with
+  COPY into the work database (schema verifier_work, replaced on each
+  run); jsonb_populate_record turns the text values back into the
+  source's column types; the tables are compared by primary key.
+  Columns, types and the key are read from the source's catalog.
+- The replay is a set operation: an event touches the key of its before
+  row (gone afterwards) and of its after row (present afterwards); the
+  last touch of a key decides. Unlike "last event per id" this stays
+  correct when an UPDATE changes the primary key.
+- Depends on none of the pipeline's crates; scripts/check-deps.sh
+  enforces it.
+
+Scripts
+- verify.sh and bench.sh call `verifier state`; sql/state-check.sql is
+  removed.
+- scripts/verifier-check.sh, `make verifier-check`: damages events on
+  purpose in a throw-away container (port 55438) and expects each damage
+  to be reported. Added to the CI job `verify`.
+
+Workspace version 0.4.0.
+
+Checked: make check; make verifier-check (changed value, removed DELETE,
+removed INSERT, removed UPDATE, unreachable database); make verify with
+defaults, ALL PASS (12 crashes, 32,760 events; 1,000,000-row transaction
+in 29 s, 12 MB). Not run: make bench.
+
+== Step 3: Separate source and sink; remove the polling mode ==
+
+Events and the checkpoint are now stored in a PostgreSQL server of their
+own. Nothing of the pipeline is left in the source database.
+
+Connections
+- DATABASE_URL is gone. CDC_SOURCE_URL (read changes), CDC_SINK_URL
+  (events and checkpoint), CDC_SOURCE_ADMIN_URL (cdc setup, producer),
+  VERIFIER_SOURCE_URL / VERIFIER_SINK_URL / VERIFIER_WORK_URL. Without
+  them the lab databases of compose.yaml are used.
+- cdc and cdc setup refuse a source and a sink that are the same
+  database (host, port and database name; the user is not compared).
+- PgConnector keeps one control connection to the source and one to the
+  sink. cdc tap needs the source only and starts at the slot's own
+  position; cdc inspect needs the sink only.
+
+Removed
+- The polling mode: apps/cdc/src/polling.rs, --mode, the v0.1 spelling
+  --crash-after-sink, MODE in the Makefile, the polling side of bench.sh.
+
+Lab and scripts
+- compose.yaml: services source (55432) and sink (55436); SOURCE_PORT and
+  SINK_PORT move them. sql/sink-instance.sql creates the verifier's work
+  database row_verify on the sink server.
+- scripts/pair.sh starts a throw-away source and sink; verify.sh
+  (55433/55443), bench.sh (55434/55444) and verifier-check.sh
+  (55438/55448) use it.
+- verify.sh blocks and terminates the sink on the sink server, restarts
+  the sink alone as a fourth case of condition 6, and checks that the
+  source holds no row_events or row_checkpoint.
+- bench.sh takes the sink's commit times to the source to compute
+  latency and reports the WAL the source wrote while idle.
+
+Checked: make check; make verifier-check; make verify with defaults, ALL
+PASS (4 restarts in condition 6; 32,775 events after 12 crashes;
+1,000,000-row transaction in 30 s, 12 MB); smoke.sh and live-test.sh in
+a separate Compose project on other ports; bench.sh with reduced sizes.
+
+The lab's Compose service was renamed from db to source: an old
+container on port 55432 has to be removed once with
+`docker compose down --remove-orphans`.
+
+README and CLAUDE.md still describe the old layout; they are updated at
+the end of the phase.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>

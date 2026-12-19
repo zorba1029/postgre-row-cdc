@@ -48,5 +48,20 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
+      - name: The verifier finds damaged events
+        run: make verifier-check
       - name: Verify
-        run: make verify BIG_ROWS=100000 ROUNDS=6
+        run: make verify BIG_ROWS=100000 ROUNDS=6 QUIET_SECS=120
+
+  # The load generator under injected faults, then the verifier's three comparisons.
+  faults:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Faults
+        run: make faults

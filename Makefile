@@ -1,10 +1,16 @@
-.PHONY: check sim build up smoke live verify bench down
+.PHONY: check sim build up smoke live verify verifier-check faults kafka-contract bench down
 
-MODE ?= streaming
 BIG_ROWS ?= 1000000
 ROUNDS ?= 12
+QUIET_SECS ?= 600
 SEEDS ?= 5000
 START ?= 1
+
+# The lab on other ports is another Compose project. Without this, `make up` with SOURCE_PORT
+# or SINK_PORT set would recreate the containers of the default lab and lose what they hold.
+ifneq ($(SOURCE_PORT)$(SINK_PORT),)
+export COMPOSE_PROJECT_NAME := postgres-row-cdc-$(SOURCE_PORT)-$(SINK_PORT)
+endif
 
 # Needs no database.
 check:
@@ -27,20 +33,38 @@ build:
 up:
 	docker compose up -d --wait
 
-# MODE=streaming (default) or MODE=polling, e.g. `make smoke MODE=polling`.
-# The two scripts below write to the lab database; stop any running cdc and producer first.
+# The two scripts below write to the lab databases; stop any running cdc and producer first.
 smoke: build up
-	MODE=$(MODE) sh scripts/smoke.sh
+	sh scripts/smoke.sh
 
 live: build up
-	MODE=$(MODE) sh scripts/live-test.sh
+	sh scripts/live-test.sh
 
-# Completion conditions 2-9 of notes/v0.2-spec.md, in a throw-away container on port 55433.
-# The lab database is not used. BIG_ROWS and ROUNDS shorten or lengthen the run.
+# Completion conditions 2-9 of notes/v0.2-spec.md with source and sink in different servers,
+# in throw-away containers on ports 55433 and 55443. The lab is not used. BIG_ROWS and ROUNDS shorten or lengthen the run.
 verify: build
-	BIG_ROWS=$(BIG_ROWS) ROUNDS=$(ROUNDS) sh scripts/verify.sh
+	BIG_ROWS=$(BIG_ROWS) ROUNDS=$(ROUNDS) QUIET_SECS=$(QUIET_SECS) sh scripts/verify.sh
 
-# Polling against streaming with release binaries, in a throw-away container on port 55434.
+# The verifier must report events damaged on purpose, in each of its three comparisons
+# (notes/v0.4-spec.md, condition 7).
+# Throw-away containers on ports 55438 and 55448.
+verifier-check: build
+	sh scripts/verifier-check.sh
+
+# The load generator writes while the pipeline is killed, the servers restart and the network
+# to each server is disturbed through Toxiproxy; then the verifier's three comparisons
+# (notes/v0.4-spec.md, conditions 5 and 8). Throw-away containers on ports 55435, 55445,
+# 55455-55457; about 12 minutes.
+faults: build
+	sh scripts/faults.sh
+
+# The sink contract on Kafka (notes/kafka-contract-report.md): a throw-away broker on port
+# 55492, about 25 minutes. Builds experiments/kafka-contract, which is not in the workspace.
+kafka-contract:
+	sh experiments/kafka-contract/run.sh
+
+# Latency, idle cost and throughput with release binaries, in throw-away containers on ports
+# 55434 and 55444.
 # Results of the last recorded run: notes/measurement.md.
 bench:
 	cargo build --release --locked --workspace --bins

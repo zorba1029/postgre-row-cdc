@@ -3,4 +3,4 @@
 pub mod event;
 mod sink;
 
-pub use sink::{checkpoint, PgSink};
+pub use sink::{connect, owner, state, Claim, PgSink};

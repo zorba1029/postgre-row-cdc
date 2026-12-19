@@ -3,7 +3,7 @@
 //! Mailbox: `Durable` from the Sink Actor (watch) and the stop signal. Sends: `Change` on the
 //! bounded channel. The only position it ever reports to the source is the sink's durable one.
 use anyhow::Result;
-use cdc_core::{lsn, Change, Durable, Lsn, Source, SourceEvent};
+use cdc_core::{lsn, Change, Durable, Error, Lsn, Source, SourceEvent};
 use std::time::Duration;
 use tokio::{
     sync::{mpsc, watch},
@@ -13,6 +13,9 @@ use tracing::debug;
 
 /// An idle marker costs the sink one commit, so they are spaced out.
 const IDLE_INTERVAL: Duration = Duration::from_secs(10);
+/// How long closing the source may take: it reports the last position and says goodbye,
+/// and a source that does not answer must not keep the pipeline from starting again.
+pub const SOURCE_CLOSE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The Sink Actor ended first; its own result says why.
 #[derive(Debug)]
@@ -109,6 +112,11 @@ pub async fn run<S: Source>(
     start: Lsn,
     until: Option<Lsn>,
 ) -> Result<()> {
+    // A source that has nothing to send is silent. Its implementation says how long a
+    // healthy one can be; beyond that the connection is taken for dead. Only time spent
+    // waiting for the source counts: while the sink is slow the source is not read.
+    let silence_limit = source.silence_limit();
+    let mut heard = Instant::now();
     let mut me = ReceiverActor {
         source,
         changes,
@@ -120,13 +128,11 @@ pub async fn run<S: Source>(
     };
     // The sink's checkpoint may be ahead of what the server was told (a stop between the
     // commit and the report). If nothing new arrives, no commit follows that would report
-    // it, so it is reported now. 0 means there is no checkpoint.
-    if start > 0 {
-        me.source.report(Durable {
-            lsn: start,
-            with_events: false,
-        });
-    }
+    // it, so it is reported now.
+    me.source.report(Durable {
+        lsn: start,
+        with_events: false,
+    });
 
     loop {
         tokio::select! {
@@ -139,9 +145,22 @@ pub async fn run<S: Source>(
                 changed.map_err(|_| PeerStopped)?;
                 me.report();
             }
+            _ = tokio::time::sleep_until(heard + silence_limit.unwrap_or_default()),
+                if silence_limit.is_some() =>
+            {
+                let limit = silence_limit.unwrap_or_default();
+                return Err(Error::transient(format!(
+                    "the source sent nothing for {} s, not even a keepalive: the connection \
+                     is taken for dead",
+                    limit.as_secs()
+                ))
+                .into());
+            }
             received = me.source.next() => {
                 let Some(received) = received? else {
-                    break;
+                    // The engine ends a stream by stopping to read it. A source that ends
+                    // it has gone away, however politely: start again from the checkpoint.
+                    return Err(Error::transient("the source ended the stream").into());
                 };
                 match received {
                     SourceEvent::Change(change) => {
@@ -162,6 +181,8 @@ pub async fn run<S: Source>(
                         }
                     }
                 }
+                // After forwarding: the time the mailbox was full is not silence.
+                heard = Instant::now();
             }
         }
     }
@@ -176,7 +197,16 @@ pub async fn run<S: Source>(
     drop(changes);
     while durable.changed().await.is_ok() {}
     let last = *durable.borrow();
-    source.close(last).await?;
+    match tokio::time::timeout(SOURCE_CLOSE_TIMEOUT, source.close(last)).await {
+        Ok(closed) => closed?,
+        Err(_) => {
+            return Err(Error::transient(format!(
+                "the source did not close within {} s",
+                SOURCE_CLOSE_TIMEOUT.as_secs()
+            ))
+            .into())
+        }
+    }
     Ok(())
 }
 

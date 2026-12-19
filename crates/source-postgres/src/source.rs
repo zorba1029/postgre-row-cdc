@@ -18,24 +18,55 @@ const STATUS_INTERVAL: Duration = Duration::from_secs(1);
 const FINAL_FEEDBACK_TIMEOUT: Duration = Duration::from_secs(10);
 /// Events the client library holds in front of the pipeline.
 const CLIENT_BUFFER: usize = 1024;
+/// The client writes to an idle server only this often of its own accord, so that the
+/// server, not hearing from it, asks. See [`PgSource::connect`].
+const QUIET_CLIENT: Duration = Duration::from_secs(24 * 3600);
 
 pub struct PgSource {
     client: ReplicationClient,
     decoder: Decoder,
     /// Set once a position that covers stored row events was handed to the client.
     events_acked: Arc<AtomicBool>,
+    silence_limit: Option<Duration>,
 }
 
 impl PgSource {
     /// Starts replication at `start`; 0 means the slot's own position.
-    pub async fn connect(url: &str, start: u64, probe: Arc<dyn Probe>) -> Result<Self, Error> {
-        Self::start(url, start, probe).await.map_err(classify)
+    ///
+    /// `server_timeout` is the server's `wal_sender_timeout` ([`crate::wal_sender_timeout`]),
+    /// and it is what tells a dead connection from an idle one. A server that has not heard
+    /// from its client for half that time sends a keepalive and asks for an answer. So the
+    /// client stays quiet while nothing changes, the server asks, and the stream is never
+    /// silent for longer than about half the timeout. Silence for the whole timeout means
+    /// that the server, or the way to it, is gone. Without a timeout on the server
+    /// (`None`) nothing can be concluded from silence.
+    pub async fn connect(
+        url: &str,
+        start: u64,
+        probe: Arc<dyn Probe>,
+        server_timeout: Option<Duration>,
+    ) -> Result<Self, Error> {
+        Self::start(url, start, probe, server_timeout)
+            .await
+            .map_err(classify)
     }
 
-    async fn start(url: &str, start: u64, probe: Arc<dyn Probe>) -> Result<Self> {
+    async fn start(
+        url: &str,
+        start: u64,
+        probe: Arc<dyn Probe>,
+        server_timeout: Option<Duration>,
+    ) -> Result<Self> {
         let events_acked = Arc::new(AtomicBool::new(false));
         let acked = events_acked.clone();
-        let config = replication_config(url, Lsn(start))?
+        let mut config = replication_config(url, Lsn(start))?;
+        if server_timeout.is_some() {
+            // A raised position is still sent within STATUS_INTERVAL.
+            config = config.with_wakeup_interval(QUIET_CLIENT);
+        } else {
+            warn!("wal_sender_timeout is 0 on the source: a dead connection cannot be told from an idle one");
+        }
+        let config = config
             .with_status_interval(STATUS_INTERVAL)
             .with_buffer_size(CLIENT_BUFFER)
             // Called after a status update that advanced the reported position was written.
@@ -46,11 +77,12 @@ impl PgSource {
             }));
         let mut client = ReplicationClient::connect(config).await?;
         client.wait_started().await?;
-        debug!(start = %Lsn(start), "replication started");
+        debug!(start = %Lsn(start), silence_limit = ?server_timeout, "replication started");
         Ok(Self {
             client,
             decoder: Decoder::default(),
             events_acked,
+            silence_limit: server_timeout,
         })
     }
 
@@ -103,6 +135,10 @@ impl Source for PgSource {
 
     fn report(&mut self, durable: Durable) {
         self.hand_over(durable);
+    }
+
+    fn silence_limit(&self) -> Option<Duration> {
+        self.silence_limit
     }
 
     async fn close(mut self, durable: Durable) -> Result<(), Error> {

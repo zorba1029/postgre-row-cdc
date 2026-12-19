@@ -1,22 +1,24 @@
 # postgre-row-cdc
 
-주문 앱은 일반 SQL만 실행한다. Rust Consumer가 PostgreSQL 17의 WAL에서
-커밋된 행 변경을 읽는다. 앱의 이벤트 발행 코드나 DB 트리거는 필요 없다.
+주문 앱은 일반 SQL만 실행한다. `cdc`가 PostgreSQL 17의 WAL에서 커밋된 행 변경을 읽어
+다른 PostgreSQL 서버에 이벤트로 저장한다. 앱의 이벤트 발행 코드나 DB 트리거는 필요 없고,
+원본 DB에는 아무것도 쓰지 않는다.
 
 ~~~mermaid
 flowchart LR
-  A[주문 앱] --> T[(orders)]
+  A[주문 앱] --> T[(원본: orders)]
   B[직접 SQL] --> T
   T --> W[WAL / pgoutput]
-  W -->|Peek| C[Rust Consumer]
-  C --> S[(row_events + row_checkpoint)]
-  S -->|커밋 성공 후| ACK[슬롯 전진]
+  W -->|복제 스트림| C[cdc]
+  C --> S[(Sink: row_events + row_checkpoint)]
+  S -->|커밋된 위치만| ACK[슬롯 전진]
 ~~~
 
 ## 터미널 두 개에서 실시간으로 보기
 
 Rust stable과 Docker Compose v2가 필요하다. 같은 프로젝트 폴더에서 실행한다.
-기본 접속 대상은 127.0.0.1:55432의 전용 실습 DB다. 실습 시 DATABASE_URL은 해제한다.
+실습 환경은 서버 둘이다: 원본 127.0.0.1:55432(`row_lab`), Sink 127.0.0.1:55436(`row_sink`).
+접속 대상은 환경 변수(`CDC_SOURCE_URL`, `CDC_SINK_URL`, `CDC_SOURCE_ADMIN_URL`)로 바꾼다. 주지 않으면 실습 환경을 쓴다.
 
 ### 터미널 1 · 준비와 변경 감시
 
@@ -89,11 +91,13 @@ Cargo 워크스페이스다. 실행 파일은 `cdc`(v0.2까지의 이름은 `con
 | `crates/sink-postgres` | 결과 저장(`PgSink`), JSON 이벤트 |
 | `crates/cdc-telemetry` | 로그 초기화 |
 | `crates/cdc-testkit` | 시험용: 가짜 소스, 메모리 Sink, 고장 주입, 불변식 검사기. DB 없이 엔진을 실행한다 |
-| `apps/cdc` | CLI, 소스와 Sink의 조합(`PgConnector`), 폴링 모드, `tap` |
-| `apps/producer` | 주문 생성기 |
-| `sql/` | `source.sql`(원본 테이블과 Publication), `sink.sql`(결과 테이블과 체크포인트), `state-check.sql` |
+| `apps/cdc` | CLI, 소스와 Sink의 조합(`PgConnector`), `setup`, `tap` |
+| `apps/producer` | 주문 생성기. `load`는 시드로 정해지는 부하를 만들고 트랜잭션마다 결과를 기록한다 |
+| `apps/verifier` | Sink를 원본과 대조한다: 최종 상태, 건별(`test_decoding` 기준 슬롯), 부하 기록. 엔진의 코드를 쓰지 않는다 |
+| `experiments/kafka-contract` | Sink 계약을 Kafka에서 확인한 실험. 워크스페이스 밖이다 |
+| `sql/` | `source.sql`(원본 테이블과 Publication), `sink.sql`(결과 테이블과 체크포인트), `sink-instance.sql` |
 
-구조 재편은 진행 중이며 계획은 [notes/v0.3-spec.md](notes/v0.3-spec.md)에 있다.
+현재 단계의 스펙은 [notes/v0.4-spec.md](notes/v0.4-spec.md), 단계별 기록은 [notes/dev-log-v0.4.md](notes/dev-log-v0.4.md)에 있다.
 
 ## 자동 검증
 
@@ -110,24 +114,34 @@ DB 없이 실행하는 고장 시뮬레이션은 `make sim SEEDS=5000`이다. �
 같은 검증을 `make check`(fmt, clippy, 단위 테스트, 크레이트 의존 규칙 검사. DB 불필요), `make smoke`, `make live`로 실행할 수 있다.
 `--crash-at before-sink|mid-sink|after-sink|after-feedback`은 해당 지점에서 종료 코드 86으로 끝낸다.
 `cdc tap [--once]`은 복제 스트림(`START_REPLICATION`)을 받아 출력만 하고 저장하지 않으며 슬롯을 전진시키지 않는다.
-기본 모드는 스트리밍이다(`START_REPLICATION`으로 받아 저장하며, 연결이 끊기면 백오프 후 다시 시작하고 Ctrl+C로 정상 종료한다). `--mode polling`은 v0.1 방식이다. `make smoke MODE=polling`처럼 스크립트에도 모드를 줄 수 있다.
-`make verify`는 전용 임시 컨테이너(포트 55433)에서 고장 주입, 재연결, 역압력, 슬롯 무효화, 100만 행 트랜잭션을 검사한다. 실습 DB는 쓰지 않으며 몇 분 걸린다(`BIG_ROWS=100000 make verify`로 줄일 수 있다).
-`make bench`는 릴리스 빌드로 폴링과 스트리밍의 지연, 유휴 비용, 적재 처리량을 측정한다(임시 컨테이너, 포트 55434). 결과는 [notes/measurement.md](notes/measurement.md)에 있다.
+`cdc`는 `START_REPLICATION`으로 받아 저장하며, 연결이 끊기거나 상대가 응답하지 않으면 백오프 후 Sink의 체크포인트부터 다시 시작하고 Ctrl+C로 정상 종료한다.
+
+| 명령 | 내용 |
+|---|---|
+| `make verify` | 임시 컨테이너(포트 55433, 55443)에서 재연결, 역압력, 강제 종료, 슬롯 무효화, 100만 행 트랜잭션, 맞지 않는 Sink의 거부, 실행 하나 제한, 응답 없는 서버, 유휴 10분, 시드 부하를 검사한다. 20분 이상 걸린다. `ONLY="4 6 load"`로 일부만, `BIG_ROWS=100000 ROUNDS=6 QUIET_SECS=120`으로 줄여 실행한다 |
+| `make verifier-check` | 이벤트를 일부러 손상시켜 `verifier`의 세 대조가 각각 검출하는지 본다 |
+| `make faults` | 부하가 계속 쓰는 동안 엔진 종료, 서버 재시작, 네트워크 고장(Toxiproxy)을 차례로 주고 세 대조를 한다. 약 12분 |
+| `make bench` | 릴리스 빌드로 지연, 유휴 비용, 적재 처리량을 측정한다. `RTT_MS=20`은 엔진과 각 서버 사이에 왕복 지연을 준다. 결과는 [notes/measurement.md](notes/measurement.md) |
+| `make kafka-contract` | Sink 계약을 임시 Kafka 브로커에서 확인한다. 약 25분. 결과는 [notes/kafka-contract-report.md](notes/kafka-contract-report.md) |
+
+위 명령은 모두 전용 임시 컨테이너를 쓰며 실습 환경을 건드리지 않는다. 긴 실행 중에 장비가 절전에 들어가면 컨테이너 런타임이 멈출 수 있으므로 macOS에서는 `caffeinate -i make faults`처럼 실행한다.
 
 live-test.sh는 두 프로세스를 동시에 띄우고 동일 주문의 INSERT, UPDATE, DELETE 순서를 확인한다.
 smoke.sh는 직접 SQL 변경, 롤백, 결과 저장 직후 강제 종료 및 중복 방지를 검증한다.
-테스트는 실습 DB에 데이터를 추가한다.
+이 두 스크립트는 실습 환경에 데이터를 추가한다.
 
 ## 처리 규칙과 한계
 
-- apps/producer는 주문 행만 삽입한다. crates/source-postgres의 pgoutput.rs는 B/R/I/U/D/C를 해석한다.
-  R 메시지에서 열 이름을 얻고 COMMIT까지 행의 before와 after를 모은다.
-- cdc는 원본 트랜잭션마다 결과와 체크포인트를 함께 저장한 뒤 슬롯을 전진시킨다.
-  재시작 위치는 슬롯이 결정한다. 같은 커밋 LSN과 순번은 중복 삽입하지 않는다.
-  지원하지 않는 메시지는 오류로 중단하며 해당 트랜잭션을 ACK하지 않는다.
-- public.orders 한 테이블, 슬롯 한 개, 단일 Consumer를 가정한다. 같은 DB의 결과 테이블은 발행 대상에서 제외한다.
-  setup은 전용 실습 DB에서만 실행한다. REPLICA IDENTITY FULL은 이전 행을 기록하므로 WAL 사용량이 늘 수 있다.
+- `cdc`는 원본에 아무것도 쓰지 않는다. 복제 권한만 있는 계정(`cdc_replicator`)으로 접속하며, 테이블을 읽거나 쓸 권한이 없다.
+  `cdc setup source`(관리자 계정)가 테이블, Publication, 슬롯, 계정을 만들고 `cdc setup sink`가 Sink를 그 원본용으로 초기화한다.
+- 결과와 체크포인트는 Sink의 한 트랜잭션으로 저장하고, 저장된 위치만 원본에 보고한다.
+  재시작 위치는 Sink의 체크포인트가 결정한다. 같은 커밋 LSN과 순번은 중복 삽입하지 않는다(최소 한 번 전달).
+- 시작할 때 짝이 맞는지 검사한다. 슬롯이 없거나 무효화됐거나 체크포인트보다 앞서 있으면, 또는 Sink가 다른 원본의 것이거나 초기화되지 않았으면 재시도하지 않고 끝난다.
+- Sink 하나에 쓰는 `cdc`는 하나다. 나중에 Sink를 연 쪽이 남고, 밀려난 쪽은 `superseded`로 끝난다.
+- 밖으로 나가는 호출에는 시간 제한이 있다(Sink 호출 30초, 시작 상태 조회와 열기 10초). 원본이 `wal_sender_timeout` 동안 아무것도 보내지 않으면 연결이 죽은 것으로 보고 다시 시작한다.
+- public.orders 한 테이블, 슬롯 한 개를 가정한다. REPLICA IDENTITY FULL은 이전 행을 기록하므로 WAL 사용량이 늘 수 있다.
 - 초기 스냅샷, TRUNCATE, DDL 복제는 지원하지 않는다. 슬롯 생성 후 커밋되는 변경부터 읽는다.
+  지원하지 않는 메시지는 오류로 중단하며 해당 트랜잭션을 확인하지 않는다.
   PostgreSQL 텍스트 값은 JSON 문자열로, SQL NULL은 JSON null로 보존한다.
-- SQL Peek 방식으로 500ms 간격으로 유휴 재조회한다. 큰 트랜잭션은 메모리에 올라간다.
-  장기간 슬롯이 전진하지 않으면 WAL이 쌓일 수 있다. 접속은 로컬 실습용이며 TLS를 사용하지 않는다.
+- `cdc`가 오래 멈춰 있으면 슬롯이 WAL을 붙잡는다. 접속은 로컬 실습용이며 TLS를 사용하지 않는다.
+- 상용 수준과의 차이는 [notes/v0.4-spec.md](notes/v0.4-spec.md) 6장에 단계별로 적혀 있다.

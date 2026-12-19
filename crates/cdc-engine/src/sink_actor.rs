@@ -4,8 +4,8 @@
 //! commit of the sink. It gives every row its key `(commit_lsn, index)` and commits only
 //! between two source transactions.
 use anyhow::{ensure, Context, Result};
-use cdc_core::{lsn, Change, Durable, Lsn, RowEvent, Sink};
-use std::time::Duration;
+use cdc_core::{lsn, Change, Durable, Error, Lsn, RowEvent, Sink};
+use std::{future::Future, time::Duration};
 use tokio::{
     sync::{mpsc, watch},
     time::Instant,
@@ -16,6 +16,21 @@ use tracing::debug;
 const BATCH_ROWS: usize = 1000;
 /// or has been open this long, or the mailbox is empty.
 const BATCH_AGE: Duration = Duration::from_millis(50);
+
+/// How long one call of the sink may take. A sink that is connected but does not answer
+/// would otherwise stop the pipeline without an error. Starting again can help, and what
+/// the given-up call did or will still do is covered by the contract (S2).
+pub const SINK_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn bounded<T>(what: &str, call: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
+    match tokio::time::timeout(SINK_CALL_TIMEOUT, call).await {
+        Ok(result) => result,
+        Err(_) => Err(Error::transient(format!(
+            "the sink did not answer `{what}` within {} s",
+            SINK_CALL_TIMEOUT.as_secs()
+        ))),
+    }
+}
 
 /// The source transaction being received.
 struct Current {
@@ -45,7 +60,7 @@ impl<K: Sink> SinkActor<K> {
             return Ok(());
         };
         let with_events = self.rows > 0;
-        self.sink.commit(end).await?;
+        bounded("commit", self.sink.commit(end)).await?;
         debug!(
             checkpoint = %lsn(end),
             rows = self.rows,
@@ -90,7 +105,7 @@ impl<K: Sink> SinkActor<K> {
                     after,
                 };
                 current.rows += 1;
-                self.sink.write(event).await?;
+                bounded("write", self.sink.write(event)).await?;
                 self.rows += 1;
                 self.since.get_or_insert_with(Instant::now);
             }
@@ -150,13 +165,13 @@ pub async fn run<K: Sink>(
     if me.current.is_some() {
         // The rows of the unfinished source transaction share the batch with completed
         // ones, so the whole batch goes.
-        me.sink.discard().await?;
+        bounded("discard", me.sink.discard()).await?;
         debug!("mailbox closed inside a transaction; batch discarded");
     } else {
         me.close().await?;
     }
     let SinkActor { sink, durable, .. } = me;
-    sink.close().await?;
+    bounded("close", sink.close()).await?;
     // The Receiver Actor waits for this watch to close before it closes the source.
     drop(durable);
     debug!("sink stopped");

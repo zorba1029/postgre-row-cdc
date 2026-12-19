@@ -5,7 +5,7 @@
 //! A transient error (lost connection) is retried with backoff; anything else ends the run.
 use crate::{receiver_actor, receiver_actor::PeerStopped, sink_actor};
 use anyhow::{anyhow, bail, ensure, Result};
-use cdc_core::{lsn, Connector, Durable, Lsn, Sink, SlotState, Source, SLOT};
+use cdc_core::{lsn, Connector, Durable, Lsn, Sink, SinkState, Source, StartState, SLOT};
 use std::{future::Future, pin::Pin, time::Duration};
 use tokio::{
     sync::{mpsc, watch},
@@ -21,6 +21,27 @@ const BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// A run this long counts as recovered: the next failure starts at the shortest backoff.
 const HEALTHY_AFTER: Duration = Duration::from_secs(60);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a start waits for a slot that another connection is reading. The server needs a
+/// moment to notice that the previous process is gone; a slot that is still in use after
+/// this belongs to another pipeline.
+const SLOT_BUSY_TIMEOUT: Duration = Duration::from_secs(30);
+const SLOT_BUSY_POLL: Duration = Duration::from_secs(1);
+/// How long reading the start state and opening both ends may take. A server that accepts
+/// the connection and then says nothing would otherwise stop the pipeline without an error.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn bounded<T>(
+    what: &str,
+    call: impl Future<Output = Result<T, cdc_core::Error>>,
+) -> Result<T, cdc_core::Error> {
+    match tokio::time::timeout(CONNECT_TIMEOUT, call).await {
+        Ok(result) => result,
+        Err(_) => Err(cdc_core::Error::transient(format!(
+            "{what} took longer than {} s",
+            CONNECT_TIMEOUT.as_secs()
+        ))),
+    }
+}
 
 /// Whether starting again can help: the source or the sink said so about one of the causes.
 /// Errors of the pipeline itself (a broken sequence of changes) are never retried.
@@ -75,22 +96,52 @@ fn outcome(name: &str, joined: Result<Result<()>, JoinError>) -> Result<()> {
     }
 }
 
-/// Refuses to start when changes may have been lost. `checkpoint` is the position the sink
-/// recorded, `slot` is `None` if the slot does not exist.
+/// Refuses to start when changes may have been lost or would be stored in the wrong place,
+/// and returns the position to start from: the one the sink recorded.
 /// These errors are not retried: starting again cannot bring the changes back.
-fn start_check(checkpoint: Option<Lsn>, slot: Option<SlotState>) -> Result<()> {
-    let durable = lsn(checkpoint.unwrap_or(0));
-    let Some(slot) = slot else {
+fn start_check(state: &StartState) -> Result<Lsn> {
+    let Some(slot) = state.slot else {
         bail!("replication slot {SLOT} does not exist; run `cdc setup`");
     };
+    let SinkState::Initialised {
+        source,
+        timeline,
+        checkpoint,
+    } = &state.sink
+    else {
+        ensure!(
+            !slot.lost,
+            "replication slot {SLOT} was invalidated (wal_status=lost) and the sink is not \
+             initialised; drop the slot and run `cdc setup`"
+        );
+        bail!(
+            "the sink is not initialised: it holds no record of the source it belongs to. A new \
+             sink is initialised by `cdc setup`. If this sink was in use before, it was lost or \
+             replaced and the events it held are gone"
+        );
+    };
+    let (checkpoint, durable) = (*checkpoint, lsn(*checkpoint));
     ensure!(
         !slot.lost,
         "replication slot {SLOT} was invalidated (wal_status=lost): the server removed WAL the \
          slot still needed, so changes after {durable} cannot be received. To recover, drop the \
-         slot, run `cdc setup` and reload the table; row_events is incomplete from {durable} on"
+         slot, initialise the sink again with `cdc setup` and reload the table; the stored \
+         events are incomplete from {durable} on"
     );
-    // Without a checkpoint nothing was stored yet and the slot's own position is the start.
-    if let (Some(checkpoint), Some(confirmed)) = (checkpoint, slot.confirmed) {
+    ensure!(
+        *source == state.source,
+        "the sink belongs to a different source: it was set up for {source}, this source is {}. \
+         Storing these changes would mix two sources",
+        state.source
+    );
+    ensure!(
+        *timeline == state.timeline,
+        "the source is on timeline {}, the sink was set up on timeline {timeline}: the source \
+         was promoted or restored to a point in time, and the sink checkpoint {durable} does \
+         not name a position of the new timeline",
+        state.timeline
+    );
+    if let Some(confirmed) = slot.confirmed {
         ensure!(
             confirmed <= checkpoint,
             "replication slot {SLOT} is at {}, ahead of the sink checkpoint {durable}: \
@@ -98,7 +149,47 @@ fn start_check(checkpoint: Option<Lsn>, slot: Option<SlotState>) -> Result<()> {
             lsn(confirmed)
         );
     }
-    Ok(())
+    ensure!(
+        checkpoint <= state.wal_end,
+        "the sink checkpoint {durable} is beyond the end of the source's WAL {}: the source \
+         was taken back to an earlier state, and changes it makes before reaching {durable} \
+         again would be skipped",
+        lsn(state.wal_end)
+    );
+    Ok(checkpoint)
+}
+
+/// Reads the start state, waiting while another connection still reads the slot.
+/// `None`: a stop was requested meanwhile.
+///
+/// `busy_since` is when the slot was first seen in use and outlives this call: a look that
+/// fails with a lost connection must not start the wait from the beginning, or a pipeline
+/// with an unreliable connection would wait for a taken slot for ever.
+async fn inspect_when_free<C: Connector>(
+    connector: &mut C,
+    busy_since: &mut Option<Instant>,
+    stop: &mut Stop<'_, impl Future<Output = ()>>,
+) -> Result<Option<StartState>> {
+    loop {
+        let state = bounded("reading the start state", connector.inspect()).await?;
+        let Some(pid) = state.slot.and_then(|slot| slot.active_pid) else {
+            *busy_since = None;
+            return Ok(Some(state));
+        };
+        let since = *busy_since.get_or_insert_with(Instant::now);
+        ensure!(
+            since.elapsed() < SLOT_BUSY_TIMEOUT,
+            "replication slot {SLOT} is in use by another connection (server process {pid}) \
+             after {} s: another pipeline is running on this slot",
+            SLOT_BUSY_TIMEOUT.as_secs()
+        );
+        debug!(pid, "the slot is still in use; waiting");
+        tokio::select! {
+            biased;
+            _ = stop.requested() => return Ok(None),
+            _ = tokio::time::sleep(SLOT_BUSY_POLL) => {}
+        }
+    }
 }
 
 /// One life of the two actors. `Ok` means a clean stop: `until` was reached or a stop was
@@ -175,16 +266,26 @@ async fn pipeline<S: Source, K: Sink>(
 async fn life<C: Connector>(
     connector: &mut C,
     once: bool,
+    restart: bool,
+    busy_since: &mut Option<Instant>,
     stop: &mut Stop<'_, impl Future<Output = ()>>,
 ) -> Result<()> {
-    let state = connector.inspect().await?;
-    debug!(
-        checkpoint = %lsn(state.checkpoint.unwrap_or(0)),
-        slot = ?state.slot,
-        "start check"
-    );
-    start_check(state.checkpoint, state.slot)?;
-    let start = state.checkpoint.unwrap_or(0);
+    let Some(state) = inspect_when_free(connector, busy_since, stop).await? else {
+        return Ok(());
+    };
+    debug!(?state, "start check");
+    let start = start_check(&state)?;
+    if restart {
+        // Restarts are repeated for as long as it takes, so someone has to see what the
+        // wait costs the source: the WAL its slot holds back.
+        let behind = state.wal_end.saturating_sub(start);
+        warn!(
+            checkpoint = %lsn(start),
+            wal_end = %lsn(state.wal_end),
+            behind_bytes = behind,
+            "starting again; the source keeps the WAL after the checkpoint"
+        );
+    }
     let until = once.then_some(state.wal_end);
     match until {
         Some(until) => info!(
@@ -195,7 +296,7 @@ async fn life<C: Connector>(
         ),
         None => info!(mode = %"streaming", start = %lsn(start), "consumer ready: public.orders"),
     }
-    let (source, sink) = connector.open(start).await?;
+    let (source, sink) = bounded("opening the source and the sink", connector.open(start)).await?;
     pipeline(source, sink, start, until, stop).await
 }
 
@@ -216,11 +317,12 @@ pub async fn run<C: Connector>(
     let mut random = seed;
     let mut attempt = 0;
     let mut run = 0u32;
+    let mut busy_since = None;
     loop {
         run += 1;
         let span = info_span!("stream", run);
         let started = Instant::now();
-        let result = life(connector, once, &mut stop)
+        let result = life(connector, once, run > 1, &mut busy_since, &mut stop)
             .instrument(span.clone())
             .await;
         let error = match result {
@@ -262,6 +364,7 @@ pub async fn run<C: Connector>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cdc_core::{SlotState, SourceId};
 
     #[test]
     fn only_classified_errors_are_retried() {
@@ -273,35 +376,81 @@ mod tests {
         assert!(!is_transient(&anyhow::Error::from(PeerStopped)));
     }
 
-    #[test]
-    fn start_check_rules() {
-        let slot = |confirmed| {
-            Some(SlotState {
+    /// A source at WAL position 0x900 with its slot at `confirmed`, and a sink that was set
+    /// up for it with the checkpoint 0x200.
+    fn state(confirmed: Option<Lsn>) -> StartState {
+        let source = SourceId::new("7000", "row_lab");
+        StartState {
+            source: source.clone(),
+            timeline: 1,
+            slot: Some(SlotState {
                 confirmed,
                 lost: false,
-            })
-        };
-        assert!(start_check(Some(0x200), slot(Some(0x200))).is_ok());
-        assert!(start_check(Some(0x200), slot(Some(0x100))).is_ok());
-        assert!(start_check(Some(0x200), slot(None)).is_ok());
-        // nothing stored yet: start wherever the slot is
-        assert!(start_check(None, slot(Some(0x100))).is_ok());
-
-        let ahead = start_check(Some(0x200), slot(Some(1 << 32))).unwrap_err();
-        assert!(ahead
-            .to_string()
-            .contains("is at 1/0, ahead of the sink checkpoint 0/200"));
-        let lost = SlotState {
-            confirmed: Some(0x100),
-            lost: true,
-        };
-        let lost = start_check(Some(0x200), Some(lost)).unwrap_err();
-        assert!(lost.to_string().contains("invalidated"));
-        let missing = start_check(Some(0x200), None).unwrap_err();
-        assert!(missing.to_string().contains("cdc setup"));
-        for fatal in [ahead, lost, missing] {
-            assert!(!is_transient(&fatal));
+                active_pid: None,
+            }),
+            wal_end: 0x900,
+            sink: SinkState::Initialised {
+                source,
+                timeline: 1,
+                checkpoint: 0x200,
+            },
         }
+    }
+
+    fn refused(state: StartState) -> String {
+        let error = start_check(&state).unwrap_err();
+        assert!(!is_transient(&error));
+        error.to_string()
+    }
+
+    #[test]
+    fn a_run_starts_at_the_sink_checkpoint() {
+        for confirmed in [Some(0x200), Some(0x100), None] {
+            assert_eq!(start_check(&state(confirmed)).unwrap(), 0x200);
+        }
+        // The checkpoint may be exactly the end of the WAL: an idle source.
+        let mut idle = state(Some(0x200));
+        idle.wal_end = 0x200;
+        assert_eq!(start_check(&idle).unwrap(), 0x200);
+    }
+
+    #[test]
+    fn start_check_refuses_a_slot_that_lost_changes() {
+        let ahead = refused(state(Some(1 << 32)));
+        assert!(ahead.contains("is at 1/0, ahead of the sink checkpoint 0/200"));
+
+        let mut lost = state(Some(0x100));
+        lost.slot.as_mut().unwrap().lost = true;
+        assert!(refused(lost).contains("invalidated"));
+
+        let mut missing = state(Some(0x100));
+        missing.slot = None;
+        assert!(refused(missing).contains("cdc setup"));
+    }
+
+    #[test]
+    fn start_check_refuses_a_sink_that_does_not_match_the_source() {
+        let mut new = state(Some(0x200));
+        new.sink = SinkState::Uninitialised;
+        assert!(refused(new).contains("the sink is not initialised"));
+
+        let mut other = state(Some(0x200));
+        other.source = SourceId::new("7001", "row_lab");
+        assert!(refused(other).contains("set up for 7000/row_lab, this source is 7001/row_lab"));
+        // Another database of the same server is another source.
+        let mut other = state(Some(0x200));
+        other.source = SourceId::new("7000", "shop");
+        assert!(refused(other).contains("a different source"));
+
+        let mut promoted = state(Some(0x200));
+        promoted.timeline = 2;
+        assert!(refused(promoted).contains("is on timeline 2, the sink was set up on timeline 1"));
+
+        // The slot went back with the server, so it is not ahead; the WAL end gives it away.
+        let mut rewound = state(Some(0x100));
+        rewound.wal_end = 0x180;
+        assert!(refused(rewound)
+            .contains("the sink checkpoint 0/200 is beyond the end of the source's WAL 0/180"));
     }
 
     #[test]

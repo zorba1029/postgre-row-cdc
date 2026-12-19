@@ -1,22 +1,35 @@
 #!/bin/sh
-# Checks completion conditions 2-9 of notes/v0.2-spec.md in streaming mode.
-# Uses its own throw-away PostgreSQL container on port 55433; the lab database is not touched.
+# Checks completion conditions 2-9 of notes/v0.2-spec.md with source and sink in different
+# PostgreSQL servers, and conditions 1, 2, 3, 4 and 6 of notes/v0.4-spec.md: nothing of the
+# pipeline is stored in the source (sep), the pipeline's role may replicate and nothing else
+# and owns nothing (role), an idle pipeline makes the source write no WAL (i7), a sink that
+# does not fit the source is refused (match), one pipeline per slot (one).
+# The pipeline connects to the source as cdc_replicator in every condition.
+# Uses its own throw-away containers on ports 55433 (source) and 55443 (sink); the lab is not touched.
 #   BIG_ROWS=1000000  rows of the single large transaction (condition 9)
 #   ROUNDS=12         crash rounds (condition 3)
 #   RSS_LIMIT_MB=100  memory bound for condition 9
-#   ONLY="4 6"        run only these conditions
+#   QUIET_SECS=600    how long the idle pipeline is watched for a false restart (quiet)
+#   LOAD_SEED=1  LOAD_SESSIONS=6  LOAD_TRANSACTIONS=300  LOAD_BIG_ROWS=20000   the workload (load)
+#   ONLY="4 6"        run only these conditions (i7 alone takes three minutes)
 set -eu
 C=pg-row-cdc-verify
 BIG_ROWS=${BIG_ROWS:-1000000}
 ROUNDS=${ROUNDS:-12}
 RSS_LIMIT_MB=${RSS_LIMIT_MB:-100}
-ONLY=${ONLY:-"4 6 5 stop 3 9 8 7"}
-export DATABASE_URL=postgresql://postgres:local_only@127.0.0.1:55433/row_lab
+QUIET_SECS=${QUIET_SECS:-600}
+ONLY=${ONLY:-"4 6 5 stop 3 9 match one 8 7 hang quiet load i7"}
+LOAD_SEED=${LOAD_SEED:-1}
+LOAD_SESSIONS=${LOAD_SESSIONS:-6}
+LOAD_TRANSACTIONS=${LOAD_TRANSACTIONS:-300}
+LOAD_BIG_ROWS=${LOAD_BIG_ROWS:-20000}
+SOURCE_PORT=55433
+SINK_PORT=55443
 bin=./target/debug
+. scripts/pair.sh
 logs=$(mktemp -d)
 pids=""
 
-q() { docker exec -i $C psql -XAtq -v ON_ERROR_STOP=1 -U postgres -d row_lab -c "$1"; }
 pass() { echo "PASS  $*"; }
 fail() {
   echo "FAIL  $*"
@@ -25,26 +38,15 @@ fail() {
 }
 cleanup() {
   for p in $pids; do kill -9 "$p" 2>/dev/null || :; done
-  docker stop $C >/dev/null 2>&1 || :
+  pair_stop
   rm -rf "$logs"
 }
 trap cleanup EXIT
 
-# Starts a fresh database; arguments are extra server settings.
+# Starts a fresh source and sink; arguments are extra server settings of the source.
 pg_start() {
-  docker stop $C >/dev/null 2>&1 || :
-  docker run -d --rm --name $C -p 127.0.0.1:55433:5432 -e POSTGRES_PASSWORD=local_only \
-    -e POSTGRES_DB=row_lab postgres:17-alpine postgres -c wal_level=logical "$@" >/dev/null
-  pg_wait
-  "$bin/cdc" setup
+  pair_start "$@" || fail "databases did not start"
   q "CREATE TABLE other(x int)"
-}
-pg_wait() {
-  for _ in $(seq 1 60); do
-    if q "SELECT 1" >/dev/null 2>&1; then sleep 1; q "SELECT 1" >/dev/null 2>&1 && return 0; fi
-    sleep 1
-  done
-  fail "database did not start"
 }
 consumer_start() { # name [args]
   name=$1
@@ -54,7 +56,7 @@ consumer_start() { # name [args]
   pids="$pids $cp"
 }
 alive() { kill -0 "$cp" 2>/dev/null; }
-events() { q "SELECT count(*) FROM row_events"; }
+events() { qs "SELECT count(*) FROM row_events"; }
 wait_events() { # count seconds
   for _ in $(seq 1 "$2"); do
     [ "$(events)" -ge "$1" ] && return 0
@@ -62,10 +64,15 @@ wait_events() { # count seconds
   done
   return 1
 }
-# Condition 2: replaying row_events gives exactly the rows of public.orders.
-state_ok() { [ -z "$(docker exec -i $C psql -XAtq -U postgres -d row_lab <sql/state-check.sql)" ]; }
+# Condition 2: the table rebuilt from the sink's row_events equals the source's public.orders.
+state_ok() { "$bin/verifier" state >"$logs/state" 2>&1; }
 flush_is_checkpoint() {
-  [ "$(q "SELECT confirmed_flush_lsn = end_lsn FROM pg_replication_slots JOIN row_checkpoint USING(slot_name)")" = t ]
+  [ "$(q "SELECT confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name='row_lab_slot'")" = \
+    "$(qs "SELECT end_lsn FROM row_checkpoint WHERE slot_name='row_lab_slot'")" ]
+}
+# The pipeline stores nothing in the source (notes/v0.4-spec.md, condition 1).
+source_is_clean() {
+  [ "$(q "SELECT count(*) FROM pg_class WHERE relname IN ('row_events','row_checkpoint')")" = 0 ]
 }
 walsender() { q "SELECT pid FROM pg_stat_replication WHERE application_name='pg-row-cdc'"; }
 restarts() { grep -c restarting "$logs/$1" || :; }
@@ -85,17 +92,22 @@ c6() { # recovery after a lost connection
   q "SELECT pg_terminate_backend($(walsender))" >/dev/null
   "$bin/producer" create after-walsender 1 >/dev/null
   wait_events $((n + 1)) 15 || fail "6 no recovery after walsender termination"
-  q "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name='pg-row-cdc-sink'" >/dev/null
+  qs "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name='pg-row-cdc-sink'" >/dev/null
   "$bin/producer" create after-sink 1 >/dev/null
   wait_events $((n + 2)) 15 || fail "6 no recovery after sink termination"
-  docker restart -t 5 $C >/dev/null
-  pg_wait
+  docker restart -t 5 "$C" >/dev/null
+  pg_wait "$C" row_lab || fail "6 source did not come back"
   "$bin/producer" create after-restart 1 >/dev/null
-  wait_events $((n + 3)) 40 || fail "6 no recovery after database restart"
+  wait_events $((n + 3)) 40 || fail "6 no recovery after source restart"
+  # Only the sink goes away; the source keeps running and keeps the WAL.
+  docker restart -t 5 "$S" >/dev/null
+  "$bin/producer" create during-sink-restart 1 >/dev/null
+  pg_wait "$S" row_sink || fail "6 sink did not come back"
+  wait_events $((n + 4)) 40 || fail "6 no recovery after sink restart"
   alive || fail "6 consumer exited"
-  [ "$(restarts main)" -ge 3 ] || fail "6 expected three restarts"
+  [ "$(restarts main)" -ge 4 ] || fail "6 expected four restarts"
   state_ok || fail "6 state differs"
-  pass "6 reconnect: recovered from walsender, sink and database restart ($(restarts main) restarts)"
+  pass "6 reconnect: recovered from walsender, sink connection, source restart and sink restart ($(restarts main) restarts)"
 }
 
 c5() { # the connection survives a sink that is stuck longer than wal_sender_timeout (5 s)
@@ -103,7 +115,7 @@ c5() { # the connection survives a sink that is stuck longer than wal_sender_tim
   sender=$(walsender)
   r=$(restarts main)
   echo "BEGIN; LOCK TABLE row_events IN SHARE MODE; SELECT pg_sleep(15); COMMIT;" |
-    docker exec -i $C psql -Xq -U postgres -d row_lab >/dev/null 2>&1 &
+    docker exec -i "$S" psql -Xq -U postgres -d row_sink >/dev/null 2>&1 &
   sleep 1
   q "INSERT INTO orders(customer,total_cents) SELECT 'backpressure', g FROM generate_series(1,30000) g"
   sleep 11
@@ -176,6 +188,255 @@ c9() { # one large transaction does not grow memory
   pass "9 large transaction: $BIG_ROWS rows in $(($(date +%s) - started)) s, peak RSS $((max / 1024)) MB"
 }
 
+# refused LABEL LOG TEXT: a run ends at once with TEXT, without a retry.
+refused() {
+  rc=0
+  "$bin/cdc" --once >"$logs/$2" 2>&1 || rc=$?
+  [ "$rc" != 0 ] && [ "$rc" != 86 ] || fail "match $1: the run started"
+  grep -q "$3" "$logs/$2" || fail "match $1: wrong message"
+  [ "$(restarts "$2")" = 0 ] || fail "match $1: retried"
+}
+
+cmatch() { # a sink that does not fit the source is refused
+  qs "CREATE TABLE keep AS TABLE row_checkpoint"
+  put_back() { qs "TRUNCATE row_checkpoint; INSERT INTO row_checkpoint TABLE keep"; }
+  qs "TRUNCATE row_checkpoint"
+  refused "empty sink" uninitialised "the sink is not initialised"
+  put_back
+  qs "UPDATE row_checkpoint SET system_identifier = '1'"
+  refused "sink of another source" other "a different source"
+  put_back
+  qs "UPDATE row_checkpoint SET timeline = timeline + 1"
+  refused "timeline" timeline "is on timeline"
+  put_back
+  # As after the source was taken back to an earlier state: its WAL ends before the checkpoint.
+  qs "UPDATE row_checkpoint SET end_lsn = 'FFFF/0'"
+  refused "source taken back" rewound "beyond the end of the source's WAL"
+  put_back
+  qs "DROP TABLE keep"
+  # The source under another host name, given as the sink.
+  CDC_SINK_URL=postgresql://postgres:local_only@localhost:$SOURCE_PORT/row_lab \
+    refused "sink is the source" same "source and sink are the same database"
+  "$bin/cdc" --once >"$logs/fits" 2>&1 || fail "match: a fitting sink was refused"
+  state_ok || fail "match state differs"
+  pass "match: refused an empty sink, a sink of another source, another timeline, a source taken back, and the source as its own sink"
+}
+
+cone() { # one pipeline per slot and per sink
+  consumer_start first
+  sleep 2
+  alive || fail "one: consumer did not start"
+  t0=$(date +%s)
+  rc=0
+  "$bin/cdc" >"$logs/second" 2>&1 || rc=$?
+  waited=$(($(date +%s) - t0))
+  [ "$rc" != 0 ] || fail "one: a second pipeline ran"
+  grep -q "in use by another connection" "$logs/second" || fail "one: wrong message"
+  [ "$waited" -ge 25 ] || fail "one: the second pipeline gave up after $waited s"
+  alive || fail "one: the first pipeline stopped"
+  # A killed pipeline's connection may still be known to the server: the next start waits.
+  kill -9 "$cp"
+  wait "$cp" 2>/dev/null || :
+  "$bin/cdc" --once >"$logs/after-kill" 2>&1 || fail "one: no start right after a kill"
+  # Another pipeline opens the sink while this one is running: this one must end.
+  consumer_start old
+  sleep 2
+  qs "UPDATE row_checkpoint SET generation = generation + 1, owner = 'another-pipeline'"
+  "$bin/producer" create fenced 1 >/dev/null
+  for _ in $(seq 1 15); do
+    alive || break
+    sleep 1
+  done
+  alive && fail "one: a superseded pipeline kept running"
+  rc=0
+  wait "$cp" || rc=$?
+  [ "$rc" != 0 ] || fail "one: a superseded pipeline ended with code 0"
+  grep -q "superseded" "$logs/old" || fail "one: wrong message for a superseded pipeline"
+  [ "$(restarts old)" = 0 ] || fail "one: a superseded pipeline retried"
+  "$bin/cdc" --once >"$logs/takeover" 2>&1 || fail "one: the next pipeline did not start"
+  # Superseded while there is nothing to commit, then restarted for another reason (its sink
+  # connections are closed): it must end, not open the sink again and take it back.
+  consumer_start idle-old
+  sleep 2
+  qs "UPDATE row_checkpoint SET generation = generation + 1, owner = 'another-pipeline'"
+  taken=$(qs "SELECT generation FROM row_checkpoint")
+  qs "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name LIKE 'pg-row-cdc-sink%'" >/dev/null
+  # An idle pipeline uses its sink at the next idle advance, at most 10 s away.
+  for _ in $(seq 1 40); do
+    alive || break
+    sleep 1
+  done
+  alive && fail "one: a pipeline superseded while idle kept running"
+  rc=0
+  wait "$cp" || rc=$?
+  [ "$rc" != 0 ] || fail "one: a pipeline superseded while idle ended with code 0"
+  grep -q "superseded" "$logs/idle-old" || fail "one: wrong message for a pipeline superseded while idle"
+  [ "$(qs "SELECT generation FROM row_checkpoint")" = "$taken" ] || fail "one: the superseded pipeline opened the sink again"
+  "$bin/cdc" --once >"$logs/takeover2" 2>&1 || fail "one: the next pipeline did not start"
+  state_ok || fail "one state differs"
+  pass "one: second pipeline ended after $waited s, start right after kill -9, superseded pipeline ended at its commit, and while idle at its restart"
+}
+
+ci7() { # an idle pipeline does not make the source write WAL
+  # Fixed settings: nothing but the checkpointer writes WAL on its own, every 30 s at most.
+  pg_start -c autovacuum=off -c checkpoint_timeout=30s
+  # WAL written in 45 s, measured after the server has come to rest: a checkpoint and the
+  # snapshot record that follows it are behind, and no further one is due without new WAL.
+  quiet() {
+    q "INSERT INTO other SELECT generate_series(1,1000)"
+    sleep 50
+    w0=$(q "SELECT pg_current_wal_lsn()")
+    sleep 45
+    q "SELECT pg_current_wal_lsn() - '$w0'"
+  }
+  without=$(quiet)
+  consumer_start idle
+  sleep 2
+  alive || fail "i7 consumer did not start"
+  before=$(q "SELECT confirmed_flush_lsn FROM pg_replication_slots")
+  with=$(quiet)
+  alive || fail "i7 consumer exited"
+  [ "$(restarts idle)" = 0 ] || fail "i7 the pipeline started again on an idle source"
+  [ "$(q "SELECT confirmed_flush_lsn > '$before' FROM pg_replication_slots")" = t ] || fail "i7 slot did not advance"
+  [ "$with" = "$without" ] || fail "i7 source wrote $with bytes of WAL with the pipeline, $without without"
+  kill -TERM "$cp"
+  wait "$cp" || :
+  pass "i7 idle source: $without bytes of WAL in 45 s without the pipeline, $with with it; the slot advanced meanwhile"
+}
+
+said() { # name text seconds: the text appears in the log within that time
+  for _ in $(seq 1 "$3"); do
+    grep -q "$2" "$logs/$1" && return 0
+    sleep 1
+  done
+  return 1
+}
+
+chang() { # a server that is connected but does not answer (condition 5 of v0.4)
+  pg_start -c wal_sender_timeout=10s
+  consumer_start hang
+  sleep 3
+  alive || fail "hang consumer did not start"
+  "$bin/producer" create before 1 >/dev/null
+  wait_events 1 15 || fail "hang nothing stored before"
+  # The source is frozen: its connections stay open and say nothing. Nothing is in flight.
+  docker pause "$C" >/dev/null
+  said hang "the source sent nothing for 10 s" 20 || {
+    docker unpause "$C" >/dev/null
+    fail "hang the silent source was not noticed"
+  }
+  sleep 15
+  alive || {
+    docker unpause "$C" >/dev/null
+    fail "hang consumer exited while the source was frozen"
+  }
+  docker unpause "$C" >/dev/null
+  "$bin/producer" create after-source 1 >/dev/null
+  wait_events 2 60 || fail "hang no recovery after the source came back"
+  source_restarts=$(restarts hang)
+  # The sink is frozen while rows are on the way to it.
+  docker pause "$S" >/dev/null
+  q "INSERT INTO orders(customer,total_cents) SELECT 'frozen-sink', g FROM generate_series(1,5000) g"
+  said hang "the sink did not answer" 45 || {
+    docker unpause "$S" >/dev/null
+    fail "hang the silent sink was not noticed"
+  }
+  sleep 15
+  alive || {
+    docker unpause "$S" >/dev/null
+    fail "hang consumer exited while the sink was frozen"
+  }
+  docker unpause "$S" >/dev/null
+  wait_events 5002 90 || fail "hang no recovery after the sink came back"
+  alive || fail "hang consumer exited"
+  grep -q "the source keeps the WAL" "$logs/hang" || fail "hang no warning about the WAL held back"
+  state_ok || fail "hang state differs"
+  kill -TERM "$cp"
+  wait "$cp" || :
+  pass "hang: source frozen, then sink frozen, each until 15 s after the pipeline noticed (limits: 10 s of silence, 30 s for a call); restarted $source_restarts and $(($(restarts hang) - source_restarts)) times, caught up, state identical"
+}
+
+cquiet() { # an idle source is not taken for a dead one (condition 5 of v0.4)
+  pg_start -c wal_sender_timeout=10s -c autovacuum=off
+  consumer_start quiet
+  sleep 3
+  alive || fail "quiet consumer did not start"
+  sender=$(walsender)
+  replied=$(q "SELECT reply_time FROM pg_stat_replication WHERE pid=$sender")
+  sleep "$QUIET_SECS"
+  alive || fail "quiet consumer exited"
+  [ "$(restarts quiet)" = 0 ] || fail "quiet the pipeline started again $(restarts quiet) time(s) on an idle source"
+  [ "$(walsender)" = "$sender" ] || fail "quiet the connection was replaced"
+  # The server asked and was answered: that is what keeps the connection known to be alive.
+  [ "$(q "SELECT reply_time > '$replied' FROM pg_stat_replication WHERE pid=$sender")" = t ] ||
+    fail "quiet the server heard nothing from the pipeline"
+  "$bin/producer" create after-quiet 1 >/dev/null
+  wait_events 1 15 || fail "quiet nothing stored afterwards"
+  kill -TERM "$cp"
+  wait "$cp" || :
+  pass "quiet: $QUIET_SECS s on an idle source with wal_sender_timeout=10s: no restart, same connection"
+}
+
+# caught_up SECONDS: the checkpoint reaches the end of the WAL as it is now.
+caught_up() {
+  target=$(q "SELECT pg_current_wal_lsn()")
+  for _ in $(seq 1 "$1"); do
+    [ "$(qs "SELECT end_lsn >= '$target'::pg_lsn FROM row_checkpoint")" = t ] && return 0
+    alive || return 1
+    sleep 1
+  done
+  return 1
+}
+
+cload() { # the seeded workload: reproducible (condition 9 of v0.4) and stored as it was written
+  load="load --seed $LOAD_SEED --sessions $LOAD_SESSIONS --transactions $LOAD_TRANSACTIONS --big-rows $LOAD_BIG_ROWS --two-phase"
+  settings="-c logical_decoding_work_mem=64kB -c max_prepared_transactions=20 -c deadlock_timeout=100ms"
+  # First run, without a pipeline.
+  # shellcheck disable=SC2086
+  pg_start $settings
+  # shellcheck disable=SC2086
+  "$bin/producer" $load --sql-log "$logs/sql1" >"$logs/load1" 2>"$logs/load1.err" || fail "load first run failed"
+  # Second run, in a new source, with the pipeline running.
+  # shellcheck disable=SC2086
+  pg_start $settings
+  "$bin/verifier" reference start >"$logs/reference" 2>&1 || fail "load the reference slot was not created"
+  consumer_start load
+  sleep 2
+  alive || fail "load consumer did not start"
+  # shellcheck disable=SC2086
+  "$bin/producer" $load --sql-log "$logs/sql2" --journal "$logs/journal" >"$logs/load2" 2>"$logs/load2.err" ||
+    fail "load second run failed"
+  diff -r "$logs/sql1" "$logs/sql2" >/dev/null || fail "load the two runs sent different SQL"
+  [ "$(cat "$logs"/sql2/*.sql | wc -l)" -gt 1000 ] || fail "load the SQL log is nearly empty"
+  result=$(cat "$logs/load2")
+  case $result in *" unknown=0 "*) ;; *) fail "load an outcome is unknown without a fault: $result" ;; esac
+  case $result in *" failed=0 "*) fail "load no transaction was ended by the server (no deadlock): $result" ;; esac
+  caught_up 300 || fail "load the pipeline did not catch up"
+  state_ok || fail "load state differs"
+  [ "$(restarts load)" = 0 ] || fail "load the pipeline restarted"
+  # What the workload is meant to make the server do.
+  spilled=$(q "SELECT spill_txns FROM pg_stat_replication_slots WHERE slot_name='row_lab_slot'")
+  [ "$spilled" -gt 0 ] || fail "load no transaction was spilled to disk by the server"
+  toasted=$(q "SELECT count(*) FROM public.orders WHERE pg_column_size(note) > 2000")
+  [ "$toasted" -gt 0 ] || fail "load no long value is left in the table"
+  [ "$(q "SELECT count(*) FROM pg_prepared_xacts")" = 0 ] || fail "load a prepared transaction is left"
+  [ "$(q "SELECT count(*) FROM public.load_other")" -gt 0 ] || fail "load nothing was written outside the publication"
+  # Markers: every transaction recorded as committed is in the sink once, and no other.
+  want=$(grep '"outcome":"committed"' "$logs/journal" | grep -vc '"marker":null' || :)
+  got=$(qs "SELECT count(*) || ' ' || count(DISTINCT event->'after'->>'origin') FROM row_events
+    WHERE event->>'op'='INSERT' AND event->'after'->>'customer'='marker'")
+  [ "$got" = "$want $want" ] || fail "load $want transactions committed, the sink has markers: $got"
+  # Every change the server decoded, one by one, and what the generator recorded.
+  "$bin/verifier" events --wait 120 >"$logs/events" 2>&1 || fail "load the events differ from the reference"
+  "$bin/verifier" journal "$logs/journal" >"$logs/journal.out" 2>&1 || fail "load the events differ from the journal"
+  [ "$(q "SELECT count(*) FROM pg_replication_slots")" = 1 ] || fail "load the reference slot is left"
+  kill -TERM "$cp"
+  wait "$cp" || fail "load the pipeline did not stop cleanly"
+  pass "load: two runs of seed $LOAD_SEED sent the same SQL; $result; $(events) events, state identical; $spilled transactions spilled to disk, $toasted long values"
+  pass "load: $(grep '^events ' "$logs/events")"
+  pass "load: $(grep '^journal ' "$logs/journal.out")"
+}
+
 c8() { # refuses to start when the slot is ahead of the checkpoint
   "$bin/producer" create skipped 1 >/dev/null
   q "SELECT pg_replication_slot_advance('row_lab_slot', pg_current_wal_lsn())" >/dev/null
@@ -193,7 +454,7 @@ c7() { # an invalidated slot ends the process instead of a retry loop
   sleep 2
   # Hold the sink so the slot cannot advance, then produce more WAL than the slot may keep.
   echo "BEGIN; LOCK TABLE row_events, row_checkpoint IN SHARE MODE; SELECT pg_sleep(20); COMMIT;" |
-    docker exec -i $C psql -Xq -U postgres -d row_lab >/dev/null 2>&1 &
+    docker exec -i "$S" psql -Xq -U postgres -d row_sink >/dev/null 2>&1 &
   sleep 1
   "$bin/producer" create stuck 1 >/dev/null
   q "INSERT INTO other SELECT generate_series(1,600000)"
@@ -219,6 +480,8 @@ pg_start -c wal_sender_timeout=5s
 consumer_start main
 sleep 2
 alive || fail "consumer did not start"
+[ "$(q "SELECT usename FROM pg_stat_replication WHERE application_name='pg-row-cdc'")" = cdc_replicator ] ||
+  fail "role: the pipeline is not connected as cdc_replicator"
 for c in 4 6 5; do
   if wants $c; then c$c; fi
 done
@@ -226,7 +489,33 @@ if wants stop; then cstop; else
   kill -TERM "$cp"
   wait "$cp" || :
 fi
-for c in 3 9 8 7; do
+for c in 3 9; do
+  if wants $c; then c$c; fi
+done
+source_is_clean || fail "the source holds tables of the pipeline"
+pass "separation: no row_events or row_checkpoint in the source"
+# The role everything above ran with. The server must refuse it the table, and it must own
+# nothing: neither in this database nor among the objects shared by all databases.
+denied() { # role sql
+  if out=$(as "$1" "$2" 2>&1); then fail "role: $1 was allowed: $2"; fi
+  case $out in *"permission denied"*) ;; *) fail "role: $1, $2: $out" ;; esac
+}
+[ "$(as cdc_replicator "SELECT current_user")" = cdc_replicator ] || fail "role: cannot log in"
+denied cdc_replicator "SELECT count(*) FROM public.orders"
+denied cdc_replicator "INSERT INTO public.orders(customer,total_cents) VALUES ('x',1)"
+denied cdc_replicator "UPDATE public.orders SET note='x'"
+denied cdc_replicator "DELETE FROM public.orders"
+denied cdc_replicator "CREATE TABLE public.mine(x int)"
+denied cdc_verifier "INSERT INTO public.orders(customer,total_cents) VALUES ('x',1)"
+denied cdc_verifier "CREATE TABLE public.mine(x int)"
+as cdc_verifier "SELECT count(*) FROM public.orders" >/dev/null || fail "role: the verifier cannot read the table"
+owned=$(q "SELECT (SELECT count(*) FROM pg_class WHERE relowner IN ('cdc_replicator'::regrole,'cdc_verifier'::regrole))
+  + (SELECT count(*) FROM pg_shdepend WHERE refobjid IN ('cdc_replicator'::regrole,'cdc_verifier'::regrole) AND deptype='o')")
+[ "$owned" = 0 ] || fail "role: the roles own $owned object(s)"
+attrs=$(q "SELECT string_agg(rolname || ':' || rolsuper::int || rolcreatedb::int || rolcreaterole::int || rolbypassrls::int || rolreplication::int, ' ' ORDER BY rolname) FROM pg_roles WHERE rolname IN ('cdc_replicator','cdc_verifier')")
+[ "$attrs" = "cdc_replicator:00001 cdc_verifier:00001" ] || fail "role: attributes are $attrs"
+pass "role: the pipeline ran as cdc_replicator; the server refuses it reading and writing the table and creating objects; the roles own nothing"
+for c in match one 8 7 hang quiet load i7; do
   if wants $c; then c$c; fi
 done
 echo "ALL PASS: $ONLY"

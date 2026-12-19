@@ -5,7 +5,8 @@
 //! `make sim SEEDS=5000 START=1` runs many seeds; `SIM_SEED=n` runs one and prints its record.
 use cdc_engine::supervisor;
 use cdc_testkit::{
-    check, FakeConnector, Faults, Plan, Record, Rng, Script, Shape, SinkMode, Violation, World,
+    check, Disaster, FakeConnector, Faults, Plan, Record, Rng, Script, Shape, SinkMode, Violation,
+    World,
 };
 use std::time::Duration;
 use tokio::runtime::Builder;
@@ -34,7 +35,8 @@ struct Scenario {
     faults: Faults,
     /// One entry per life that is cut short, then a last life without faults.
     lives: Vec<Plan>,
-    slot_is_lost: bool,
+    /// What strikes from outside, if anything. The pipeline must then refuse to go on.
+    disaster: Option<Disaster>,
 }
 
 fn scenario(seed: u64, script: &Script) -> Scenario {
@@ -57,28 +59,42 @@ fn scenario(seed: u64, script: &Script) -> Scenario {
         max_delay_ms: u64::from(pick(&[0, 5, 40])),
         sink_stalls: pick(&[0, 0, 200, 1000]),
         keepalive_in_transaction: pick(&[0, 5, 50]),
+        // Less than the pipeline is willing to wait for (30 s).
+        slot_busy: pick(&[0, 3, 20]),
+        superseded_unclear: pick(&[0, 1, 3]),
+        write_hangs: pick(&[0, 30_000, 90_000]),
+        commit_hangs: pick(&[0, 20, 80]),
+        source_silent: pick(&[0, 20_000, 60_000]),
+        open_unconfirmed: pick(&[0, 3, 10]),
+        connect_hangs: pick(&[0, 5, 20]),
     };
     // About as many calls as one pass over the script takes.
     let calls = 3 * script.rows() as u64 + 6 * script.transactions.len() as u64 + 20;
-    let slot_is_lost = rng.one_in(15);
+    let disaster = rng
+        .one_in(5)
+        .then(|| Disaster::ALL[rng.below(Disaster::ALL.len() as u64) as usize]);
     let mut lives = vec![];
     for _ in 0..rng.below(6) {
         let at = Some(rng.between(1, calls));
-        lives.push(if rng.one_in(3) {
-            Plan {
+        lives.push(match rng.below(6) {
+            0 | 1 => Plan {
                 stop_at: at,
                 ..Plan::default()
-            }
-        } else {
-            Plan {
+            },
+            // Another pipeline takes the sink over while this one is running.
+            2 => Plan {
+                rival_at: at,
+                ..Plan::default()
+            },
+            _ => Plan {
                 crash_at: at,
                 ..Plan::default()
-            }
+            },
         });
     }
-    if slot_is_lost {
+    if let Some(disaster) = disaster {
         lives.push(Plan {
-            lose_slot_at: Some(rng.between(1, calls)),
+            disaster_at: Some((rng.between(1, calls), disaster)),
             ..Plan::default()
         });
     }
@@ -86,7 +102,7 @@ fn scenario(seed: u64, script: &Script) -> Scenario {
         mode,
         faults,
         lives,
-        slot_is_lost,
+        disaster,
     }
 }
 
@@ -162,28 +178,27 @@ fn run(seed: u64) -> (World, Result<(), String>) {
 fn play(world: &World, scenario: &Scenario, seed: u64) -> Result<(), String> {
     let fail = |what: String| Err(what);
 
-    let mut lost = false;
     for (n, plan) in scenario.lives.iter().enumerate() {
-        match life(world, *plan, seed.wrapping_add(n as u64)) {
+        let end = life(world, *plan, seed.wrapping_add(n as u64));
+        let struck = world.state().struck;
+        match end {
             End::CaughtUp | End::Crashed | End::Stopped => {}
-            End::Fatal(e) if world.state().slot_lost && e.contains("replication slot") => {
-                lost = true;
-                break;
-            }
+            // Taken over by another pipeline: this one must end, and the next life is the
+            // newest sink again.
+            End::Fatal(e) if plan.rival_at.is_some() && e.contains("superseded") => {}
+            End::Fatal(e) if struck.is_some_and(|d| e.contains(d.refusal())) => break,
             End::Fatal(e) => return fail(format!("life {n} failed: {e}")),
             End::Stuck => return fail(format!("life {n} made no progress")),
         }
     }
-    if scenario.slot_is_lost && !lost {
-        // The slot was lost after the last call of that life, or the life ended first.
-        lost = world.state().slot_lost;
-    }
 
-    let mut violations = if lost {
+    let mut violations = if let Some(disaster) = scenario.disaster {
+        // It happens at the latest now, if the life it was planned for ended before.
+        world.strike(disaster);
         // The pipeline must refuse to go on, and what it stored must still be right.
         match live(world, Plan::default(), seed, false) {
-            End::Fatal(e) if e.contains("replication slot") => {}
-            other => return fail(format!("ran on with a lost slot: {other:?}")),
+            End::Fatal(e) if e.contains(disaster.refusal()) => {}
+            other => return fail(format!("ran on after {disaster:?}: {other:?}")),
         }
         let mut found = check(world, LIMIT);
         found.retain(|v| !matches!(v, Violation::Missing { .. } | Violation::Stalled { .. }));
@@ -254,7 +269,7 @@ fn seeds_hold_the_invariants() {
                 println!("  {record:?}");
             }
             println!(
-                "  confirmed {:X}, checkpoint {:X?}, durable {:X}, last end {:X}, wal end {:X}",
+                "  confirmed {:X}, checkpoint {:X}, durable {:X}, last end {:X}, wal end {:X}",
                 state.confirmed,
                 state.checkpoint,
                 state.durable,
@@ -326,7 +341,8 @@ fn a_seed_repeats_exactly() {
 
 #[test]
 fn scenarios_cover_both_sinks_and_every_disruption() {
-    let (mut modes, mut crashes, mut stops, mut lost) = (vec![], 0, 0, 0);
+    let (mut modes, mut crashes, mut stops, mut rivals) = (vec![], 0, 0, 0);
+    let mut disasters = vec![];
     for seed in 1..=200 {
         let script = Script::generate(seed, Shape::default());
         let scenario = scenario(seed, &script);
@@ -341,11 +357,19 @@ fn scenarios_cover_both_sinks_and_every_disruption() {
             .iter()
             .filter(|p| p.stop_at.is_some())
             .count();
-        lost += usize::from(scenario.slot_is_lost);
+        rivals += scenario
+            .lives
+            .iter()
+            .filter(|p| p.rival_at.is_some())
+            .count();
+        disasters.extend(scenario.disaster);
     }
     assert!(modes.contains(&SinkMode::Transactional) && modes.contains(&SinkMode::Append));
     assert!(
-        crashes > 100 && stops > 50 && lost > 3,
-        "{crashes} {stops} {lost}"
+        crashes > 100 && stops > 50 && rivals > 30,
+        "{crashes} {stops} {rivals}"
     );
+    for disaster in Disaster::ALL {
+        assert!(disasters.contains(&disaster), "{disaster:?} never happens");
+    }
 }

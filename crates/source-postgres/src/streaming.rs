@@ -11,17 +11,17 @@ const PUBLICATION: &str = "row_lab_pub";
 /// Replication connection settings from the same URL the SQL connection uses.
 /// `start` is both where the server starts sending and what is reported as flushed.
 pub fn replication_config(url: &str, start: Lsn) -> Result<ReplicationConfig> {
-    let pg: tokio_postgres::Config = url.parse().context("invalid DATABASE_URL")?;
+    let pg: tokio_postgres::Config = url.parse().context("invalid source URL")?;
     let host = match pg.get_hosts().first() {
         Some(Host::Tcp(host)) => host.clone(),
-        _ => bail!("DATABASE_URL needs a TCP host"),
+        _ => bail!("the source URL needs a TCP host"),
     };
     let password = String::from_utf8(pg.get_password().unwrap_or_default().to_vec())?;
     Ok(ReplicationConfig::new(
         host,
-        pg.get_user().context("DATABASE_URL needs a user")?,
+        pg.get_user().context("the source URL needs a user")?,
         password,
-        pg.get_dbname().context("DATABASE_URL needs a database")?,
+        pg.get_dbname().context("the source URL needs a database")?,
         SLOT,
         PUBLICATION,
     )
