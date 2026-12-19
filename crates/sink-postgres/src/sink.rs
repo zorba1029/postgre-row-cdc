@@ -198,7 +198,9 @@ impl PgSink {
             .prepare(
                 "INSERT INTO public.row_schemas
  (relation_oid,version,schema_name,table_name,replica_identity,columns,first_commit_lsn)
- VALUES ($1,$2,$3,$4,$5::text::\"char\",$6,$7::text::pg_lsn)",
+ SELECT o, v, s, t, i::\"char\", c, f
+ FROM unnest($1::oid[],$2::int4[],$3::text[],$4::text[],$5::text[],$6::jsonb[],$7::text[]::pg_lsn[])
+      AS u(o,v,s,t,i,c,f)",
             )
             .await?;
         // Only the sink that was opened last may commit: the position moves only where the
@@ -256,6 +258,13 @@ impl PgSink {
             newest.push((relation, row.get(1)));
         }
         let versions = Versions::new(newest);
+        // From here on this connection writes only inside a transaction it has begun
+        // itself (`BEGIN READ WRITE`). The statements of a sink transaction are sent
+        // without waiting for the answer to the one before; should the transaction not
+        // have begun, none of them may take effect alone, and this makes the server refuse
+        // them.
+        db.batch_execute("SET default_transaction_read_only = on")
+            .await?;
         debug!(generation, floor = %lsn(floor), tables = versions.tables(), "sink opened");
         Ok(Self {
             db,
@@ -273,40 +282,114 @@ impl PgSink {
         })
     }
 
-    async fn open(&mut self) -> Result<()> {
-        if !self.begun {
-            self.db.batch_execute("BEGIN").await?;
+    /// One exchange with the server: the start of the sink transaction if it has not
+    /// begun, the schema versions and rows that are buffered, and, with `checkpoint`, the
+    /// new position. All of it is sent before the first answer is read, so it costs one
+    /// round trip (notes/v0.5-spec.md 3.13). Returns how many checkpoint rows moved.
+    ///
+    /// A statement that fails makes the server refuse the ones after it, so the first
+    /// error in the order of sending is the one that says what happened.
+    async fn send(&mut self, checkpoint: Option<Lsn>) -> Result<u64> {
+        let begin = !self.begun;
+        if !begin && self.buffer.event.is_empty() && checkpoint.is_none() {
+            return Ok(0);
+        }
+        // Taken only when they are sent. After an error they are gone, and this sink is
+        // not used again (see `cdc_core::Sink`).
+        let new = self.versions.take_unsent();
+        let b = std::mem::take(&mut self.buffer);
+        let position = checkpoint.map(lsn);
+        let (began, versions, stored, moved) = {
+            let schemas = (
+                new.iter().map(|n| n.relation.oid).collect::<Vec<_>>(),
+                new.iter().map(|n| n.number).collect::<Vec<_>>(),
+                new.iter()
+                    .map(|n| n.relation.schema.as_str())
+                    .collect::<Vec<_>>(),
+                new.iter()
+                    .map(|n| n.relation.name.as_str())
+                    .collect::<Vec<_>>(),
+                new.iter()
+                    .map(|n| char::from(n.relation.identity).to_string())
+                    .collect::<Vec<_>>(),
+                new.iter()
+                    .map(|n| event::columns_json(&n.relation))
+                    .collect::<Vec<_>>(),
+                new.iter().map(|n| lsn(n.first)).collect::<Vec<_>>(),
+            );
+            let db = &self.db;
+            // The driver sends a statement when its future is first polled and gives the
+            // answers in the order of sending. `biased` polls in the order written.
+            tokio::join!(
+                biased;
+                async {
+                    match begin {
+                        true => db.batch_execute("BEGIN READ WRITE").await,
+                        false => Ok(()),
+                    }
+                },
+                async {
+                    match new.is_empty() {
+                        true => Ok(0),
+                        false => {
+                            db.execute(
+                                &self.insert_schema,
+                                &[
+                                    &schemas.0, &schemas.1, &schemas.2, &schemas.3, &schemas.4,
+                                    &schemas.5, &schemas.6,
+                                ],
+                            )
+                            .await
+                        }
+                    }
+                },
+                async {
+                    match b.event.is_empty() {
+                        true => Ok(vec![]),
+                        false => {
+                            db.query(
+                                &self.insert,
+                                &[
+                                    &b.commit_lsn,
+                                    &b.index,
+                                    &b.xid,
+                                    &b.relation_oid,
+                                    &b.schema_version,
+                                    &b.commit_time,
+                                    &b.event,
+                                ],
+                            )
+                            .await
+                        }
+                    }
+                },
+                async {
+                    match &position {
+                        Some(position) => {
+                            db.execute(&self.checkpoint, &[&SLOT, position, &self.generation])
+                                .await
+                        }
+                        None => Ok(0),
+                    }
+                },
+            )
+        };
+        if begin && began.is_ok() {
             trace!("sink transaction opened");
             self.begun = true;
         }
-        Ok(())
-    }
-
-    /// Sends the buffered rows and credits each source transaction with what was new.
-    async fn flush(&mut self) -> Result<()> {
-        if self.buffer.event.is_empty() {
-            return Ok(());
-        }
-        self.open().await?;
-        for new in self.versions.take_unsent() {
+        began?;
+        versions.with_context(|| {
+            let names: Vec<String> = new
+                .iter()
+                .map(|n| format!("{} of {}.{}", n.number, n.relation.schema, n.relation.name))
+                .collect();
+            format!("schema version {}", names.join(", "))
+        })?;
+        let stored = stored?;
+        let moved = moved?;
+        for new in &new {
             let r = &new.relation;
-            self.db
-                .execute(
-                    &self.insert_schema,
-                    &[
-                        &r.oid,
-                        &new.number,
-                        &r.schema,
-                        &r.name,
-                        &char::from(r.identity).to_string(),
-                        &event::columns_json(r),
-                        &lsn(new.first),
-                    ],
-                )
-                .await
-                .with_context(|| {
-                    format!("schema version {} of {}.{}", new.number, r.schema, r.name)
-                })?;
             info!(
                 table = %format_args!("{}.{}", r.schema, r.name),
                 relation = r.oid,
@@ -315,22 +398,6 @@ impl PgSink {
                 "schema version"
             );
         }
-        let b = std::mem::take(&mut self.buffer);
-        let stored = self
-            .db
-            .query(
-                &self.insert,
-                &[
-                    &b.commit_lsn,
-                    &b.index,
-                    &b.xid,
-                    &b.relation_oid,
-                    &b.schema_version,
-                    &b.commit_time,
-                    &b.event,
-                ],
-            )
-            .await?;
         for row in stored {
             let (at, count): (i64, i64) = (row.try_get(0)?, row.try_get(1)?);
             let source = self
@@ -340,7 +407,9 @@ impl PgSink {
                 .context("stored a row of an unknown transaction")?;
             source.inserted += count;
         }
-        debug!(rows = b.event.len(), "rows sent");
+        if !b.event.is_empty() {
+            debug!(rows = b.event.len(), "rows sent");
+        }
         for (((pos, index), json), relation) in b
             .commit_lsn
             .iter()
@@ -360,7 +429,7 @@ impl PgSink {
                 "event"
             );
         }
-        Ok(())
+        Ok(moved)
     }
 
     async fn take(&mut self, row: RowEvent) -> Result<()> {
@@ -399,7 +468,9 @@ impl PgSink {
         self.buffer.event.push(json);
         self.buffer.relation.push(row.relation);
         if self.buffer.event.len() >= INSERT_ROWS {
-            self.flush().await?;
+            // Answered before more is sent: what is held stays bounded, and an error is
+            // known after 500 rows at most.
+            self.send(None).await?;
         }
         Ok(())
     }
@@ -407,12 +478,7 @@ impl PgSink {
     /// Stores the checkpoint and commits the sink transaction.
     async fn store(&mut self, position: Lsn) -> Result<()> {
         let with_events = !self.sources.is_empty();
-        self.flush().await?;
-        self.open().await?;
-        let moved = self
-            .db
-            .execute(&self.checkpoint, &[&SLOT, &lsn(position), &self.generation])
-            .await?;
+        let moved = self.send(Some(position)).await?;
         if moved == 0 {
             // Nothing of this transaction is kept: the events go with the rollback.
             self.db.batch_execute("ROLLBACK").await?;

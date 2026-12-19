@@ -1,4 +1,4 @@
-.PHONY: check sim build up smoke live verify verifier-check faults kafka-contract bench down
+.PHONY: check sim build up smoke live verify verifier-check faults kafka-contract bench round-trips down
 
 BIG_ROWS ?= 1000000
 ROUNDS ?= 12
@@ -69,6 +69,10 @@ kafka-contract:
 bench:
 	cargo build --release --locked --workspace --bins
 	sh scripts/bench.sh
+
+round-trips:
+	cargo build --release --locked --workspace --bins
+	sh scripts/round-trips.sh
 
 down:
 	docker compose stop

@@ -28,6 +28,7 @@ make verify          # conditions of v0.2 and v0.4 in throw-away containers (por
 make verifier-check  # the verifier must report events damaged on purpose (ports 55438, 55448)
 make faults          # load + injected faults through Toxiproxy, then the three comparisons; ~12 min
 make bench           # latency, idle cost, throughput with release binaries (ports 55434, 55444)
+make round-trips     # a sink transaction costs two round trips: bench twice, medians compared; not in CI
 make kafka-contract  # the sink contract on a throw-away Kafka broker; ~25 min
 ```
 
@@ -35,7 +36,7 @@ make kafka-contract  # the sink contract on a throw-away Kafka broker; ~25 min
 - One simulation seed with its record: `SIM_SEED=<seed> cargo test -p cdc-testkit --test simulation seeds -- --nocapture`. `make check` runs 200 seeds. After changing `cdc-engine`, run `make sim`.
 - Decoder property tests (`proptest`) live in `crates/source-postgres/src/pgoutput_properties.rs`; `PROPTEST_CASES=200000 cargo test --release -p source-postgres properties` runs more cases. A failure is saved under `proptest-regressions/`; commit that file.
 - `make verify ONLY="4 6 load"` runs some conditions (`4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi ddl load i7`). `make verify BIG_ROWS=100000 ROUNDS=6 QUIET_SECS=120` is the shortened run CI uses. `make faults ONLY="crash servers"` likewise (`crash servers down net`); a failed run leaves its logs in `target/faults-logs`.
-- `make bench RTT_MS=20` adds a round trip between the pipeline and each server.
+- `make bench RTT_MS=20` adds a round trip between the pipeline and each server. `LAT_GAP_MS` is the pause between the transactions of the latency sample (default 50); `ONLY_LATENCY=1` stops after it.
 - `smoke` and `live` write to the lab and need exclusive use of the slot: stop any running `cdc` and `producer` first. Everything else uses its own throw-away containers and does not touch the lab.
 - `SOURCE_PORT`/`SINK_PORT` make another lab under another Compose project; the default lab is left alone.
 - Long runs need the machine awake: wrap the whole run in one `caffeinate -i`. The container runtime has stopped answering after the machine slept.
@@ -79,6 +80,7 @@ Supervisor: asks the Connector for the start state, opens Source and Sink, runs 
 ```
 
 - **Nothing is written to the source.** `row_events` and `row_checkpoint` are in the sink. The pipeline connects to the source as `cdc_replicator` (LOGIN REPLICATION, no table rights); `setup source` needs an administrator, `setup sink` does not.
+- **A sink transaction is two exchanges.** `sink-postgres` sends `BEGIN READ WRITE`, new schema versions, the rows and the checkpoint without waiting for each answer (`tokio::join!` with `biased;`), checks that the checkpoint moved, then sends `COMMIT`. The connection is read-only by default, so that none of these can take effect outside the transaction. Every 500 rows are answered before more are sent. A sink that returned an error is not used again.
 - **Position rule (I5).** The only position reported to the server is the one the sink has made durable. Events and checkpoint are stored in one sink transaction. Each run starts from the sink's checkpoint, not from the slot.
 - **Delivery is at-least-once.** Every event has the key `(commit_lsn, event_index)`; the sink inserts with `ON CONFLICT DO NOTHING`, so a replayed transaction shows `inserted=0`.
 - **Backpressure.** The channel between the actors is bounded; when the sink is slow the receiver stops reading. The Sink Actor commits only between source transactions (batch closes at 1,000 rows, 50 ms, or an empty mailbox).

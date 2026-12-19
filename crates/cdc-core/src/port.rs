@@ -90,6 +90,10 @@ pub trait Source: Send + 'static {
 /// (notes/kafka-contract-report.md): there the broker stops the older writer reliably, but
 /// what it tells that writer depends on the moment and can look like a passing failure,
 /// and it reports a transaction that was open for too long in the words of a takeover.
+///
+/// A sink that returned an error from `write` or `commit` is not used again: what it held
+/// may be gone, and a later `commit` could store a position without the events before it.
+/// The engine drops it and opens another one from the checkpoint.
 pub trait Sink: Send + 'static {
     /// Takes one event. The implementation may hold it back until `commit`.
     fn write(&mut self, event: RowEvent) -> impl Future<Output = Result<(), Error>> + Send;
