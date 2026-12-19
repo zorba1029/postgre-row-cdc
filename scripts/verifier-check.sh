@@ -9,6 +9,7 @@ SINK_PORT=55448
 bin=./target/debug
 . scripts/pair.sh
 out=$(mktemp)
+dir=$(mktemp -d)
 
 pass() { echo "PASS  $*"; }
 fail() {
@@ -18,11 +19,11 @@ fail() {
 }
 cleanup() {
   pair_stop
-  rm -f "$out"
+  rm -rf "$out" "$dir"
 }
 trap cleanup EXIT
 
-pair_start 2>/dev/null
+pair_start -c max_prepared_transactions=20 -c deadlock_timeout=100ms 2>/dev/null
 
 # Rows that end in every way: untouched, updated, deleted, with NULL and with a value large
 # enough to be stored out of line (random, so that compression does not keep it in line).
@@ -37,19 +38,24 @@ BEGIN; DELETE FROM orders WHERE id = 1; ROLLBACK;"
 "$bin/cdc" --once 2>/dev/null
 
 # expect CODE FIELD=VALUE... : runs the comparison and checks its exit code and its counts.
+# compare: the comparison and its arguments; its result line starts with the first word.
+compare=state
 expect() {
   want=$1
   shift
   rc=0
-  "$bin/verifier" state >"$out" 2>&1 || rc=$?
+  # shellcheck disable=SC2086
+  "$bin/verifier" $compare >"$out" 2>&1 || rc=$?
   [ "$rc" = "$want" ] || fail "$label: exit code $rc, expected $want"
   for field in "$@"; do
-    grep -q "^state .* $field\( \|$\)" "$out" || fail "$label: expected $field"
+    grep -q "^${compare%% *} .* $field\( \|$\)" "$out" || fail "$label: expected $field"
   done
 }
+# number FIELD: the value of a field of the last result.
+number() { sed -n "s/^${compare%% *} .* $1=\([0-9]*\).*/\1/p" "$out"; }
 damage() { # label, SQL that changes row_events
   label=$1
-  qs "CREATE TABLE keep AS TABLE row_events; $2"
+  qs "CREATE TABLE keep AS TABLE row_events; $2" >/dev/null
 }
 restore() { qs "TRUNCATE row_events; INSERT INTO row_events TABLE keep; DROP TABLE keep"; }
 # The last event of a row that still exists / that was deleted.
@@ -98,4 +104,144 @@ rc=0
 VERIFIER_SINK_URL=postgresql://postgres:local_only@127.0.0.1:1/row_lab "$bin/verifier" state >"$out" 2>&1 || rc=$?
 [ "$rc" = 2 ] || fail "unreachable database: exit code $rc, expected 2"
 pass "a comparison that cannot be made ends with code 2, not with a verdict"
+
+# The other two comparisons, on a workload of the load generator. The reference slot is
+# created before it; the pipeline has stopped, so the comparisons go up to where the sink is.
+label="reference"
+"$bin/verifier" reference start >"$out" 2>&1 || fail "the reference slot was not created"
+"$bin/producer" load --seed 3 --sessions 3 --transactions 80 --big-rows 300 --two-phase \
+  --journal "$dir/journal" >"$out" 2>&1 || fail "the load failed"
+"$bin/cdc" --once 2>/dev/null
+# Events of one transaction with at least two of them, in order.
+tx="SELECT commit_lsn, event_index, xid FROM row_events WHERE xid = (
+      SELECT xid FROM row_events WHERE event->'after'->>'origin' IS NOT NULL
+      GROUP BY xid HAVING count(*) >= 3 ORDER BY xid LIMIT 1) ORDER BY event_index"
+
+compare="events --wait 0 --keep"
+label="undamaged events"
+expect 0 missing=0 extra=0 different=0 misordered=0
+[ "$(number reference_events)" -gt 100 ] || fail "undamaged events: the reference is nearly empty"
+[ "$(number reference_events)" = "$(number sink_events)" ] || fail "undamaged events: counts differ"
+pass "undamaged events: $(grep '^events ' "$out")"
+
+damage "removed event" "DELETE FROM row_events e USING (SELECT * FROM ($tx) t OFFSET 1 LIMIT 1) t
+  WHERE (e.commit_lsn, e.event_index) = (t.commit_lsn, t.event_index)"
+expect 1 extra=0 misordered=0
+# Every later event of the transaction moves up one place: the last place is missing.
+[ "$(number missing)" = 1 ] || fail "removed event: missing=$(number missing)"
+restore
+pass "a removed event is reported as missing"
+
+damage "changed value" "UPDATE row_events e SET event = jsonb_set(e.event, '{after,status}', '\"tampered\"')
+  FROM (SELECT * FROM ($tx) t LIMIT 1) t WHERE (e.commit_lsn, e.event_index) = (t.commit_lsn, t.event_index)"
+expect 1 missing=0 extra=0 different=1 misordered=0
+restore
+pass "a changed value is reported as different"
+
+damage "changed old value" "UPDATE row_events e SET event = jsonb_set(e.event, '{before,customer}', '\"tampered\"')
+  FROM (SELECT commit_lsn, event_index FROM row_events
+        WHERE event->>'op' = 'DELETE' AND event->'before'->>'origin' IS NOT NULL LIMIT 1) t
+  WHERE (e.commit_lsn, e.event_index) = (t.commit_lsn, t.event_index)"
+expect 1 missing=0 extra=0 different=1 misordered=0
+restore
+pass "a changed value in the old row is reported as different"
+
+damage "exchanged places" "WITH two AS (SELECT * FROM ($tx) t LIMIT 2),
+  moved AS (UPDATE row_events e SET event_index = -1 - e.event_index FROM two
+            WHERE (e.commit_lsn, e.event_index) = (two.commit_lsn, two.event_index) RETURNING e.commit_lsn)
+  SELECT count(*) FROM moved;
+  UPDATE row_events e SET event_index = s.new FROM (
+    SELECT commit_lsn, event_index, -1 - (first_value(event_index) OVER w + last_value(event_index) OVER w - event_index) AS new
+    FROM row_events WHERE event_index < 0
+    WINDOW w AS (PARTITION BY commit_lsn ORDER BY event_index ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)) s
+  WHERE (e.commit_lsn, e.event_index) = (s.commit_lsn, s.event_index)"
+expect 1 missing=0 extra=0 different=2 misordered=0
+restore
+pass "two events that exchanged places are reported as different"
+
+damage "added event" "INSERT INTO row_events
+  SELECT commit_lsn, max(event_index) + 1, xid, '{\"op\":\"INSERT\",\"table\":\"public.orders\",\"before\":null,\"after\":{\"id\":\"1\"}}'
+  FROM ($tx) t GROUP BY commit_lsn, xid"
+expect 1 missing=0 extra=1 different=0 misordered=0
+restore
+pass "an event the server did not decode is reported as extra"
+
+damage "added transaction" "INSERT INTO row_events
+  SELECT max(commit_lsn) + 1, 0, 4000000000, '{\"op\":\"INSERT\",\"table\":\"public.orders\",\"before\":null,\"after\":{\"id\":\"1\"}}'
+  FROM row_events"
+expect 1 missing=0 extra=1 different=0 misordered=0
+restore
+pass "a transaction the server did not decode is reported as extra"
+
+damage "moved transaction" "UPDATE row_events SET commit_lsn = (SELECT max(commit_lsn) + 1 FROM row_events)
+  WHERE xid = (SELECT xid FROM ($tx) t LIMIT 1)"
+expect 1 missing=0 extra=0 different=0
+[ "$(number misordered)" -gt 0 ] || fail "moved transaction: misordered=0"
+restore
+pass "a transaction at another place in the order of commits is reported as misordered"
+
+label="restored events"
+compare="events --wait 0"
+expect 0 missing=0 extra=0 different=0 misordered=0
+[ "$(q "SELECT count(*) FROM pg_replication_slots WHERE slot_name LIKE 'verifier%'")" = 0 ] ||
+  fail "the reference slot is left after the comparison"
+"$bin/verifier" events >"$out" 2>&1 && fail "a comparison without a reference slot gave a verdict"
+pass "the reference slot is dropped after the comparison; without it there is no verdict"
+
+compare="journal $dir/journal"
+label="undamaged journal"
+expect 0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0
+[ "$(number committed)" -gt 50 ] && [ "$(number rolled_back)" -gt 5 ] || fail "undamaged journal: too few transactions"
+pass "undamaged journal: $(grep '^journal ' "$out")"
+committed=$(grep '"outcome":"committed"' "$dir/journal" | grep -v '"marker":null' | sed -n '5s/.*"marker":"\([^"]*\)".*/\1/p')
+rolled=$(grep '"outcome":"rolled_back"' "$dir/journal" | sed -n '2s/.*"marker":"\([^"]*\)".*/\1/p')
+undone=$(grep '"outcome":"committed"' "$dir/journal" | grep '"undone":true' |
+  sed -n '1s/.*"marker":"\([^"]*\)".*{"kind":"[a-z_]*","n":\([0-9]*\),"rows":[0-9]*,"undone":true}.*/\1.n\2/p')
+[ -n "$committed" ] && [ -n "$rolled" ] && [ -n "$undone" ] || fail "journal: no transaction to damage ($committed/$rolled/$undone)"
+event() { echo "'{\"op\":\"INSERT\",\"table\":\"public.orders\",\"before\":null,\"after\":{\"id\":\"1\",\"origin\":\"$1\"}}'"; }
+
+damage "removed transaction" "DELETE FROM row_events WHERE xid =
+  (SELECT xid FROM row_events WHERE event->'after'->>'origin' = '$committed')"
+expect 1 missing=1 duplicated=0 rolled_back_present=0 undone_present=0 unrecorded=0
+restore
+pass "a committed transaction that is not in the sink is reported as missing"
+
+damage "transaction twice" "INSERT INTO row_events SELECT max(commit_lsn) + 1, 0, 4000000000, $(event "$committed") FROM row_events"
+expect 1 missing=0 duplicated=1 rolled_back_present=0
+restore
+pass "a committed transaction that is in the sink twice is reported as duplicated"
+
+damage "rolled back marker" "INSERT INTO row_events SELECT max(commit_lsn) + 1, 0, 4000000000, $(event "$rolled") FROM row_events"
+expect 1 missing=0 duplicated=0 rolled_back_present=1 undone_present=0 unrecorded=0
+restore
+pass "an event of a transaction that was rolled back is reported"
+
+damage "rolled back statement" "INSERT INTO row_events SELECT max(commit_lsn) + 1, 0, 4000000000, $(event "$undone") FROM row_events"
+expect 1 missing=0 duplicated=0 rolled_back_present=0 undone_present=1 unrecorded=0
+restore
+pass "an event of a statement whose savepoint was rolled back is reported"
+
+damage "removed row of a statement" "DELETE FROM row_events e USING (
+  SELECT commit_lsn, event_index FROM row_events WHERE event->'after'->>'origin' ~ '\.n[0-9]+$' LIMIT 1) t
+  WHERE (e.commit_lsn, e.event_index) = (t.commit_lsn, t.event_index)"
+expect 1 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=1 unrecorded=0
+restore
+pass "a statement with fewer rows in the sink than it wrote is reported"
+
+damage "unknown transaction" "INSERT INTO row_events SELECT max(commit_lsn) + 1, 0, 4000000000, $(event "r1.s0.t999999") FROM row_events"
+expect 1 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 unrecorded=1
+restore
+pass "a transaction of the load that the journal does not know is reported as unrecorded"
+
+label="restored journal"
+expect 0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0
+
+# A reference slot that is left behind is named by `cdc setup`, and can be dropped by hand.
+"$bin/verifier" reference start >"$out" 2>&1 || fail "the reference slot was not created again"
+"$bin/cdc" setup source >"$out" 2>&1 || fail "setup failed with a reference slot present"
+grep -q "a slot of the verifier is left" "$out" || fail "setup did not name the slot that was left"
+"$bin/verifier" reference stop >"$out" 2>&1 || fail "the reference slot was not dropped"
+[ "$(q "SELECT count(*) FROM pg_replication_slots WHERE slot_name LIKE 'verifier%'")" = 0 ] ||
+  fail "the reference slot is still there"
+pass "cdc setup names a reference slot that was left; verifier reference stop drops it"
 echo "ALL PASS"

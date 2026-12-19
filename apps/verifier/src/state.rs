@@ -120,7 +120,7 @@ fn compare_sql(columns: &[Column]) -> String {
 }
 
 /// Streams the result of `select` on `from` into `table` on `to`.
-fn copy(from: &mut Client, select: &str, to: &mut Client, table: &str) -> Result<u64> {
+pub(crate) fn copy(from: &mut Client, select: &str, to: &mut Client, table: &str) -> Result<u64> {
     let mut reader = from
         .copy_out(&format!("COPY ({select}) TO STDOUT"))
         .with_context(|| format!("reading for {table}"))?;

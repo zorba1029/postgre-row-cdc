@@ -177,6 +177,18 @@ fn setup_source() -> Result<()> {
         )?;
         info!(slot = %SLOT, "slot created");
     }
+    // The verifier's reference slot is dropped when its comparison ends. One that is left
+    // (the verifier was killed) is read by nobody and keeps the source's WAL for ever.
+    for row in db.query(
+        "SELECT slot_name::text, pg_size_pretty(pg_current_wal_lsn() - restart_lsn)
+         FROM pg_replication_slots WHERE slot_name LIKE 'verifier\\_%' AND NOT active",
+        &[],
+    )? {
+        let (slot, kept): (String, Option<String>) = (row.get(0), row.get(1));
+        warn!(%slot, wal_kept = %kept.unwrap_or_default(),
+            "a slot of the verifier is left on the source and holds back its WAL; \
+             `verifier reference stop` drops it");
+    }
     Ok(())
 }
 

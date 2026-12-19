@@ -399,6 +399,7 @@ cload() { # the seeded workload: reproducible (condition 9 of v0.4) and stored a
   # Second run, in a new source, with the pipeline running.
   # shellcheck disable=SC2086
   pg_start $settings
+  "$bin/verifier" reference start >"$logs/reference" 2>&1 || fail "load the reference slot was not created"
   consumer_start load
   sleep 2
   alive || fail "load consumer did not start"
@@ -425,9 +426,15 @@ cload() { # the seeded workload: reproducible (condition 9 of v0.4) and stored a
   got=$(qs "SELECT count(*) || ' ' || count(DISTINCT event->'after'->>'origin') FROM row_events
     WHERE event->>'op'='INSERT' AND event->'after'->>'customer'='marker'")
   [ "$got" = "$want $want" ] || fail "load $want transactions committed, the sink has markers: $got"
+  # Every change the server decoded, one by one, and what the generator recorded.
+  "$bin/verifier" events --wait 120 >"$logs/events" 2>&1 || fail "load the events differ from the reference"
+  "$bin/verifier" journal "$logs/journal" >"$logs/journal.out" 2>&1 || fail "load the events differ from the journal"
+  [ "$(q "SELECT count(*) FROM pg_replication_slots")" = 1 ] || fail "load the reference slot is left"
   kill -TERM "$cp"
   wait "$cp" || fail "load the pipeline did not stop cleanly"
   pass "load: two runs of seed $LOAD_SEED sent the same SQL; $result; $(events) events, state identical; $spilled transactions spilled to disk, $toasted long values"
+  pass "load: $(grep '^events ' "$logs/events")"
+  pass "load: $(grep '^journal ' "$logs/journal.out")"
 }
 
 c8() { # refuses to start when the slot is ahead of the checkpoint

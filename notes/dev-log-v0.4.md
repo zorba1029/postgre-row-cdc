@@ -414,3 +414,44 @@ Sink를 여는 호출이 서버에서 성공하고 응답만 잃으면, Step 5�
 
 - 기록 파일과 Sink의 문장 단위 대조(부분 롤백한 문장의 표식이 없는지)는 Step 9의 `verifier`가 한다. 이 Step의 표식 검사는 트랜잭션 단위다.
 - 세션 사이의 실행 순서는 재현되지 않는다. 교착으로 끝나는 트랜잭션은 실행마다 다를 수 있다.
+
+---
+
+## Step 9: `verifier`의 건별 대조와 부하 기록 대조 (완료 2026-12-19)
+
+### 구현
+
+| 대상 | 내용 |
+|---|---|
+| `apps/verifier/src/decoding.rs` | `test_decoding` 출력의 해석기. 엔진의 코드를 쓰지 않는다. 따옴표, `null`과 문자열 `'null'`, 대괄호가 든 타입 이름, 따옴표로 감싼 열 이름, 변경 없는 TOAST 표지(이전 행에서 채운다)를 다룬다 |
+| `apps/verifier/src/events.rs` | `reference start`가 쓰기가 없을 때 슬롯 `verifier_reference`를 만든다. `events`는 슬롯을 소비하지 않고 읽어 작업 DB에 저장한 뒤 슬롯을 전진시키고, Sink의 이벤트와 `(xid, 트랜잭션 안의 순번)`으로 맞춘다. 결과: `missing`, `extra`, `different`, `misordered` |
+| `apps/verifier/src/journal.rs` | `journal FILE...`. 결과: `missing`, `duplicated`, `rolled_back_present`, `undone_present`, `statement_rows`, `unrecorded` |
+| `apps/cdc` | `setup source`가 남아 있는 `verifier` 슬롯과 그것이 붙잡은 WAL의 크기를 경고한다 |
+| `scripts/verify.sh` `load` | 최종 상태 대조에 더해 건별 대조와 부하 기록 대조를 한다 |
+| `scripts/verifier-check.sh` | 두 대조의 손상 검출 13가지와 슬롯 정리 |
+
+### 실행해서 알게 된 것
+
+- `test_decoding`은 UPDATE와 DELETE의 이전 행에서 NULL인 열을 출력하지 않는다. 처음 실행에서 `note`가 NULL인 모든 UPDATE가 "다름"으로 나왔다. before는 양쪽에서 NULL 열을 뺀 뒤 비교하게 했다. 값이 있는 열이 NULL로 바뀐 것은 그대로 검출된다. 스펙 6장에 한계로 넣었다.
+- `cdc --once`의 체크포인트는 WAL의 끝에 못 미칠 수 있다(마지막 커밋 뒤의 레코드). 파이프라인이 멈춘 상태의 대조를 위해 `--wait 0`(Sink의 위치까지 비교)을 두었다.
+
+### 검증
+
+| 검사 | 결과 |
+|---|---|
+| `make check` | 통과. `verifier` 단위 시험 14개 |
+| `verify.sh` `load` | 트랜잭션 1,428개, 이벤트 518,119건: 건별 대조 불일치 0, 순서 불일치 0. 부하 기록 1,717건(커밋 1,428, 롤백 289): 여섯 종류 모두 0. 대조 뒤 기준 슬롯이 없다 |
+| `make verifier-check` 건별 | 이벤트 삭제 → `missing=1`. after의 값 변경, before의 값 변경 → `different=1`. 두 이벤트의 순번 교환 → `different=2`. 없는 이벤트 추가, 없는 트랜잭션 추가 → `extra=1`. 트랜잭션의 위치 이동 → `misordered>0` |
+| `make verifier-check` 부하 기록 | 커밋된 트랜잭션 전체 삭제 → `missing=1`. 같은 표식 추가 → `duplicated=1`. 롤백된 표식 추가 → `rolled_back_present=1`. 부분 롤백한 문장의 표식 추가 → `undone_present=1`. 문장의 행 하나 삭제 → `statement_rows=1`. 기록에 없는 표식 추가 → `unrecorded=1` |
+| `make verifier-check` 슬롯 | 대조가 끝나면 슬롯이 없다. 슬롯 없이 `events`를 실행하면 판정 없이 코드 2. `cdc setup source`가 남은 슬롯을 알린다 |
+| `verify.sh` `4 3` | 통과 |
+
+### 실행하지 않은 것
+
+- `verifier`가 기준을 저장한 뒤 슬롯을 전진시키기 전에 죽는 경우. 다음 실행이 슬롯을 저장된 위치로 먼저 옮기도록 코드를 두었으나 그 경로를 실행하지 않았다.
+- `verify.sh` 전체. 엔진의 코드는 바뀌지 않았다.
+
+### 남은 것
+
+- 기준과 엔진은 서버의 논리 디코딩과 "변경 없는 TOAST를 이전 행에서 채운다"는 규칙을 공유한다. 그 부분의 오류는 건별 대조가 보지 못하고, 최종 상태 대조와 부하 기록 대조가 본다.
+- `verifier`는 Sink의 완료 위치를 `row_checkpoint`에서 읽는다. Sink를 읽는 SQL은 `events.rs`의 `sink` 모듈과 `journal.rs`의 한 문장에 모여 있다. Phase 6에서 Kafka용으로 바꿀 자리다.

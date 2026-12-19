@@ -39,7 +39,8 @@ live: build up
 verify: build
 	BIG_ROWS=$(BIG_ROWS) ROUNDS=$(ROUNDS) QUIET_SECS=$(QUIET_SECS) sh scripts/verify.sh
 
-# The verifier must report events damaged on purpose (notes/v0.4-spec.md, condition 7).
+# The verifier must report events damaged on purpose, in each of its three comparisons
+# (notes/v0.4-spec.md, condition 7).
 # Throw-away containers on ports 55438 and 55448.
 verifier-check: build
 	sh scripts/verifier-check.sh
