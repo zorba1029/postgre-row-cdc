@@ -13,9 +13,11 @@ cleanup() {
   rmdir "$logs"
 }
 trap cleanup EXIT
-"$bin/consumer" setup
-"$bin/consumer" --mode "${MODE:-streaming}" --once
-"$bin/consumer" --mode "${MODE:-streaming}" 2>"$logs/consumer" &
+"$bin/cdc" setup
+"$bin/cdc" --mode "${MODE:-streaming}" --once
+# The per-row `event` lines are logged at debug.
+RUST_LOG=info,sink_postgres=debug,cdc::polling=debug \
+  "$bin/cdc" --mode "${MODE:-streaming}" 2>"$logs/consumer" &
 consumer=$!
 "$bin/producer" demo 1000 2>"$logs/producer" &
 producer=$!

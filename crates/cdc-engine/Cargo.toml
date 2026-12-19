@@ -1,0 +1,12 @@
+[package]
+name = "cdc-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+cdc-core.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+tracing.workspace = true

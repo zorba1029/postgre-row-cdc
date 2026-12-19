@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 unset DATABASE_URL
-app=./target/debug/consumer
+app=./target/debug/cdc
 run="$app --mode ${MODE:-streaming}"
 sql() { docker compose exec -T db psql -XAtq -v ON_ERROR_STOP=1 -U postgres -d row_lab -c "$1"; }
 $app setup

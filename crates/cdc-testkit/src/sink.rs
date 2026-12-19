@@ -1,0 +1,101 @@
+//! A sink in memory, in the two modes of [`SinkMode`].
+use crate::{Record, SinkMode, World};
+use cdc_core::{Error, Lsn, RowEvent, Sink};
+
+pub struct MemorySink {
+    world: World,
+    /// Written since the last commit.
+    pending: Vec<RowEvent>,
+}
+
+impl MemorySink {
+    pub(crate) fn open(world: World) -> Self {
+        Self {
+            world,
+            pending: vec![],
+        }
+    }
+
+    /// What is left of the uncommitted events when they are given up: nothing in a
+    /// transaction, any front part in a log. Returns `(events, kept)`.
+    fn give_up(&mut self) -> (usize, usize) {
+        let events = self.pending.len();
+        let mut state = self.world.state();
+        let kept = match state.mode {
+            SinkMode::Transactional => 0,
+            SinkMode::Append => state.rng.between(0, events as u64) as usize,
+        };
+        state.keep(self.pending.drain(..).take(kept));
+        (events, kept)
+    }
+}
+
+impl Sink for MemorySink {
+    async fn write(&mut self, event: RowEvent) -> Result<(), Error> {
+        self.world.pause().await;
+        self.world.stall().await;
+        let mut state = self.world.state();
+        state.in_flight = state.in_flight.saturating_sub(1);
+        let faults = state.faults;
+        if state.rng.one_in(faults.write_fails) {
+            state.record.push(Record::WriteFailed);
+            return Err(Error::transient("memory sink: write failed"));
+        }
+        drop(state);
+        self.pending.push(event);
+        Ok(())
+    }
+
+    async fn commit(&mut self, position: Lsn) -> Result<(), Error> {
+        self.world.pause().await;
+        {
+            let mut state = self.world.state();
+            let faults = state.faults;
+            if state.rng.one_in(faults.commit_fails) {
+                state.record.push(Record::CommitFailed { stored: false });
+                return Err(Error::transient("memory sink: commit failed"));
+            }
+            let events = self.pending.len();
+            state.keep(self.pending.drain(..));
+            state.committed(position, events);
+        }
+        // The process may die here: stored, but the pipeline never learns it.
+        self.world.step().await;
+        let mut state = self.world.state();
+        let faults = state.faults;
+        if state.rng.one_in(faults.commit_unconfirmed) {
+            state.record.push(Record::CommitFailed { stored: true });
+            return Err(Error::transient(
+                "memory sink: connection lost after commit",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn discard(&mut self) -> Result<(), Error> {
+        self.world.pause().await;
+        let (events, kept) = self.give_up();
+        self.world
+            .state()
+            .record
+            .push(Record::Discarded { events, kept });
+        Ok(())
+    }
+
+    async fn close(self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+/// A sink that goes away with uncommitted events: a lost connection or a stopped process.
+impl Drop for MemorySink {
+    fn drop(&mut self) {
+        if !self.pending.is_empty() {
+            let (events, kept) = self.give_up();
+            self.world
+                .state()
+                .record
+                .push(Record::SinkLost { events, kept });
+        }
+    }
+}

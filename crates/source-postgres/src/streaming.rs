@@ -1,0 +1,61 @@
+//! Logical streaming replication (`START_REPLICATION`).
+//!
+//! Connection settings for the replication stream.
+use anyhow::{bail, Context, Result};
+use cdc_core::SLOT;
+use pgwire_replication::{Lsn, ReplicationConfig, TlsConfig};
+use tokio_postgres::config::Host;
+
+const PUBLICATION: &str = "row_lab_pub";
+
+/// Replication connection settings from the same URL the SQL connection uses.
+/// `start` is both where the server starts sending and what is reported as flushed.
+pub fn replication_config(url: &str, start: Lsn) -> Result<ReplicationConfig> {
+    let pg: tokio_postgres::Config = url.parse().context("invalid DATABASE_URL")?;
+    let host = match pg.get_hosts().first() {
+        Some(Host::Tcp(host)) => host.clone(),
+        _ => bail!("DATABASE_URL needs a TCP host"),
+    };
+    let password = String::from_utf8(pg.get_password().unwrap_or_default().to_vec())?;
+    Ok(ReplicationConfig::new(
+        host,
+        pg.get_user().context("DATABASE_URL needs a user")?,
+        password,
+        pg.get_dbname().context("DATABASE_URL needs a database")?,
+        SLOT,
+        PUBLICATION,
+    )
+    .with_port(pg.get_ports().first().copied().unwrap_or(5432))
+    .with_tls(TlsConfig::disabled())
+    .with_start_lsn(start)
+    .with_application_name("pg-row-cdc"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cdc_core::lsn;
+
+    #[test]
+    fn builds_config_from_url() {
+        let url = "postgresql://postgres:local_only@127.0.0.1:55432/row_lab";
+        let c = replication_config(url, Lsn(0x19D_46C8)).unwrap();
+        assert_eq!(
+            (c.host.as_str(), c.port, c.user.as_str()),
+            ("127.0.0.1", 55432, "postgres")
+        );
+        assert_eq!(
+            (c.password.as_str(), c.database.as_str(), c.slot.as_str()),
+            ("local_only", "row_lab", SLOT)
+        );
+        assert_eq!(c.start_lsn, Lsn(0x19D_46C8));
+        // Unset: the client reports `start_lsn` as flushed until told otherwise.
+        assert_eq!(c.ack_lsn, None);
+        assert!(replication_config("not a url", Lsn::ZERO).is_err());
+    }
+
+    #[test]
+    fn lsn_text_matches_the_client_library() {
+        assert_eq!(Lsn(0x16_B374_D848).to_string(), lsn(0x16_B374_D848));
+    }
+}

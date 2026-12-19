@@ -1,0 +1,17 @@
+[package]
+name = "source-postgres"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+cdc-core.workspace = true
+anyhow.workspace = true
+pgwire-replication.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

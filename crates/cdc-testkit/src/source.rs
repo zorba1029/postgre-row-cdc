@@ -1,0 +1,159 @@
+//! A source that follows the replication contract of PostgreSQL:
+//! transactions arrive in commit order, each one whole; after a reconnect the server sends
+//! again every transaction that ends after the confirmed position, from its `Begin`; the
+//! confirmed position never moves back.
+use crate::{Record, Script, World};
+use cdc_core::{Change, Durable, Error, Lsn, Source, SourceEvent};
+use std::time::Duration;
+
+/// How often the idle server tells its position.
+const KEEPALIVE: Duration = Duration::from_secs(1);
+
+enum Step {
+    /// Possibly a keepalive from the unpublished WAL in front of the transaction.
+    Gap,
+    Begin,
+    Row(usize),
+    Commit,
+}
+
+pub struct FakeSource {
+    world: World,
+    /// Index of the transaction being sent.
+    transaction: usize,
+    step: Step,
+    /// The last position handed over that has not reached the server yet.
+    handed: Lsn,
+}
+
+impl FakeSource {
+    pub(crate) fn open(world: World, start: Lsn) -> Self {
+        let transaction = {
+            let mut state = world.state();
+            // 0 asks for the slot's own position.
+            let from = if start == 0 { state.confirmed } else { start };
+            state.in_flight = 0;
+            state.record.push(Record::Opened { start, from });
+            state
+                .script
+                .transactions
+                .partition_point(|t| t.end_lsn <= from)
+        };
+        Self {
+            world,
+            transaction,
+            step: Step::Gap,
+            handed: 0,
+        }
+    }
+}
+
+impl Source for FakeSource {
+    async fn next(&mut self) -> Result<Option<SourceEvent>, Error> {
+        self.world.pause().await;
+        let done = self.transaction >= self.world.state().script.transactions.len();
+        if done {
+            tokio::time::sleep(KEEPALIVE).await;
+        }
+        // No await below: a cancelled call has changed nothing.
+        let world = self.world.clone();
+        let mut state = world.state();
+        let faults = state.faults;
+        if !state.rng.one_in(faults.report_delayed) {
+            state.confirm(self.handed);
+        }
+        if state.slot_lost {
+            return Err(Error::fatal(
+                "fake server: can no longer get changes from replication slot",
+            ));
+        }
+        if state.rng.one_in(faults.source_lost) {
+            state.record.push(Record::SourceLost);
+            return Err(Error::transient("fake source: connection lost"));
+        }
+        if done {
+            let wal_end = state.script.wal_end;
+            return Ok(Some(SourceEvent::KeepAlive { wal_end }));
+        }
+        let (xid, commit_lsn, end_lsn, rows) = {
+            let t = &state.script.transactions[self.transaction];
+            (t.xid, t.commit_lsn, t.end_lsn, t.rows.len())
+        };
+        let begin = SourceEvent::Change(Change::Begin {
+            xid,
+            final_lsn: commit_lsn,
+        });
+        let after_begin = if rows == 0 {
+            Step::Commit
+        } else {
+            Step::Row(0)
+        };
+        let change = match self.step {
+            Step::Gap => {
+                if state.rng.one_in(3) {
+                    // Any position the server may have sent up to: every transaction that
+                    // ended before it has been sent, this one has not committed before it.
+                    let before = match self.transaction.checked_sub(1) {
+                        Some(previous) => state.script.transactions[previous].end_lsn,
+                        None => state.script.origin,
+                    };
+                    self.step = Step::Begin;
+                    let wal_end = state.rng.between(before, commit_lsn);
+                    return Ok(Some(SourceEvent::KeepAlive { wal_end }));
+                }
+                self.step = after_begin;
+                return Ok(Some(begin));
+            }
+            Step::Begin => {
+                self.step = after_begin;
+                return Ok(Some(begin));
+            }
+            Step::Row(_) if state.rng.one_in(faults.keepalive_in_transaction) => {
+                let last = state.script.wal_end;
+                let wal_end = state.rng.between(commit_lsn, last);
+                return Ok(Some(SourceEvent::KeepAlive { wal_end }));
+            }
+            Step::Row(index) => {
+                self.step = if index + 1 < rows {
+                    Step::Row(index + 1)
+                } else {
+                    Step::Commit
+                };
+                state.in_flight += 1;
+                state.max_in_flight = state.max_in_flight.max(state.in_flight);
+                Script::change(&state.script.transactions[self.transaction], index)
+            }
+            Step::Commit => {
+                self.transaction += 1;
+                self.step = Step::Gap;
+                Change::Commit {
+                    commit_lsn,
+                    end_lsn,
+                }
+            }
+        };
+        Ok(Some(SourceEvent::Change(change)))
+    }
+
+    fn report(&mut self, durable: Durable) {
+        let mut state = self.world.state();
+        if durable.lsn > state.durable {
+            let at = state.durable;
+            state.reports_ahead.push((durable.lsn, at));
+        }
+        state.record.push(Record::Reported {
+            lsn: durable.lsn,
+            with_events: durable.with_events,
+        });
+        self.handed = self.handed.max(durable.lsn);
+    }
+
+    async fn close(mut self, durable: Durable) -> Result<(), Error> {
+        self.report(durable);
+        self.world.pause().await;
+        let mut state = self.world.state();
+        state.confirm(self.handed);
+        state.record.push(Record::SourceClosed { lsn: self.handed });
+        Ok(())
+    }
+}

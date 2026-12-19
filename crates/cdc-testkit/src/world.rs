@@ -1,0 +1,277 @@
+//! The state that outlives a run of the pipeline: the server's script and confirmed
+//! position, what the sink has stored, and the record of what happened.
+use crate::{Rng, Script};
+use cdc_core::{Lsn, RowEvent};
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
+use tokio::sync::Notify;
+
+/// The two kinds of sink the pipeline must be correct with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SinkMode {
+    /// Events and position are stored in one transaction and a repeated key is ignored,
+    /// like the PostgreSQL sink. What was not committed is gone after a failure.
+    Transactional,
+    /// Events are appended and cannot be taken back, like a log. After a failure any front
+    /// part of what was written may have been kept. The sink records no position: a run
+    /// starts where the slot is.
+    Append,
+}
+
+/// How often each fault happens: once in `n` calls on average, never when 0.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Faults {
+    /// The source's connection is lost while receiving.
+    pub source_lost: u32,
+    /// A reported position has not reached the server yet. If the connection is lost
+    /// before it does, the report is lost with it.
+    pub report_delayed: u32,
+    pub write_fails: u32,
+    /// `commit` fails and nothing was stored.
+    pub commit_fails: u32,
+    /// `commit` stored everything but the answer was lost.
+    pub commit_unconfirmed: u32,
+    /// Reading the start state or opening a connection fails.
+    pub connect_fails: u32,
+    /// Each call may take up to this long (virtual time).
+    pub max_delay_ms: u64,
+    /// A write to the sink takes seconds. The source keeps sending meanwhile, so the
+    /// mailbox between the actors fills up.
+    pub sink_stalls: u32,
+    /// The server sends a keepalive in the middle of a transaction, with a position that
+    /// may be past the end of that transaction.
+    pub keepalive_in_transaction: u32,
+}
+
+/// What happened, in order. Two runs of one seed leave the same record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Record {
+    Inspected,
+    ConnectFailed,
+    Opened { start: Lsn, from: Lsn },
+    SourceLost,
+    Reported { lsn: Lsn, with_events: bool },
+    Confirmed { lsn: Lsn },
+    SourceClosed { lsn: Lsn },
+    WriteFailed,
+    Committed { position: Lsn, events: usize },
+    CommitFailed { stored: bool },
+    Discarded { events: usize, kept: usize },
+    SinkLost { events: usize, kept: usize },
+    Crashed { call: u64 },
+    StopRequested { call: u64 },
+    SlotLost { call: u64 },
+}
+
+pub struct State {
+    pub script: Script,
+    pub mode: SinkMode,
+    pub rng: Rng,
+    pub faults: Faults,
+    /// The slot's confirmed position. Never moves back.
+    pub confirmed: Lsn,
+    pub slot_lost: bool,
+    /// What the sink holds, in the order it was stored.
+    pub store: Vec<RowEvent>,
+    keys: HashSet<(Lsn, u32)>,
+    /// Position recorded by a transactional sink.
+    pub checkpoint: Option<Lsn>,
+    /// Highest position a successful `commit` covered.
+    pub durable: Lsn,
+    /// Row changes the source sent in this run that the sink has not been given yet.
+    pub in_flight: usize,
+    pub max_in_flight: usize,
+    /// Reports of a position the sink had not made durable: `(reported, durable)`.
+    pub reports_ahead: Vec<(Lsn, Lsn)>,
+    pub record: Vec<Record>,
+    /// Calls into the source, the sink and the connector since `arm`.
+    calls: u64,
+    plan: Plan,
+    /// The process has stopped: no call returns any more.
+    pub crashed: bool,
+    pub stop_requested: bool,
+}
+
+/// What happens to the process during one life, counted in calls so that it can land
+/// between any two steps of the pipeline.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Plan {
+    /// The process dies at this call; the call never returns.
+    pub crash_at: Option<u64>,
+    /// A stop is requested at this call (Ctrl+C).
+    pub stop_at: Option<u64>,
+    /// The server invalidates the slot at this call.
+    pub lose_slot_at: Option<u64>,
+}
+
+impl State {
+    pub(crate) fn confirm(&mut self, lsn: Lsn) {
+        if lsn > self.confirmed {
+            self.confirmed = lsn;
+            self.record.push(Record::Confirmed { lsn });
+        }
+    }
+
+    /// Stores events the way the sink's mode does.
+    pub(crate) fn keep(&mut self, events: impl IntoIterator<Item = RowEvent>) {
+        for event in events {
+            let new = self.keys.insert((event.commit_lsn, event.index));
+            if new || self.mode == SinkMode::Append {
+                self.store.push(event);
+            }
+        }
+    }
+
+    pub(crate) fn committed(&mut self, position: Lsn, events: usize) {
+        if self.mode == SinkMode::Transactional {
+            self.checkpoint = Some(self.checkpoint.map_or(position, |c| c.max(position)));
+        }
+        self.durable = self.durable.max(position);
+        self.record.push(Record::Committed { position, events });
+    }
+}
+
+/// A handle to the shared state. Cloning it gives another handle to the same state.
+#[derive(Clone)]
+pub struct World(Arc<Mutex<State>>, Arc<Notify>);
+
+impl World {
+    /// `seed` drives the faults and delays; the script has its own seed.
+    pub fn new(script: Script, mode: SinkMode, seed: u64) -> Self {
+        let confirmed = script.origin;
+        Self(
+            Arc::new(Mutex::new(State {
+                script,
+                mode,
+                rng: Rng::new(seed),
+                faults: Faults::default(),
+                confirmed,
+                slot_lost: false,
+                store: vec![],
+                keys: HashSet::new(),
+                checkpoint: None,
+                durable: 0,
+                in_flight: 0,
+                max_in_flight: 0,
+                reports_ahead: vec![],
+                record: vec![],
+                calls: 0,
+                plan: Plan::default(),
+                crashed: false,
+                stop_requested: false,
+            })),
+            Arc::new(Notify::new()),
+        )
+    }
+
+    /// The guard must not be held across an `await`.
+    pub fn state(&self) -> MutexGuard<'_, State> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn set_faults(&self, faults: Faults) {
+        self.state().faults = faults;
+    }
+
+    /// The server was told that everything in the script is stored.
+    pub fn caught_up(&self) -> bool {
+        let state = self.state();
+        state.confirmed >= state.script.last_end()
+    }
+
+    /// Starts a new life of the process: counts calls from zero and follows `plan`.
+    pub fn arm(&self, plan: Plan) {
+        let mut state = self.state();
+        state.calls = 0;
+        state.plan = plan;
+        state.crashed = false;
+        state.stop_requested = false;
+    }
+
+    /// Completes when the process has died.
+    pub async fn crashed(&self) {
+        self.until(|state| state.crashed).await
+    }
+
+    /// Completes when a stop was requested.
+    pub async fn stop_requested(&self) {
+        self.until(|state| state.stop_requested).await
+    }
+
+    async fn until(&self, reached: impl Fn(&State) -> bool) {
+        loop {
+            // Created before the check, so a signal in between is not missed.
+            let signal = self.1.notified();
+            if reached(&self.state()) {
+                return;
+            }
+            signal.await;
+        }
+    }
+
+    /// Counts one call and lets the plan act on it. Does not return once the process died.
+    pub(crate) async fn step(&self) {
+        let alive = {
+            let mut state = self.state();
+            state.calls += 1;
+            let call = state.calls;
+            if state.plan.lose_slot_at == Some(call) {
+                state.slot_lost = true;
+                state.record.push(Record::SlotLost { call });
+            }
+            if state.plan.stop_at == Some(call) {
+                state.stop_requested = true;
+                state.record.push(Record::StopRequested { call });
+            }
+            if state.plan.crash_at == Some(call) {
+                state.crashed = true;
+                state.record.push(Record::Crashed { call });
+            }
+            !state.crashed
+        };
+        self.1.notify_waiters();
+        if !alive {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// A slow call of the sink.
+    pub(crate) async fn stall(&self) {
+        let stalls = {
+            let mut state = self.state();
+            let rate = state.faults.sink_stalls;
+            state.rng.one_in(rate)
+        };
+        if stalls {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    }
+
+    /// A point where the process may die, the runtime may run something else, and virtual
+    /// time may pass.
+    pub(crate) async fn pause(&self) {
+        self.step().await;
+        let (yields, delay) = {
+            let mut state = self.state();
+            let max = state.faults.max_delay_ms;
+            // Most calls are instant; a few take long enough for timers to fire.
+            let delay = if max > 0 && state.rng.one_in(4) {
+                state.rng.between(1, max)
+            } else {
+                0
+            };
+            (state.rng.below(3), delay)
+        };
+        for _ in 0..yields {
+            tokio::task::yield_now().await;
+        }
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+    }
+}

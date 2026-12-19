@@ -1,0 +1,28 @@
+#!/bin/sh
+# Dependency rules of notes/v0.3-spec.md 3.1, checked on the resolved dependency graph.
+set -eu
+
+# cdc-core depends on the standard library only.
+deps=$(cargo tree --locked -p cdc-core -e normal --prefix none | sed 1d)
+if [ -n "$deps" ]; then
+  echo "cdc-core must not have dependencies:" >&2
+  echo "$deps" >&2
+  exit 1
+fi
+# cdc-engine knows the outside through cdc-core only: no database driver, no source or sink
+# implementation.
+drivers=$(cargo tree --locked -p cdc-engine -e normal --prefix none |
+  grep -E '^(postgres|tokio-postgres|pgwire-replication|source-postgres|sink-postgres|rdkafka) ' || :)
+if [ -n "$drivers" ]; then
+  echo "cdc-engine must not depend on:" >&2
+  echo "$drivers" | sort -u >&2
+  exit 1
+fi
+# Only a program decides to end the process. Fault injection reaches the libraries as a Probe.
+exits=$(grep -rn 'process::exit\|process::abort' crates --include='*.rs' || :)
+if [ -n "$exits" ]; then
+  echo "library crates must not end the process:" >&2
+  echo "$exits" >&2
+  exit 1
+fi
+echo "dependency rules hold"

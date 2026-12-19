@@ -1,0 +1,45 @@
+Add property tests of the pgoutput decoder; fix a state leak they found
+
+Phase 3, Step 7 (notes/v0.3-spec.md, completion condition 8). This is
+the last step of Phase 3.
+
+Library: proptest 1.x as a dev-dependency of source-postgres (default
+features off, std on). It runs under cargo test on the stable toolchain,
+shrinks a failing input and saves it for the next run. cargo-fuzz was not
+added: it needs nightly and a separate run.
+
+Properties (crates/source-postgres/src/pgoutput_properties.rs, 2,000
+cases each; PROPTEST_CASES changes that)
+- random_bytes_never_panic: any bytes, decoder in any state.
+- follows_the_protocol: any sequence of well-formed messages is answered
+  as a separately written model of the protocol says, including messages
+  that are not allowed where they stand; a row carries the definition
+  announced last for its relation.
+- wrong_length_is_an_error: a message cut short or followed by more
+  bytes is refused.
+- a_refused_message_changes_nothing: bytes of a message are changed; no
+  panic, and a refused message leaves the decoder as it was.
+
+Bug found
+- The decoder changed its state while reading and checked for trailing
+  bytes last, so a refused Begin still opened a transaction, a refused
+  Relation still replaced the cache and a refused Commit still closed the
+  transaction. Minimal case: Begin(0) followed by one byte. A message is
+  now read to its end and checked before it is applied (Parsed).
+  No effect was observed in the running program: a decoder error ends the
+  run. The failing case is kept in proptest-regressions/.
+
+Decoder derives Debug, Clone and PartialEq for the tests.
+
+Checks
+- 200,000 cases per property in release: no failure.
+- Seven bugs put into the decoder on purpose, one at a time, then
+  reverted: all detected.
+- make check; make verify (all pass); make bench, one run: streaming
+  0.29 s for 20,000 single-row transactions, 1.94 s for one transaction
+  of 200,000 rows, the range of notes/measurement.md.
+
+notes/dev-log-v0.3.md ends with the check of the eight completion
+conditions of Phase 3.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>

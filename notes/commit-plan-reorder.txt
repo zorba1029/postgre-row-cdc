@@ -1,0 +1,19 @@
+Reorder the plan: generalise before Kafka
+
+Decided on 2026-12-19. Expansion has to be evolutionary: what many parts
+depend on is settled first, and later phases only add.
+
+- The event model (tables, keys, types, schema version) is the one thing
+  that still has to change and that the Kafka topics and keys, the
+  encoders and the verifier all depend on. Generalisation is therefore
+  Phase 5 and the Kafka sink Phase 6 (they were 6 and 5).
+- Phase 4 gains a workload generator (concurrent sessions, multi-statement
+  transactions, rollbacks, large values) and a throw-away Kafka
+  experiment that checks the Sink contract against a real broker.
+- Phase 5 gains a step for streaming of in-progress transactions; its
+  scope is decided in the Phase 5 spec.
+- notes/v0.6-spec-draft.md is renamed to notes/v0.5-spec-draft.md.
+- notes/pg-row-dev-plan-spec.md: section 9 states the ordering rule;
+  the open items in section 10 follow the new numbering.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>

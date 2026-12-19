@@ -1,0 +1,7 @@
+# The pipeline must follow the runtime's clock, which a test can pause (notes/v0.3-spec.md 3.4).
+disallowed-methods = [
+    { path = "std::time::Instant::now", reason = "use tokio::time::Instant" },
+    { path = "std::time::SystemTime::now", reason = "the pipeline does not read the wall clock" },
+    { path = "std::thread::sleep", reason = "use tokio::time::sleep" },
+    { path = "std::thread::spawn", reason = "the pipeline runs on one thread" },
+]
