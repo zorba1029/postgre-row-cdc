@@ -1391,6 +1391,7 @@ dependencies = [
  "anyhow",
  "cdc-telemetry",
  "postgres",
+ "rdkafka",
  "serde_json",
  "tracing",
 ]

@@ -9,7 +9,7 @@ A learning lab for PostgreSQL change data capture: the `cdc` binary reads commit
 The work follows written specs. Before changing structure or behaviour, read the spec of the current phase:
 
 - `notes/pg-row-dev-plan-spec.md` — the phase plan (v0.1 … v1.0), design principles, and the invariants I1–I7 that every phase's completion conditions refer to.
-- `notes/v0.6-spec.md` — the current phase (branch `v0.6-kafka-sink`): a second sink, Kafka. One Kafka transaction per commit of the pipeline, a topic per table with the row's identity as key, the event with a `source` object, a topic of schema versions, the verifier reading Kafka. Section 9 lists the steps; `notes/dev-log-v0.6.md` says which are done. The sink is there (Step 3); the verifier does not read Kafka before Step 5, and until then only `make kafka-sink` checks the Kafka path.
+- `notes/v0.6-spec.md` — the current phase (branch `v0.6-kafka-sink`): a second sink, Kafka. One Kafka transaction per commit of the pipeline, a topic per table with the row's identity as key, the event with a `source` object, a topic of schema versions, the verifier reading Kafka. Section 9 lists the steps; `notes/dev-log-v0.6.md` says which are done. The sink is there (Step 3) and the verifier reads it (Step 5); fault injection on the Kafka path, its measurement and its CI job are not (Steps 6–8), so only `make kafka-sink` checks the Kafka path.
 - `notes/v0.5-spec.md` — the event model (`Value`, `Old`, `RowEvent`), typed values and the stored event of format 2, schema versions, several tables and all four replica identities, TRUNCATE, schema changes, the sink transaction in two round trips, PostgreSQL 15–19. Section 3.7 says after which DDL the events still give the table's rows; section 6 what is still missing. `notes/dev-log-v0.5.md` records each finished step with what was verified, what was not run, and mistakes.
 - `notes/v0.4-spec.md` — source and sink in different servers, the sink contract S1–S6, a replication-only role, timeouts, the verifier, the load generator, fault injection.
 - `notes/v0.3-spec.md` — workspace split, `Source`/`Sink`/`Connector`, deterministic simulation. `notes/v0.2-spec.md` — the streaming design and the completion conditions 2–9 that `make verify` still checks.
@@ -34,7 +34,7 @@ make faults          # load + injected faults through Toxiproxy, then the four c
 make bench           # latency, idle cost, throughput with release binaries (ports 55434, 55444)
 make round-trips     # a sink transaction costs two round trips: bench twice, medians compared; not in CI
 make versions        # verifier-check, the shortened verify and faults on PostgreSQL 15-19; ~19 min each; not in CI
-make kafka-sink      # the Kafka sink: contract tests on a broker, setup, events, crash points, batch limit, one writer; ~6 min; not in CI
+make kafka-sink      # the Kafka sink: contract tests on a broker, setup, events, crash points, batch limit, one writer, then the verifier on Kafka (multi, load on 1 and 3 partitions, damage); ~10 min; not in CI
 make kafka-contract  # the experiment of Phase 4: the sink contract on a throw-away Kafka broker; ~25 min
 make kafka-precheck  # what Kafka and its client do, asked before Phase 6 was designed; ~4 min
 ```
@@ -46,13 +46,14 @@ make kafka-precheck  # what Kafka and its client do, asked before Phase 6 was de
 - `make bench RTT_MS=20` adds a round trip between the pipeline and each server. `LAT_GAP_MS` is the pause between the transactions of the latency sample (default 50); `ONLY_LATENCY=1` stops after it.
 - `smoke` and `live` write to the lab and need exclusive use of the slot: stop any running `cdc` and `producer` first. Everything else uses its own throw-away containers and does not touch the lab.
 - `PG_VERSION=16 make verify` runs a script's throw-away servers on that major version (default 17; 15–19 pass, notes/v0.5-spec.md 3.14). `make versions VERSIONS="15 19" CHECKS="verify"` runs some.
+- `make kafka-sink ONLY="load damage"` runs some parts (`contract setup events crash batch one multi load damage`); a failed run leaves its logs in `target/kafka-sink-logs`.
 - `SOURCE_PORT`/`SINK_PORT` make another lab under another Compose project; the default lab is left alone.
 - Long runs need the machine awake: wrap the whole run in one `caffeinate -i`. The container runtime has stopped answering after the machine slept.
 - CI (`.github/workflows/ci.yml`) runs `make check`, `make sim` on 20,000 seeds that change per run, `make verifier-check`, the shortened `make verify`, and `make faults`.
 
-Running by hand: `./target/debug/cdc setup` (or `setup source`, `setup sink`), then `./target/debug/cdc` (`--once`, `--crash-at before-sink|mid-sink|after-sink|after-feedback`), `cdc tap [--once]`, `cdc inspect`; `producer demo INTERVAL_MS`, `producer create CUSTOMER CENTS`, `producer load --seed N ...`; `verifier state`, `verifier reference start|stop`, `verifier events`, `verifier journal FILE...`, `verifier schemas [FILE...]`.
+Running by hand: `./target/debug/cdc setup` (or `setup source`, `setup sink`), then `./target/debug/cdc` (`--once`, `--crash-at before-sink|mid-sink|after-sink|after-feedback`), `cdc tap [--once]`, `cdc inspect`; `producer demo INTERVAL_MS`, `producer create CUSTOMER CENTS`, `producer load --seed N ...`; `verifier state`, `verifier reference start|stop`, `verifier events`, `verifier journal FILE...`, `verifier schemas [FILE...]`, `verifier kafka`.
 
-Connections come from the environment; without it the lab is used. `CDC_SOURCE_URL` (the pipeline, as `cdc_replicator`), `CDC_SINK_URL`, `CDC_SOURCE_ADMIN_URL` (`setup source` and the producer), `VERIFIER_SOURCE_URL` (as `cdc_verifier`), `VERIFIER_SINK_URL`, `VERIFIER_WORK_URL`. `scripts/pair.sh` sets all of them for a throw-away pair. `CDC_BATCH_ROWS` (default 1000) is the batch limit of the pipeline, with either sink.
+Connections come from the environment; without it the lab is used. `CDC_SOURCE_URL` (the pipeline, as `cdc_replicator`), `CDC_SINK_URL`, `CDC_SOURCE_ADMIN_URL` (`setup source` and the producer), `VERIFIER_SOURCE_URL` (as `cdc_verifier`), `VERIFIER_SINK_URL`, `VERIFIER_WORK_URL`, `VERIFIER_KAFKA_URL` (`kafka://…/<prefix>`, for `verifier kafka` only). `scripts/pair.sh` sets all of them for a throw-away pair. `CDC_BATCH_ROWS` (default 1000) is the batch limit of the pipeline, with either sink.
 
 `CDC_SINK_URL=kafka://<host:port>[,…]/<prefix>` chooses the Kafka sink (the prefix: letters, digits, `_`, `-`). Its settings: `CDC_KAFKA_PARTITIONS` and `CDC_KAFKA_REPLICATION` (of the topics it creates for tables; default 1), `CDC_KAFKA_TXN_TIMEOUT_MS` (default 900000), `CDC_KAFKA_QUEUE_KBYTES`, `CDC_KAFKA_INT8_AS_TEXT=1`, `CDC_KAFKA_CLIENT=name=value,…`. `cdc setup sink` creates `<prefix>.checkpoint` and `<prefix>.schemas`; `cdc inspect [--last N]` prints committed records (topic, partition, offset, key, value, separated by tabs). A consumer of the topics must use `isolation.level=read_committed`.
 
@@ -75,7 +76,8 @@ cdc-telemetry    log initialisation
 apps/cdc         CLI, signal handling, PgConnector and KafkaConnector (start state, opening both ends),
                  setup, `tap`
 apps/producer    order generator; `load`: the seeded workload (plan.rs) and its journal (load.rs)
-apps/verifier    state, events, journal and schemas: the sink against the source; shares no code with the pipeline
+apps/verifier    state, events, journal and schemas: the sink against the source; `kafka`: a Kafka sink read and
+                 copied for them; shares no code with the pipeline
 experiments/kafka-contract   Sink and Connector on Kafka, its own workspace
 ```
 
@@ -118,6 +120,7 @@ The engine is meant to run deterministically under Tokio's paused time: use `tok
 - `verifier reference start` creates a second slot (`test_decoding`) before the changes to compare; `verifier events` matches every decoded change with the stored events by transaction id and place, and drops the slot.
 - `verifier journal` compares the journal of `producer load` with the sink: committed markers present once, rolled back ones absent. Rows carry the transaction and statement that wrote them in `orders.origin` (`r1.s2.t3`, `r1.s2.t3.n4`).
 - `verifier schemas` checks the record of schema versions (`row_schemas`): numbers without gaps, no version equal to the one before it, every event pointing to a recorded version and having its columns, the newest version equal to the source's catalog; with the journals of the load, every DDL that changed a table made one version with the schema the journal recorded.
+- `verifier kafka` reads a Kafka sink to its end as a consumer of committed records (its own reader in `apps/verifier/src/kafka.rs`, rdkafka only), refuses with exit code 2 while a transaction is open, checks what only Kafka can get wrong (an event twice in a partition, order within a partition, the partition of a key, TRUNCATE in every partition, records that do not match their value, events beyond the position record, another content in an uncommitted copy) and stores a copy as `row_events`, `row_schemas`, `row_checkpoint` in the database of `VERIFIER_SINK_URL`, which must hold nothing else (the table `verifier_kafka_copy` marks a copy). The four checks above then run on the copy unchanged; use `verifier events --wait 0` there.
 - `producer load` changes the schema of its session's table (one transaction in `--ddl-one-in`, default 30; 0: none). `verifier events` reads a change of a table with several versions by the identity of the version its stored event points to, and `verifier state` drops the values of columns that a later version does not have.
 - `producer load` never looks at the database when it plans, so one seed gives each session the same SQL in every run.
 
@@ -127,7 +130,7 @@ All binaries log through `tracing` to **stderr**; stdout carries only command re
 
 - `RUST_LOG` selects levels (default `info`). Targets are crate names: `cdc`, `cdc_engine`, `source_postgres`, `sink_postgres`, `producer`, `verifier`. `RUST_LOG=debug` also shows the drivers' SQL.
 - `stream{run=N}` is the span of the N-th life of the two actors.
-- Scripts parse log lines and result lines: `live-test.sh` matches ` event op=DELETE ` (a debug line; the script sets `RUST_LOG=info,sink_postgres=debug`) and ` order op=INSERT id=`; `verify.sh` and `faults.sh` grep `restarting`, `invalidated`, `ahead of the sink checkpoint`, `superseded`, `the source sent nothing for`, `the sink did not answer`, `the source keeps the WAL` (with `behind_bytes=`); the scripts read `field=value` from the lines `state …`, `events …`, `journal …`, `schemas …` of the verifier and `load …` of the producer. Changing those messages, their fields or their level means changing the scripts in the same change.
+- Scripts parse log lines and result lines: `live-test.sh` matches ` event op=DELETE ` (a debug line; the script sets `RUST_LOG=info,sink_postgres=debug`) and ` order op=INSERT id=`; `verify.sh` and `faults.sh` grep `restarting`, `invalidated`, `ahead of the sink checkpoint`, `superseded`, `the source sent nothing for`, `the sink did not answer`, `the source keeps the WAL` (with `behind_bytes=`); the scripts read `field=value` from the lines `state …`, `events …`, `journal …`, `schemas …`, `kafka …` of the verifier and `load …` of the producer. Changing those messages, their fields or their level means changing the scripts in the same change.
 - Use `%` for string fields (`op = %"INSERT"`); without it the value is quoted and the scripts' patterns no longer match.
 
 ## Scope and limits

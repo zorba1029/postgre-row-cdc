@@ -60,8 +60,9 @@ faults: build
 
 # The Kafka sink on a throw-away source and broker (ports 55439, 55449, 55497-55499): the sink
 # contract on the broker, setup and start check, events end to end, crash points, the batch
-# limit, one writer.
-# About 5 minutes. ONLY="setup one" runs some.
+# limit, one writer; then the verifier reading Kafka: typed values and TRUNCATE (multi), the
+# seeded workload on topics of 1 and of 3 partitions (load), a sink damaged on purpose (damage).
+# About 10 minutes. ONLY="setup one" runs some.
 kafka-sink:
 	sh scripts/kafka-sink.sh
 

@@ -171,3 +171,51 @@
 
 - 묶음 상한의 테스트를 처음에 "상한이 없으면 커밋이 더 커진다"로 썼다. 느린 Sink에서는 묶음이 50 ms의 나이 제한으로 먼저 닫히므로 상한 1,000과 무제한의 결과가 같았고 테스트가 실패했다. 상한이 실제로 보장하는 성질을 검사하도록 바꿨다.
 - 규칙을 어긴 Sink의 테스트에서 기준을 "300 시드 가운데 5개 이상"으로 잡았는데 처음 결과가 4개여서 실패했다. 빈도를 높이고 기준을 3개로 낮췄다.
+
+## Step 5: `verifier`가 Kafka에서 읽는다 (완료 2026-12-20)
+
+`verifier`가 Kafka Sink를 직접 읽게 되었다. 완료 조건 4, 5, 6, 9, 10, 13을 `make kafka-sink`의 새 항목 셋(`multi`, `load`, `damage`)이 확인한다. 조건 6의 "고장 주입 뒤에도"는 Step 6의 몫이다.
+
+### 한 것
+
+- `verifier kafka`(`apps/verifier/src/kafka.rs`): `VERIFIER_KAFKA_URL`의 Sink를 `read_committed`로 끝까지 읽어 Kafka에서만 생길 수 있는 문제를 검사하고, `VERIFIER_SINK_URL`의 데이터베이스에 `row_events`, `row_schemas`, `row_checkpoint` 모양의 사본을 만든다. 결과는 `kafka …` 한 줄이다. 기존의 네 검사는 고치지 않았고 그 사본을 읽는다.
+- 검사 항목(결과 줄의 필드): `duplicated`, `misordered`, `misplaced`, `split`, `truncate_copies`, `malformed`, `ahead`, `position_back`, `schema_twice`, `changed`, `unknown_topics`. 뜻은 스펙 3.9와 파일 머리의 설명에 있다.
+- 파이프라인의 코드를 쓰지 않는다. 토픽 이름의 규칙, 키의 파티션(Kafka Java 클라이언트의 murmur2), 레코드의 모양을 스펙에서 다시 구현했다. rdkafka만 새 의존성이다.
+- `apps/verifier/examples/kafka_put.rs`: 파이프라인을 거치지 않고 레코드를 쓰는 도구. 손상 검출의 검사에만 쓴다(커밋, 중단한 트랜잭션, 열어 둔 트랜잭션).
+- `scripts/kafka-sink.sh`: `multi`(조건 10), `load`(조건 4, 5, 6, 9. 파티션 1개와 3개), `damage`(조건 13). `crash` 항목은 `verifier`가 열린 트랜잭션을 거부하는지도 본다. `make kafka-sink`는 아홉 항목, 약 10분이다.
+
+### 스펙에 더하거나 다르게 한 것
+
+스펙 3.9의 "Step 5에서 정한 것"에 적었다. 다른 점은 둘이다.
+
+- 사본의 위치: 작업용 DB가 아니라 `VERIFIER_SINK_URL`의 데이터베이스다. 네 검사가 그 연결에서 `public.row_events` 등의 이름으로 읽으므로, 이렇게 해야 검사의 SQL과 연결을 그대로 둘 수 있다. 실제 PostgreSQL Sink를 덮어쓰지 않도록 표식 표(`verifier_kafka_copy`)가 없는 `row_events`가 있으면 쓰지 않고 끝난다.
+- 손상 검출의 위치: `verifier-check`가 아니라 `make kafka-sink`의 `damage`다.
+
+### 확인한 것
+
+- `multi`: 26개 타입 열의 값, 식별자 세 종류에 걸친 트랜잭션의 순서와 키, TRUNCATE(이벤트 3건이 파티션 3개에 각각 하나씩, 레코드 27개와 이벤트 21건)가 PostgreSQL Sink의 `multi`와 같은 결과다. `state`, `events`, `schemas` 차이 0.
+- `load`: 시드 1의 부하(DDL 55개, 준비된 트랜잭션 포함)를 파티션 1개와 3개에서 실행했다. 이벤트 186,851건과 186,807건, 스키마 버전 71개. Kafka 검사의 모든 항목이 0이고 `state`, `events`, `journal`, `schemas`의 차이가 0이다. 파티션 3개의 실행에서 세 파티션이 모두 쓰였는지 스크립트가 확인한다.
+- `damage`: 손상 10가지를 하나씩 더해 가며 각각 해당 항목으로 보고되는지 본다. 파티션 안의 중복, 다른 파티션의 레코드, 뒤바뀐 순서, 이벤트의 것이 아닌 키, 한 파티션에만 있는 TRUNCATE, 커밋되지 않은 다른 내용의 사본, 열린 트랜잭션(종료 코드 2), 두 번 기록된 스키마 버전, 위치보다 뒤의 이벤트, 뒤로 간 위치.
+- `crash`: 중단 지점 `mid-sink` 직후 `verifier kafka`가 종료 코드 2("a transaction is open")로 끝난다. 다음 실행 뒤에는 읽히고, 커밋되지 않은 레코드 7개를 센다(`uncommitted=7`).
+- P8: `verifier`가 rdkafka에 의존한 뒤 `scripts/check-deps.sh`가 통과한다.
+- `make check`, `make sim`(5,000 시드), `make verifier-check`, 단축 `make verify`, `make faults` 통과. 결과 줄은 `notes/results-v0.6.md`.
+
+### 실행하지 않은 것
+
+- Kafka 경로의 고장 주입 뒤의 검사(Step 6). `changed`(S4)는 손상 검출의 한 경우와 `crash`의 재전송(내용이 같음)으로만 실행되었다.
+- 전체 설정의 `make verify`, `make smoke`, `make live`, 다른 PostgreSQL 버전, 브로커 여러 대, `make kafka-contract`.
+- CI는 Kafka 경로를 실행하지 않는다(Step 8). `verifier`의 rdkafka 빌드는 CI의 `check`가 한다.
+
+### 알게 된 것 (한계)
+
+- `verifier kafka`는 토픽 하나의 레코드를 모두 메모리에 올린다. 부하의 18만 건에서는 문제가 없었으나 100만 행 트랜잭션(Step 6)에서는 메모리 사용량을 확인해야 한다.
+- 토픽마다 소비자를 새로 만들어 읽으므로 작은 Sink에서도 약 6초가 걸린다.
+- `misplaced`는 토픽의 지금 파티션 수로 계산한다. 쓴 뒤에 파티션을 늘린 토픽은 손상으로 보고된다.
+- 압축(compaction)이 지운 위치 레코드는 `position_back`의 비교에 들어가지 않는다.
+
+### 실수
+
+- `multi`를 옮기면서 표 `other`를 만드는 줄을 빠뜨려 첫 실행이 SQL 오류로 끝났다.
+- `multi`의 기대 개수를 계산 없이 적었다(22건/28개. 실제는 21건/27개).
+- `damage`에서 다른 파티션에 넣은 레코드가 그 파티션의 순서도 어긴다는 것을 기대값에 넣지 않았다. 보고가 옳았고 기대값을 고쳤다.
+- `crash`의 `uncommitted` 기대값을 처음에 7로 옳게 적었다가, 확인하지 않고 6으로 바꿨다. 그 상태로 전체 실행을 시작해 `make kafka-sink`가 실패했다. 중단된 커밋은 두 테이블의 레코드 7개(6개와 1개)다. 고친 뒤 전체 실행이 통과했다.

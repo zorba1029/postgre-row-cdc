@@ -12,5 +12,7 @@ publish.workspace = true
 cdc-telemetry.workspace = true
 anyhow.workspace = true
 postgres.workspace = true
+# Reading a Kafka sink. The client is not the pipeline's code; `sink-kafka` is, and stays out.
+rdkafka.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
