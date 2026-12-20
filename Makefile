@@ -1,4 +1,4 @@
-.PHONY: check sim build up smoke live verify verifier-check faults kafka-contract bench round-trips versions kafka-precheck down
+.PHONY: check sim build up smoke live verify verifier-check faults kafka-sink kafka-contract bench round-trips versions kafka-precheck down
 
 BIG_ROWS ?= 1000000
 ROUNDS ?= 12
@@ -57,6 +57,12 @@ verifier-check: build
 # 55455-55457; about 12 minutes.
 faults: build
 	sh scripts/faults.sh
+
+# The Kafka sink on a throw-away source and broker (ports 55439, 55449, 55497-55499): the sink
+# contract on the broker, setup and start check, events end to end, crash points, one writer.
+# About 5 minutes. ONLY="setup one" runs some.
+kafka-sink:
+	sh scripts/kafka-sink.sh
 
 # The sink contract on Kafka (notes/kafka-contract-report.md): a throw-away broker on port
 # 55492, about 25 minutes. Builds experiments/kafka-contract, which is not in the workspace.

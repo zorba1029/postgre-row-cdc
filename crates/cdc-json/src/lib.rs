@@ -8,7 +8,8 @@
 //! which table and schema version it belongs to.
 use anyhow::{bail, ensure, Context, Result};
 use cdc_core::{
-    lsn, Column, Encoded, Encoder, Error, Old, Op, Relation, RowEvent, Tuple, Value as Cell,
+    lsn, Column, Encoded, Encoder, Error, NewVersion, Old, Op, Relation, RowEvent, Tuple,
+    Value as Cell,
 };
 use serde_json::{json, Map, Number, Value};
 
@@ -231,6 +232,36 @@ pub fn relation_from(
     })
 }
 
+/// A schema version as a record: what a row of the PostgreSQL sink's `row_schemas` holds.
+fn schema_json(version: &NewVersion) -> Value {
+    let relation = &version.relation;
+    json!({
+        "oid": relation.oid,
+        "version": version.number,
+        "schema": relation.schema,
+        "table": relation.name,
+        "replica_identity": char::from(relation.identity).to_string(),
+        "columns": columns_json(relation),
+        "first_commit_lsn": lsn(version.first),
+    })
+}
+
+fn schema_from_json(value: &[u8]) -> Result<(Relation, i32)> {
+    let record: Value = serde_json::from_slice(value).context("a schema version is not JSON")?;
+    let text = |name: &str| record[name].as_str().with_context(|| name.to_owned());
+    let identity = text("replica_identity")?;
+    ensure!(identity.len() == 1, "replica identity {identity:?}");
+    let relation = relation_from(
+        u32::try_from(record["oid"].as_u64().context("oid")?)?,
+        text("schema")?,
+        text("table")?,
+        identity.as_bytes()[0],
+        &record["columns"],
+    )?;
+    let number = i32::try_from(record["version"].as_i64().context("version")?)?;
+    Ok((relation, number))
+}
+
 /// Microseconds since 1970-01-01 UTC as `2026-12-20T05:14:34.975000Z`.
 fn timestamp(micros: i64) -> String {
     const DAY: i64 = 86_400_000_000;
@@ -295,6 +326,18 @@ impl Encoder for JsonEncoder {
             key,
             value: value.to_string().into_bytes(),
         })
+    }
+
+    fn schema(&self, version: &NewVersion) -> Result<Encoded, Error> {
+        let key = json!({"oid": version.relation.oid, "version": version.number});
+        Ok(Encoded {
+            key: Some(key.to_string().into_bytes()),
+            value: schema_json(version).to_string().into_bytes(),
+        })
+    }
+
+    fn schema_from(&self, value: &[u8]) -> Result<(Relation, i32), Error> {
+        schema_from_json(value).map_err(Error::fatal)
     }
 }
 
@@ -678,5 +721,29 @@ mod tests {
             String::from_utf8(record.value).unwrap(),
             r#"{"after":{"a":7,"b":null,"id":"9223372036854775807"},"before":null,"key":{"id":"9223372036854775807"},"op":"INSERT","v":2}"#
         );
+    }
+
+    #[test]
+    fn a_schema_version_is_a_record_that_can_be_read_back() {
+        let version = NewVersion {
+            relation: Arc::new(relation("items", b'd')),
+            number: 3,
+            first: (1 << 32) | 0x00AC_B110,
+        };
+        let encoder = JsonEncoder::default();
+        let record = encoder.schema(&version).unwrap();
+        assert_eq!(
+            record.key.as_deref(),
+            Some(&br#"{"oid":1,"version":3}"#[..])
+        );
+        assert_eq!(
+            String::from_utf8(record.value.clone()).unwrap(),
+            r#"{"columns":[{"key":true,"name":"id","type":"int8","type_mod":-1,"type_oid":20},{"key":false,"name":"a","type":"text","type_mod":-1,"type_oid":25},{"key":false,"name":"b","type":"text","type_mod":-1,"type_oid":25}],"first_commit_lsn":"1/ACB110","oid":1,"replica_identity":"d","schema":"public","table":"items","version":3}"#
+        );
+        let (relation, number) = encoder.schema_from(&record.value).unwrap();
+        assert_eq!(number, 3);
+        assert_eq!(relation, *version.relation);
+        assert!(encoder.schema_from(b"{}").is_err());
+        assert!(encoder.schema_from(b"not json").is_err());
     }
 }

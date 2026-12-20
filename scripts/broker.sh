@@ -1,0 +1,54 @@
+# Sourced by the scripts that need a throw-away Kafka broker. Set before sourcing:
+#   K           name of the broker container
+#   KAFKA_PORT  host port of the broker. Two more are taken: KAFKA_PORT+1 is a second listener
+#               inside the container, for a proxy to connect to, and KAFKA_PORT+2 is the
+#               address that listener announces, where the proxy listens on the host.
+# From the environment: KAFKA_IMAGE (default apache/kafka:4.4.0), BROKER_SETTINGS (more
+# `-e NAME=value` for the container).
+# Provides broker_start, broker_stop, broker_wait, kafka (a tool of the broker's distribution,
+# run in the container against the broker), and KAFKA_BROKERS for the programs.
+KAFKA_IMAGE=${KAFKA_IMAGE:-apache/kafka:4.4.0}
+KAFKA_INNER=$((KAFKA_PORT + 1))
+KAFKA_PROXIED=$((KAFKA_PORT + 2))
+KAFKA_BROKERS=127.0.0.1:$KAFKA_PORT
+
+# kafka TOOL ARGS: for example `kafka topics --list`.
+kafka() {
+  tool=$1
+  shift
+  docker exec -i "$K" "/opt/kafka/bin/kafka-$tool.sh" --bootstrap-server "localhost:$KAFKA_PORT" "$@"
+}
+
+broker_wait() {
+  for _ in $(seq 1 90); do
+    kafka topics --list >/dev/null 2>&1 && return 0
+    sleep 1
+  done
+  echo "FAIL  the broker $K did not start" >&2
+  return 1
+}
+
+broker_stop() {
+  docker rm -f "$K" >/dev/null 2>&1 || :
+}
+
+# broker_start: a fresh single broker (KRaft). Topics are not created by being named: the
+# sink creates the ones it needs, and a mistyped name must fail.
+broker_start() {
+  broker_stop
+  # shellcheck disable=SC2086
+  docker run -d --name "$K" -p "127.0.0.1:$KAFKA_PORT:$KAFKA_PORT" \
+    -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \
+    -e "KAFKA_LISTENERS=DIRECT://:$KAFKA_PORT,PROXIED://:$KAFKA_INNER,CONTROLLER://:9093" \
+    -e "KAFKA_ADVERTISED_LISTENERS=DIRECT://127.0.0.1:$KAFKA_PORT,PROXIED://127.0.0.1:$KAFKA_PROXIED" \
+    -e KAFKA_INTER_BROKER_LISTENER_NAME=DIRECT \
+    -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
+    -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,DIRECT:PLAINTEXT,PROXIED:PLAINTEXT \
+    -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 \
+    -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 \
+    -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 \
+    -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 \
+    -e KAFKA_AUTO_CREATE_TOPICS_ENABLE=false \
+    ${BROKER_SETTINGS:-} "$KAFKA_IMAGE" >/dev/null
+  broker_wait
+}

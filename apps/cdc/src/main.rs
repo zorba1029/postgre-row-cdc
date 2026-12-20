@@ -1,4 +1,5 @@
 mod connector;
+mod kafka;
 mod tap;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -18,12 +19,21 @@ const USAGE: &str = "cdc setup             both of the following
 cdc setup source      create the table, publication, slot and the two roles on the source
 cdc setup sink        create the tables on the sink and initialise it for the source
 cdc inspect           print the events stored in the sink
+cdc inspect --last N  a Kafka sink: the newest N records of each partition (default 20; 0: all)
 cdc tap [--once]      print the replication stream, store nothing
 cdc [--once] [--crash-at before-sink|mid-sink|after-sink|after-feedback]
 
   CDC_SOURCE_URL        the database changes are read from, as a role that may replicate
                         and nothing else (`setup source` creates cdc_replicator)
-  CDC_SINK_URL          the database events and the checkpoint are stored in
+  CDC_SINK_URL          the database events and the checkpoint are stored in, or a Kafka
+                        sink: kafka://<host:port>[,<host:port>...]/<prefix>
+  CDC_KAFKA_PARTITIONS, CDC_KAFKA_REPLICATION
+                        a Kafka sink: of the topics it creates for tables (default 1, 1)
+  CDC_KAFKA_TXN_TIMEOUT_MS
+                        a Kafka sink: the longest one source transaction may take to send
+                        (default 900000, the broker's own limit unless that was changed)
+  CDC_KAFKA_QUEUE_KBYTES, CDC_KAFKA_INT8_AS_TEXT=1, CDC_KAFKA_CLIENT=name=value,...
+                        a Kafka sink: memory of the client, int8 as text, client settings
   CDC_SOURCE_ADMIN_URL  used by `setup source` only: creates objects and roles on the source
   CDC_REPLICATOR_PASSWORD, CDC_VERIFIER_PASSWORD
                         used by `setup source` only, for a role it creates
@@ -115,19 +125,29 @@ fn stream(once: bool, crash_at: Option<Point>) -> Result<()> {
         None => Arc::new(NoProbe),
     };
     let (source, sink) = (source_url(), sink_url());
-    ensure_separate(&source, &sink)?;
     // One name per process: start time and process id.
     let owner = format!("{seed:x}-{}", std::process::id());
-    let mut connector = connector::PgConnector::new(source, sink, probe, owner);
-    tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()?
-        .block_on(supervisor::run(
+        .build()?;
+    if sink.starts_with(sink_kafka::SCHEME) {
+        let mut connector =
+            kafka::KafkaConnector::new(source, kafka::config(&sink)?, probe, owner)?;
+        return runtime.block_on(supervisor::run(
             &mut connector,
             once,
             seed,
             stop_requested(),
-        ))
+        ));
+    }
+    ensure_separate(&source, &sink)?;
+    let mut connector = connector::PgConnector::new(source, sink, probe, owner);
+    runtime.block_on(supervisor::run(
+        &mut connector,
+        once,
+        seed,
+        stop_requested(),
+    ))
 }
 
 /// A role that may log in and replicate. One that exists is left as it is.
@@ -202,7 +222,13 @@ fn setup_source() -> Result<()> {
 /// `setup sink` does not need.
 fn setup_sink() -> Result<()> {
     let (source, sink) = (source_url(), sink_url());
-    ensure_separate(&source, &sink)?;
+    let kafka = match sink.starts_with(sink_kafka::SCHEME) {
+        true => Some(kafka::config(&sink)?),
+        false => None,
+    };
+    if kafka.is_none() {
+        ensure_separate(&source, &sink)?;
+    }
     let mut db = connect(&source, "source")?;
     // What the sink is initialised with: the source it belongs to and the slot's position.
     let home = db.query_opt(
@@ -218,6 +244,10 @@ fn setup_sink() -> Result<()> {
         (home.get(0), home.get(1), home.get(2));
     let position: Option<String> = home.get(3);
     let position = position.context("the slot has no confirmed position")?;
+    if let Some(config) = kafka {
+        let timeline = u32::try_from(timeline).context("timeline")?;
+        return kafka::setup(config, &system, &database, timeline, &position);
+    }
 
     let mut db = connect(&sink, "sink")?;
     // Events of the first format are not converted (notes/v0.5-spec.md, decision 8).
@@ -314,8 +344,13 @@ enum Part {
 
 enum Command {
     Setup(Part),
-    Inspect,
-    Tap { once: bool },
+    /// `last`: of a Kafka sink, how many records of each partition; `None`: not given.
+    Inspect {
+        last: Option<usize>,
+    },
+    Tap {
+        once: bool,
+    },
     Run(Options),
 }
 
@@ -327,7 +362,10 @@ fn command(args: &[String]) -> Result<Command> {
             "sink" => Part::Sink,
             _ => bail!(USAGE),
         }),
-        [cmd] if cmd == "inspect" => Command::Inspect,
+        [cmd] if cmd == "inspect" => Command::Inspect { last: None },
+        [cmd, flag, n] if cmd == "inspect" && flag == "--last" => Command::Inspect {
+            last: Some(n.parse().ok().context(USAGE)?),
+        },
         [cmd, rest @ ..] if cmd == "tap" => Command::Tap {
             once: match rest {
                 [] => false,
@@ -352,7 +390,14 @@ fn execute(command: Command) -> Result<()> {
             }
             Ok(())
         }
-        Command::Inspect => inspect(&mut connect(&sink_url(), "sink")?),
+        Command::Inspect { last } => {
+            let sink = sink_url();
+            if sink.starts_with(sink_kafka::SCHEME) {
+                return kafka::inspect(kafka::config(&sink)?, last.unwrap_or(20));
+            }
+            ensure!(last.is_none(), "--last is for a Kafka sink\n{USAGE}");
+            inspect(&mut connect(&sink, "sink")?)
+        }
         Command::Tap { once } => tap::run(&mut connect(&source_url(), "source")?, once),
         Command::Run(options) => stream(options.once, options.crash_at),
     }
@@ -445,5 +490,19 @@ mod tests {
         ] {
             assert!(parse(&args(bad)).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn inspect_takes_how_many_records_to_show() {
+        let last = |s: &str| match command(&args(s)) {
+            Ok(Command::Inspect { last }) => Some(last),
+            _ => None,
+        };
+        assert_eq!(last("inspect"), Some(None));
+        assert_eq!(last("inspect --last 0"), Some(Some(0)));
+        assert_eq!(last("inspect --last 50"), Some(Some(50)));
+        assert_eq!(last("inspect --last"), None);
+        assert_eq!(last("inspect --last many"), None);
+        assert_eq!(last("inspect --first 3"), None);
     }
 }

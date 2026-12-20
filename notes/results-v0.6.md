@@ -9,6 +9,8 @@ Phase 6의 각 Step에서 실행한 검증과 측정의 결과 줄을 원문 그
 | `dda8538` | PR #7의 병합(`main`) | 50598793810 | 네 작업 통과 |
 | `16a7a82` | 명세 초안 | 50598612782 | 통과 |
 | `b7d3d4b` | Step 1의 선행 확인 | 50602251616 | 통과 |
+| `3d91e2d` | Step 2의 인코더 | 50607152491 | 네 작업 통과 |
+| `da68972` | README의 테이블 종류 | 50608518074 | 통과 |
 
 ## Step 1: 선행 확인 (2026-12-20)
 
@@ -243,3 +245,203 @@ PASS  schemas tables=204 versions=698 events=104212 repeated=0 gaps=0 unrecorded
 ALL PASS: crash servers down net
 ```
 
+
+## Step 3: Kafka Sink (2026-12-20)
+
+PostgreSQL 17, Kafka 4.4.0(`apache/kafka:4.4.0`, 브로커 한 대), `rdkafka` 0.40.
+
+**`make kafka-sink`** — 첫 두 번의 실행(실패). `one`의 세 번째 경우를 실제 인수와 다르게 만든 검사의 잘못이었다(`notes/dev-log-v0.6.md` Step 3의 실수).
+
+```text
+PASS  contract: 10 scenarios on the broker: commit, what is not committed, a position that moved, one writer, a transaction open for too long, schema versions, partitions and TRUNCATE, a sink that was not set up, a record that is too large, two tables for one topic
+PASS  setup: two compacted topics and the first position record at the slot's position 0/19994F8; a second setup changes nothing; a sink that was not set up, a prefix with a dot and a broker that does not answer (5 s) are refused
+PASS  events: 46 events of three tables in topics of 3 partitions; no key and partition 0 for identity FULL; 30 keys in the partitions Kafka's Java client chooses; a changed key is one event under the old key; order within each partition; TRUNCATE once in every partition; a changed schema is version 2, once
+PASS  crash: the pipeline ended at each of the four points and the next run went on: 28 events are read, none twice; before the commit none of them was read, after it all; the 6 events of the commit that was interrupted are in the log twice for a consumer that does not ask for committed records
+FAIL  one: a superseded pipeline kept running (restarted)
+```
+
+```text
+PASS  contract: 10 scenarios on the broker: commit, what is not committed, a position that moved, one writer, a transaction open for too long, schema versions, partitions and TRUNCATE, a sink that was not set up, a record that is too large, two tables for one topic
+PASS  setup: two compacted topics and the first position record at the slot's position 0/19994F8; a second setup changes nothing; a sink that was not set up, a prefix with a dot and a broker that does not answer (5 s) are refused
+PASS  events: 46 events of three tables in topics of 3 partitions; no key and partition 0 for identity FULL; 30 keys in the partitions Kafka's Java client chooses; a changed key is one event under the old key; order within each partition; TRUNCATE once in every partition; a changed schema is version 2, once
+PASS  crash: the pipeline ended at each of the four points and the next run went on: 28 events are read, none twice; before the commit none of them was read, after it all; the 6 events of the commit that was interrupted are in the log twice for a consumer that does not ask for committed records
+FAIL  one: a superseded pipeline kept running (restarted)
+```
+
+**`make kafka-sink`** — 검사를 고친 뒤 두 번 연속.
+
+```text
+PASS  contract: 10 scenarios on the broker: commit, what is not committed, a position that moved, one writer, a transaction open for too long, schema versions, partitions and TRUNCATE, a sink that was not set up, a record that is too large, two tables for one topic
+PASS  setup: two compacted topics and the first position record at the slot's position 0/19994F8; a second setup changes nothing; a sink that was not set up, a prefix with a dot and a broker that does not answer (5 s) are refused
+PASS  events: 46 events of three tables in topics of 3 partitions; no key and partition 0 for identity FULL; 30 keys in the partitions Kafka's Java client chooses; a changed key is one event under the old key; order within each partition; TRUNCATE once in every partition; a changed schema is version 2, once
+PASS  crash: the pipeline ended at each of the four points and the next run went on: 28 events are read, none twice; before the commit none of them was read, after it all; the 6 events of the commit that was interrupted are in the log twice for a consumer that does not ask for committed records
+PASS  one: a pipeline whose sink another pipeline opened ended as superseded at its next commit, at its next idle advance, and at its restart before opening the sink; it did not start again and did not write the position record; the next pipeline went on and no event is read twice
+ALL PASS: contract setup events crash one
+```
+
+```text
+PASS  contract: 10 scenarios on the broker: commit, what is not committed, a position that moved, one writer, a transaction open for too long, schema versions, partitions and TRUNCATE, a sink that was not set up, a record that is too large, two tables for one topic
+PASS  setup: two compacted topics and the first position record at the slot's position 0/19994F8; a second setup changes nothing; a sink that was not set up, a prefix with a dot and a broker that does not answer (5 s) are refused
+PASS  events: 46 events of three tables in topics of 3 partitions; no key and partition 0 for identity FULL; 30 keys in the partitions Kafka's Java client chooses; a changed key is one event under the old key; order within each partition; TRUNCATE once in every partition; a changed schema is version 2, once
+PASS  crash: the pipeline ended at each of the four points and the next run went on: 28 events are read, none twice; before the commit none of them was read, after it all; the 6 events of the commit that was interrupted are in the log twice for a consumer that does not ask for committed records
+PASS  one: a pipeline whose sink another pipeline opened ended as superseded at its next commit, at its next idle advance, and at its restart before opening the sink; it did not start again and did not write the position record; the next pipeline went on and no event is read twice
+ALL PASS: contract setup events crash one
+```
+
+그 전에 일부만 실행한 것: `ONLY="setup events"`는 `setup` 통과 뒤 `events`에서 실패했다(스크립트가 이벤트의 키를 뽑지 못했다). `ONLY="events crash one"`은 `events`, `crash` 통과 뒤 `one`에서 실패했다(위치 레코드를 복사하는 사이에 파이프라인이 위치를 옮겼다).
+
+```text
+PASS  setup: two compacted topics and the first position record at the slot's position 0/19994F8; a second setup changes nothing; a sink that was not set up, a prefix with a dot and a broker that does not answer (5 s) are refused
+FAIL  events: order_items holds 0 transactions, expected 2
+```
+
+```text
+PASS  events: 46 events of three tables in topics of 3 partitions; no key and partition 0 for identity FULL; 30 keys in the partitions Kafka's Java client chooses; a changed key is one event under the old key; order within each partition; TRUNCATE once in every partition; a changed schema is version 2, once
+PASS  crash: the pipeline ended at each of the four points and the next run went on: 28 events are read, none twice; before the commit none of them was read, after it all; the 6 events of the commit that was interrupted are in the log twice for a consumer that does not ask for committed records
+FAIL  one: the next pipeline did not start (3)
+```
+
+그 뒤 `ONLY="one"`은 한 번 통과했으나(아래), 전체 실행에서는 위의 두 번이 실패했다. 통과한 것은 유휴 전진이 그 사이에 일어나지 않았기 때문이다.
+
+```text
+PASS  one: a pipeline whose sink another pipeline opened ended as superseded at its next commit, at its next idle advance, and at its restart before opening the sink; it did not start again and did not write the position record; the next pipeline went on and no event is read twice
+ALL PASS: one
+```
+
+**`KAFKA_TEST_BROKERS=127.0.0.1:55497 cargo test -p sink-kafka --test broker`** (스크립트 없이 한 첫 실행)
+
+```text
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 28.13s
+```
+
+**`make check`**
+
+```text
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 14.72s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.97s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.35s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.92s
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+dependency rules hold
+```
+
+**`make sim`** (5,000 시드)
+
+```text
+simulation: seeds 1..5001 run, 0 failed
+test seeds_hold_the_invariants ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 2.35s
+```
+
+**`make verifier-check`**
+
+```text
+PASS  undamaged events: state tables=4 source_rows=41 events=79 rebuilt_rows=41 missing=0 extra=0 different=0
+PASS  a changed value in the last event of a row is reported as different
+PASS  a removed DELETE is reported as an extra row
+PASS  a removed INSERT is reported as a missing row
+PASS  a removed UPDATE is reported as different
+PASS  a comparison that cannot be made ends with code 2, not with a verdict
+PASS  undamaged events: events from=0/19AB370 upto=0/1AC85E0 reference_transactions=201 reference_events=2378 sink_transactions=201 sink_events=2378 missing=0 extra=0 different=0 misordered=0
+PASS  a removed event is reported as missing
+PASS  a changed value is reported as different
+PASS  a number stored as a text of the same digits is reported as different
+PASS  an event that points to a schema version that is not recorded is reported
+PASS  an event without the key of its row is reported as different
+PASS  a value in the place of one that was not delivered is reported as different
+PASS  a removed TRUNCATE is reported as missing
+PASS  a TRUNCATE with another option is reported as different
+PASS  a changed value in the old row is reported as different
+PASS  two events that exchanged places are reported as different
+PASS  an event the server did not decode is reported as extra
+PASS  a transaction the server did not decode is reported as extra
+PASS  a transaction at another place in the order of commits is reported as misordered
+PASS  the reference slot is dropped after the comparison; without it there is no verdict
+PASS  undamaged state of the load: state tables=10 source_rows=2076 events=2457 rebuilt_rows=2076 missing=0 extra=0 different=0
+PASS  a removed TRUNCATE is reported as the rows that are still there
+PASS  a row whose value was not delivered and is in no earlier event is reported as different
+PASS  a made-up value in the last event of a row is reported as different
+PASS  undamaged schemas: schemas tables=10 versions=20 events=2457 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  events whose schema version is not recorded are reported
+PASS  a schema version equal to the one before it is reported as repeated
+PASS  version numbers with a gap are reported
+PASS  an event with a column its schema version does not have is reported as stray
+PASS  an event without a column of its schema version is reported as stray
+PASS  a newest schema version that is not what the catalog says is reported as stale
+PASS  a schema version that is not what the DDL of the journal made is reported
+PASS  without the journal that damage is not seen: the journal is what the check adds
+PASS  undamaged journal: journal transactions=224 committed=200 rolled_back=24 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0
+PASS  a committed transaction that is not in the sink is reported as missing
+PASS  a committed transaction that is in the sink twice is reported as duplicated
+PASS  an event of a transaction that was rolled back is reported
+PASS  an event of a statement whose savepoint was rolled back is reported
+PASS  a statement with fewer rows in the sink than it wrote is reported
+PASS  a transaction of the load that the journal does not know is reported as unrecorded
+PASS  cdc setup names a reference slot that was left; verifier reference stop drops it
+ALL PASS
+```
+
+**`make verify BIG_ROWS=100000 ROUNDS=6 QUIET_SECS=120`**
+
+```text
+PASS  4 idle advance: slot moved from 0/199BE38 to 0/19EA460 with no row events
+PASS  msg: four logical messages, in and outside transactions, were dropped; the row beside them was stored
+PASS  6 reconnect: recovered from walsender, sink connection, source restart and sink restart (4 restarts)
+PASS  5 backpressure: sink blocked 15 s, same connection, 30000 rows stored afterwards
+PASS  graceful stop: exit 0, slot position equals checkpoint
+PASS  3 crash safety: 6 crashes under load, 31405 events, state identical
+PASS  9 large transaction: 100000 rows in 6 s, peak RSS 13 MB
+PASS  separation: no row_events or row_checkpoint in the source
+PASS  schema: 131405 events of format 2, numbers as numbers, all pointing to one version that equals the catalog
+PASS  role: the pipeline ran as cdc_replicator; the server refuses it reading and writing the table and creating objects; the roles own nothing
+PASS  match: refused an empty sink, a sink of another source, another timeline, a source taken back, the source as its own sink, and a source without the publication
+PASS  one: second pipeline ended after 31 s, start right after kill -9, superseded pipeline ended at its commit, and while idle at its restart
+PASS  8 start check: refused, slot ahead of checkpoint
+PASS  7 slot invalidation: running consumer exited with 1, restart refused
+PASS  hang: source frozen, then sink frozen, each until 15 s after the pipeline noticed (limits: 10 s of silence, 30 s for a call); restarted 2 and 2 times, caught up, state identical
+PASS  quiet: 120 s on an idle source with wal_sender_timeout=10s: no restart, same connection
+PASS  multi: 4 rows of 26 typed columns; a transaction over three kinds of identity in order (orders UPDATE, order_items UPDATE, order_items UPDATE, accounts UPDATE, accounts UPDATE, order_items DELETE, accounts DELETE); TRUNCATE of two published tables as two events
+PASS  multi: events from=0/199BE70 upto=0/19A1360 reference_transactions=5 reference_events=21 sink_transactions=5 sink_events=21 missing=0 extra=0 different=0 misordered=0
+PASS  multi: state tables=4 source_rows=2 events=21 rebuilt_rows=2 missing=0 extra=0 different=0; schemas tables=4 versions=4 events=21 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  ddl: a crash at each of four points of the transaction that uses a schema first left one version each; 13 versions of one table through added, dropped and re-added columns, a wider type, two identities and a new name; events from=0/19A2890 upto=0/19B12A0 reference_transactions=13 reference_events=17 sink_transactions=13 sink_events=17 missing=0 extra=0 different=0 misordered=0; state tables=5 source_rows=8 events=17 rebuilt_rows=8 missing=0 extra=0 different=0
+PASS  ddl: after ADD COLUMN DEFAULT and RENAME COLUMN the events are still the server's (reference_events=19 sink_transactions=15 sink_events=19 missing=0 extra=0 different=0 misordered=0); the rebuilt state differs, as the spec says
+PASS  load: two runs of seed 1 sent the same SQL; load seed=1 run=1 sessions=6 transactions=1800 committed=1555 rolled_back=245 failed=17 unknown=0 reconnects=0 ddl=55 seconds=8.4; 186817 events, state identical; 394 transactions spilled to disk, 343 long values
+PASS  load: events from=0/199BE70 upto=0/44EFE30 reference_transactions=1429 reference_events=186817 sink_transactions=1429 sink_events=186817 missing=0 extra=0 different=0 misordered=0
+PASS  load: journal transactions=1674 committed=1429 rolled_back=245 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0
+PASS  load: 14 not delivered, 70 changed keys, 47 TRUNCATE, 16 tables, 272 transactions of three tables or more; schemas tables=16 versions=71 events=186817 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  i7 idle source: 0 bytes of WAL in 45 s without the pipeline, 0 with it; the slot advanced meanwhile
+ALL PASS: 4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi ddl load i7
+```
+
+**`make faults`**
+
+```text
+PASS  crash: the pipeline died at four points and by a signal, and went on each time
+PASS  servers: walsender ended, source restarted with 1 transactions open, sink restarted; 3 restarts so far
+PASS  down: sink unreachable for 60 s, the pipeline kept trying; the log reported up to 5267408 bytes of WAL kept
+PASS  net source: silent both ways, one way each, 300 ms late, 20 kB/s, reset; 11 restarts so far
+PASS  net sink: silent both ways, one way each, 300 ms late, 20 kB/s, reset; 15 restarts so far
+PASS  load: 25 runs, 4 reconnects of its sessions, 0 transactions with unknown outcome; the pipeline restarted 15 times
+PASS  state tables=204 source_rows=84556 events=104201 rebuilt_rows=84556 missing=0 extra=0 different=0
+PASS  events from=0/1999530 upto=0/59FE4F8 reference_transactions=11823 reference_events=104201 sink_transactions=11823 sink_events=104201 missing=0 extra=0 different=0 misordered=0
+PASS  journal transactions=13778 committed=11823 rolled_back=1955 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0
+PASS  schemas tables=204 versions=698 events=104201 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+ALL PASS: crash servers down net
+```
