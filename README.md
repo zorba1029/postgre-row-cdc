@@ -1,16 +1,17 @@
 # postgre-row-cdc
 
-주문 앱은 일반 SQL만 실행한다. `cdc`가 PostgreSQL 17의 WAL에서 커밋된 행 변경을 읽어
+주문 앱은 일반 SQL만 실행한다. `cdc`가 PostgreSQL의 WAL에서 커밋된 행 변경을 읽어
 다른 PostgreSQL 서버에 이벤트로 저장한다. 앱의 이벤트 발행 코드나 DB 트리거는 필요 없고,
-원본 DB에는 아무것도 쓰지 않는다.
+원본 DB에는 아무것도 쓰지 않는다. Publication에 든 테이블 전부가 대상이며, 테이블의 스키마가
+바뀌면 스키마 버전으로 기록하고 계속 진행한다. PostgreSQL 15–19에서 검증했다.
 
 ~~~mermaid
 flowchart LR
-  A[주문 앱] --> T[(원본: orders)]
+  A[주문 앱] --> T[(원본: 발행된 테이블)]
   B[직접 SQL] --> T
   T --> W[WAL / pgoutput]
   W -->|복제 스트림| C[cdc]
-  C --> S[(Sink: row_events + row_checkpoint)]
+  C --> S[(Sink: row_events + row_schemas + row_checkpoint)]
   S -->|커밋된 위치만| ACK[슬롯 전진]
 ~~~
 
@@ -51,13 +52,15 @@ inserted=0이면 결과 테이블에 추가된 행이 없다. 실습 로그에 �
 
 ~~~text
 2026-12-18 23:14:34.975  INFO producer: order op=INSERT id=5 status=created
-2026-12-18 23:14:34.978 DEBUG stream{run=1}: sink_postgres::sink: event op=INSERT commit=0/1ACB110 index=0 before=null after={"id":"5","status":"created",...}
+2026-12-18 23:14:34.978 DEBUG stream{run=1}: sink_postgres::sink: event op=INSERT table=public.orders commit=0/1ACB110 index=0 key=null before=null after={"id":5,"status":"created",...}
 2026-12-18 23:14:34.980  INFO stream{run=1}: sink_postgres::sink: stored commit=0/1ACB110 xid=2105 events=1 inserted=1
 2026-12-18 23:14:35.992  INFO producer: order op=UPDATE id=5 status=paid
-2026-12-18 23:14:35.995 DEBUG stream{run=1}: sink_postgres::sink: event op=UPDATE ... before={"status":"created",...} after={"status":"paid",...}
+2026-12-18 23:14:35.995 DEBUG stream{run=1}: sink_postgres::sink: event op=UPDATE table=public.orders ... before={"id":5,"status":"created",...} after={"id":5,"status":"paid",...}
 2026-12-18 23:14:37.007  INFO producer: order op=DELETE id=5
-2026-12-18 23:14:37.010 DEBUG stream{run=1}: sink_postgres::sink: event op=DELETE ... before={"id":"5","status":"paid",...} after=null
+2026-12-18 23:14:37.010 DEBUG stream{run=1}: sink_postgres::sink: event op=DELETE table=public.orders ... before={"id":5,"status":"paid",...} after=null
 ~~~
+
+`orders`는 식별자가 `FULL`이어서 이전 행 전체가 `before`에 온다. 기본 키나 고유 인덱스를 식별자로 쓰는 테이블은 `key`에 키만 오고 `before`는 없다. 수와 불리언은 JSON의 수와 불리언으로, 그 밖의 타입은 PostgreSQL의 텍스트 표현 그대로 실린다. 테이블을 처음 만나거나 스키마가 바뀌면 `schema version table=... version=N` 줄이 나온다.
 
 줄의 구성은 `시각 레벨 [스팬:] 모듈: 메시지 필드=값 ...`이다. `stream{run=N}`은 Receiver와 Sink의
 N번째 실행을 뜻하며 재연결할 때마다 1씩 늘어난다. 표시할 레벨은 `RUST_LOG`로 고른다(기본 `info`).
@@ -88,16 +91,16 @@ Cargo 워크스페이스다. 실행 파일은 `cdc`(v0.2까지의 이름은 `con
 | `crates/cdc-core` | 공용 타입(`Change`, `Relation` 등)과 인터페이스(`Source`, `Sink`, `Connector`). 표준 라이브러리에만 의존한다 |
 | `crates/cdc-engine` | Receiver Actor, Sink Actor, Supervisor. DB 드라이버에 의존하지 않는다 |
 | `crates/source-postgres` | 복제 스트림(`PgSource`), pgoutput 디코더, 슬롯 상태 조회 |
-| `crates/sink-postgres` | 결과 저장(`PgSink`), JSON 이벤트 |
+| `crates/sink-postgres` | 결과 저장(`PgSink`), JSON 이벤트(형식 2), 스키마 버전의 번호 매기기 |
 | `crates/cdc-telemetry` | 로그 초기화 |
 | `crates/cdc-testkit` | 시험용: 가짜 소스, 메모리 Sink, 고장 주입, 불변식 검사기. DB 없이 엔진을 실행한다 |
 | `apps/cdc` | CLI, 소스와 Sink의 조합(`PgConnector`), `setup`, `tap` |
 | `apps/producer` | 주문 생성기. `load`는 시드로 정해지는 부하를 만들고 트랜잭션마다 결과를 기록한다 |
-| `apps/verifier` | Sink를 원본과 대조한다: 최종 상태, 건별(`test_decoding` 기준 슬롯), 부하 기록. 엔진의 코드를 쓰지 않는다 |
+| `apps/verifier` | Sink를 원본과 대조한다: 최종 상태, 건별(`test_decoding` 기준 슬롯), 부하 기록, 스키마 기록. 엔진의 코드를 쓰지 않는다 |
 | `experiments/kafka-contract` | Sink 계약을 Kafka에서 확인한 실험. 워크스페이스 밖이다 |
-| `sql/` | `source.sql`(원본 테이블과 Publication), `sink.sql`(결과 테이블과 체크포인트), `sink-instance.sql` |
+| `sql/` | `source.sql`(실습 테이블 넷과 Publication), `sink.sql`(이벤트, 스키마 버전, 체크포인트), `sink-instance.sql` |
 
-현재 단계의 스펙은 [notes/v0.4-spec.md](notes/v0.4-spec.md), 단계별 기록은 [notes/dev-log-v0.4.md](notes/dev-log-v0.4.md)에 있다.
+현재 단계의 스펙은 [notes/v0.5-spec.md](notes/v0.5-spec.md), 단계별 기록은 [notes/dev-log-v0.5.md](notes/dev-log-v0.5.md), 검증과 측정이 출력한 결과 줄은 [notes/results-v0.5.md](notes/results-v0.5.md)에 있다. 이전 단계의 문서도 `notes/`에 있다.
 
 ## 자동 검증
 
@@ -118,13 +121,15 @@ DB 없이 실행하는 고장 시뮬레이션은 `make sim SEEDS=5000`이다. �
 
 | 명령 | 내용 |
 |---|---|
-| `make verify` | 임시 컨테이너(포트 55433, 55443)에서 재연결, 역압력, 강제 종료, 슬롯 무효화, 100만 행 트랜잭션, 맞지 않는 Sink의 거부, 실행 하나 제한, 응답 없는 서버, 유휴 10분, 시드 부하를 검사한다. 20분 이상 걸린다. `ONLY="4 6 load"`로 일부만, `BIG_ROWS=100000 ROUNDS=6 QUIET_SECS=120`으로 줄여 실행한다 |
-| `make verifier-check` | 이벤트를 일부러 손상시켜 `verifier`의 세 대조가 각각 검출하는지 본다 |
-| `make faults` | 부하가 계속 쓰는 동안 엔진 종료, 서버 재시작, 네트워크 고장(Toxiproxy)을 차례로 주고 세 대조를 한다. 약 12분 |
+| `make verify` | 임시 컨테이너(포트 55433, 55443)에서 재연결, 역압력, 강제 종료, 슬롯 무효화, 100만 행 트랜잭션, 맞지 않는 Sink의 거부, 실행 하나 제한, 응답 없는 서버, 유휴 10분, 여러 테이블과 식별자와 TRUNCATE, 스키마 변경, 시드 부하를 검사한다. 약 17분 걸린다. `ONLY="4 6 load"`로 일부만, `BIG_ROWS=100000 ROUNDS=6 QUIET_SECS=120`으로 줄여 실행한다 |
+| `make verifier-check` | 이벤트와 스키마 기록을 일부러 손상시켜 `verifier`의 네 검사가 각각 검출하는지 본다 |
+| `make faults` | 부하(DDL 포함)가 계속 쓰는 동안 엔진 종료, 서버 재시작, 네트워크 고장(Toxiproxy)을 차례로 주고 네 검사를 한다. 약 12분 |
 | `make bench` | 릴리스 빌드로 지연, 유휴 비용, 적재 처리량을 측정한다. `RTT_MS=20`은 엔진과 각 서버 사이에 왕복 지연을 준다. 결과는 [notes/measurement.md](notes/measurement.md) |
+| `make round-trips` | 왕복 지연을 준 실행과 주지 않은 실행의 지연을 비교해 Sink 트랜잭션이 왕복 2회인지 본다 |
+| `make versions` | PostgreSQL 15–19 각각에서 `verifier-check`, 줄인 `verify`, `faults`를 실행한다. 버전 하나에 약 19분. `PG_VERSION=16 make verify`처럼 한 버전만 줄 수도 있다 |
 | `make kafka-contract` | Sink 계약을 임시 Kafka 브로커에서 확인한다. 약 25분. 결과는 [notes/kafka-contract-report.md](notes/kafka-contract-report.md) |
 
-위 명령은 모두 전용 임시 컨테이너를 쓰며 실습 환경을 건드리지 않는다. 긴 실행 중에 장비가 절전에 들어가면 컨테이너 런타임이 멈출 수 있으므로 macOS에서는 `caffeinate -i make faults`처럼 실행한다.
+위 명령은 모두 전용 임시 컨테이너를 쓰며 실습 환경을 건드리지 않는다. 긴 실행 중에 장비가 절전에 들어가면 컨테이너 런타임이 멈출 수 있으므로 macOS에서는 `caffeinate -i make faults`처럼 실행한다. 실행 중에 컨테이너 런타임을 다시 시작하면 검사가 실패한다.
 
 live-test.sh는 두 프로세스를 동시에 띄우고 동일 주문의 INSERT, UPDATE, DELETE 순서를 확인한다.
 smoke.sh는 직접 SQL 변경, 롤백, 결과 저장 직후 강제 종료 및 중복 방지를 검증한다.
@@ -139,9 +144,13 @@ smoke.sh는 직접 SQL 변경, 롤백, 결과 저장 직후 강제 종료 및 �
 - 시작할 때 짝이 맞는지 검사한다. 슬롯이 없거나 무효화됐거나 체크포인트보다 앞서 있으면, 또는 Sink가 다른 원본의 것이거나 초기화되지 않았으면 재시도하지 않고 끝난다.
 - Sink 하나에 쓰는 `cdc`는 하나다. 나중에 Sink를 연 쪽이 남고, 밀려난 쪽은 `superseded`로 끝난다.
 - 밖으로 나가는 호출에는 시간 제한이 있다(Sink 호출 30초, 시작 상태 조회와 열기 10초). 원본이 `wal_sender_timeout` 동안 아무것도 보내지 않으면 연결이 죽은 것으로 보고 다시 시작한다.
-- public.orders 한 테이블, 슬롯 한 개를 가정한다. REPLICA IDENTITY FULL은 이전 행을 기록하므로 WAL 사용량이 늘 수 있다.
-- 초기 스냅샷, TRUNCATE, DDL 복제는 지원하지 않는다. 슬롯 생성 후 커밋되는 변경부터 읽는다.
+- 대상은 Publication `row_lab_pub`에 든 테이블 전부이고 슬롯은 하나다. 식별자 설정 네 가지(`DEFAULT`, `USING INDEX`, `FULL`, `NOTHING`)를 다룬다. `FULL`은 이전 행 전체를 WAL에 남기므로 WAL 사용량이 늘 수 있다. 식별자가 `FULL`이 아닌 테이블의 UPDATE에서 바뀌지 않은 큰 값(TOAST)은 전달되지 않으며, 이벤트의 `unchanged`에 그 컬럼의 이름이 실린다.
+- TRUNCATE는 테이블마다 이벤트 하나로 전달한다.
+- 스키마가 바뀌면 그 테이블의 다음 변경과 함께 새 스키마 버전을 `row_schemas`에 기록하고, 이벤트는 `(relation_oid, schema_version)`으로 자기의 스키마를 가리킨다. DDL 자체는 전달하지 않는다. 기존 행을 바꾸는 DDL(기본값이 있는 컬럼 추가, 컬럼 이름 변경) 뒤에는 이벤트만으로 원본의 상태를 다시 만들 수 없다([notes/v0.5-spec.md](notes/v0.5-spec.md) 3.7).
+- 값: 정수와 실수는 JSON 수, 불리언은 JSON 불리언, SQL NULL은 JSON null, 그 밖의 타입(`numeric`, 시각, `jsonb`, 배열 등)은 PostgreSQL의 텍스트 표현이다. `NaN`, 무한대, `-0`은 텍스트로 싣는다.
+- 초기 스냅샷은 없다. 슬롯 생성 후 커밋되는 변경부터 읽는다. 진행 중인 트랜잭션의 스트리밍과 2단계 커밋의 준비 단계는 쓰지 않는다(트랜잭션은 커밋된 뒤에 통째로 온다).
   지원하지 않는 메시지는 오류로 중단하며 해당 트랜잭션을 확인하지 않는다.
-  PostgreSQL 텍스트 값은 JSON 문자열로, SQL NULL은 JSON null로 보존한다.
+- Sink 트랜잭션 하나는 서버와의 왕복 2회다(묶음이 500행을 넘으면 500행마다 1회 추가).
+- 저장 형식이 Phase 4의 것(형식 1)인 Sink는 그대로 쓸 수 없다. `cdc setup sink`가 알려 주며, Sink를 비우고 슬롯을 다시 만들어야 한다.
 - `cdc`가 오래 멈춰 있으면 슬롯이 WAL을 붙잡는다. 접속은 로컬 실습용이며 TLS를 사용하지 않는다.
-- 상용 수준과의 차이는 [notes/v0.4-spec.md](notes/v0.4-spec.md) 6장에 단계별로 적혀 있다.
+- 상용 수준과의 차이는 [notes/v0.5-spec.md](notes/v0.5-spec.md) 6장과 [notes/v0.4-spec.md](notes/v0.4-spec.md) 6장에 단계별로 적혀 있다.

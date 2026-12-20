@@ -2,7 +2,10 @@
 # Measures the pipeline with release binaries, source and sink in different PostgreSQL
 # servers. Results of the recorded runs: notes/measurement.md.
 # Uses its own throw-away containers on ports 55434 (source) and 55444 (sink); the lab is not touched.
-#   LAT_N=200        single-row transactions for the latency sample, 20 per second
+#   LAT_N=200        single-row transactions for the latency sample
+#   LAT_GAP_MS=50    pause between them. When it is shorter than a sink transaction takes,
+#                    a transaction waits for the one before it and the latency includes that
+#   ONLY_LATENCY=    not empty: stop after the latency sample
 #   IDLE_SECS=30     length of the idle window
 #   SMALL_TX=20000   backlog of single-row transactions
 #   BIG_ROWS=200000  backlog of one transaction with this many rows
@@ -14,6 +17,7 @@
 set -eu
 C=pg-row-cdc-bench
 LAT_N=${LAT_N:-200}
+LAT_GAP_MS=${LAT_GAP_MS:-50}
 IDLE_SECS=${IDLE_SECS:-30}
 SMALL_TX=${SMALL_TX:-20000}
 BIG_ROWS=${BIG_ROWS:-200000}
@@ -108,8 +112,9 @@ kill -0 "$cp" 2>/dev/null || die "consumer did not start"
 # 1. Latency from the source commit to the sink commit. The sink's commit times are taken
 #    to the source, which knows the commit time of each source transaction.
 for _ in $(seq 1 "$LAT_N"); do
-  echo "INSERT INTO orders(customer,total_cents) VALUES ('lat',1); SELECT pg_sleep(0.05);"
+  echo "INSERT INTO orders(customer,total_cents) VALUES ('lat',1); SELECT pg_sleep($LAT_GAP_MS / 1000.0);"
 done | docker exec -i "$C" psql -Xq -U postgres -d row_lab >/dev/null
+out "pause between transactions ms" "$LAT_GAP_MS"
 for _ in $(seq 1 30); do
   [ "$(events)" -ge "$LAT_N" ] && break
   sleep 1
@@ -124,6 +129,11 @@ out "latency ms p50 / p95 / max" "$({
            round(max(ms)::numeric, 1)
     FROM (SELECT extract(epoch FROM at - pg_xact_commit_timestamp(xid::text::xid)) * 1000 AS ms FROM stored) t;"
 } | docker exec -i "$C" psql -XAtq -v ON_ERROR_STOP=1 -U postgres -d row_lab)"
+[ -z "${ONLY_LATENCY:-}" ] || {
+  consumer_stop
+  echo DONE
+  exit 0
+}
 
 # 2. Cost of doing nothing.
 s0=$(($(ticks "$C" row_lab) + $(ticks "$S" row_sink)))
