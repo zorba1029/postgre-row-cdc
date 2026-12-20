@@ -82,6 +82,74 @@ N번째 실행을 뜻하며 재연결할 때마다 1씩 늘어난다. 표시할 
 결과 조회는 ./target/debug/cdc inspect 로 할 수 있다.
 실습이 끝나면 docker compose stop 으로 DB를 정지한다.
 
+## 테이블의 종류와 위치
+
+테이블은 세 종류이고 두 서버에 나뉘어 있다. 원본에는 이 프로젝트가 만든 테이블이 없고, Sink에는 사용자 테이블이 없다.
+
+| 종류 | 원본(Source) 서버 | Sink 서버 |
+|---|---|---|
+| A. 사용자 테이블 (가상 업무 시나리오) | `orders`, `order_items`, `accounts`, `type_lab` | 없음 |
+| B. PostgreSQL이 원래 가진 것 (WAL과 복제용) | `pg_publication`, `pg_publication_rel`, `pg_replication_slots`, `pg_stat_replication` 등 | 있지만 `cdc`가 쓰지 않는다 |
+| C. 이 프로젝트가 CDC용으로 만든 테이블 | 없음 | `row_events`, `row_schemas`, `row_checkpoint` |
+
+~~~
+원본 서버                                         Sink 서버
+─────────────────────────────                   ────────────────────────────
+A. orders 등에 INSERT/UPDATE/DELETE
+        │ (PostgreSQL이 기록)
+        ▼
+   WAL 파일 ──(B. 슬롯·publication이 범위 결정)--> cdc --> C. row_events
+                                                          C. row_schemas
+                                                          C. row_checkpoint
+~~~
+
+### A. 사용자 테이블 (원본)
+
+업무 애플리케이션의 테이블을 흉내 낸 것이며 `sql/source.sql`이 만든다. `cdc`는 이 테이블을 읽거나 쓰지 않고, 이 테이블의 변경이 기록된 WAL만 읽는다. Publication `row_lab_pub`에 든 테이블만 수집한다.
+
+| 테이블 | 가상 시나리오 | 이 테이블로 확인하는 것 |
+|---|---|---|
+| `orders` | 주문의 생성, 상태 변경, 삭제 | 식별자 설정 `FULL` |
+| `order_items` | 주문의 품목 | 두 컬럼 기본 키, 긴 값(TOAST) |
+| `accounts` | 계좌 잔액 | 기본 키 없이 유일 인덱스로 식별(`USING INDEX`) |
+| `type_lab` | 업무 의미 없음 | 타입별 값의 변환 |
+
+부하 생성기(`producer load`)가 만드는 `load_r<실행>_s<세션>`, `load_r<실행>_s<세션>_log`도 원본의 사용자 테이블이며 Publication에 추가된다. `load_other`는 Publication 밖에 두어, 수집되지 않는지 확인하는 데 쓴다.
+
+### B. PostgreSQL이 원래 가진 것
+
+모든 PostgreSQL 서버에 처음부터 있으며 이 프로젝트는 읽기만 한다. 이름이 `pg_` 또는 `information_schema.`로 시작한다.
+
+| 이름 | 실체 | 내용 |
+|---|---|---|
+| `pg_publication`, `pg_publication_rel` | 카탈로그 테이블 | Publication과 거기에 든 테이블 |
+| `pg_publication_tables` | 뷰 | 위 둘을 합쳐 보여 준다 |
+| `pg_replication_slots` | 뷰 | 슬롯의 목록과 위치 |
+| `pg_stat_replication` | 뷰 | 접속해 있는 복제 연결의 상태 |
+| `pg_class`, `pg_attribute`, `pg_type`, `pg_index` | 카탈로그 테이블 | 테이블, 컬럼, 타입, 인덱스의 정의 |
+
+다음은 테이블이 아니다.
+
+- WAL은 서버 데이터 디렉터리의 `pg_wal/` 아래 파일이다. SQL로 조회하지 않고 복제 연결로 받는다.
+- 슬롯은 서버가 `pg_replslot/`에 저장하는 상태이고, `pg_replication_slots`는 그것을 보여 주는 뷰다.
+- `pg_lsn`은 WAL 위치를 나타내는 타입이고, `pg_current_wal_lsn()` 등은 함수다.
+
+`cdc setup source`가 원본에 만드는 것은 테이블이 아닌 객체다: Publication `row_lab_pub`, 슬롯 `row_lab_slot`, 계정 `cdc_replicator`와 `cdc_verifier`. 이들은 위 카탈로그에 기록된다.
+
+### C. 이 프로젝트가 만든 테이블 (Sink)
+
+`cdc setup sink`가 `sql/sink.sql`로 만든다. `cdc`가 실행 중에 쓰는 테이블은 이 셋뿐이다.
+
+| 테이블 | 내용 | 행의 단위 |
+|---|---|---|
+| `row_events` | 변경 이벤트(JSON). 키는 `(commit_lsn, event_index)` | 변경 한 건 |
+| `row_schemas` | 원본 테이블의 스키마 버전 | 테이블의 버전 하나 |
+| `row_checkpoint` | 어느 원본의 어디까지 저장했는지, 어느 실행이 Sink를 쓰는지 | 슬롯 하나 |
+
+### 그 밖: 검증 도구의 작업 테이블
+
+`verifier`는 스키마 `verifier_work`와 `verifier_ref`에 작업 테이블을 만들고 실행할 때마다 다시 만든다. 원본이나 Sink의 데이터베이스가 아닌 별도의 데이터베이스 `row_verify`에 두며(`sql/sink-instance.sql`), 실습 환경에서는 이 데이터베이스가 Sink와 같은 서버에 있다. `verifier reference start`는 원본에 `test_decoding` 슬롯을 하나 더 만들고 비교가 끝나면 지운다. 검증 스크립트가 임시 컨테이너에 만드는 테이블(`other`, `keep`, `evolve` 등)도 여기에 속한다. 이들은 `cdc`의 동작에 필요하지 않다.
+
 ## 저장소 구조
 
 Cargo 워크스페이스다. 실행 파일은 `cdc`(v0.2까지의 이름은 `consumer`)와 `producer`다.
