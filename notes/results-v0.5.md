@@ -20,6 +20,7 @@ Phase 5의 각 Step에서 실행한 검증과 측정의 결과 줄을 원문 그
 | `a5b256d` | 용어 변경(문서) | 50506596562 | 통과 |
 | `eb4cc32` | Step 6 | 50512755313 | 네 작업 통과 |
 | `b5a3258` | Step 7 | 50522057359 | 네 작업 통과 |
+| `c21d09b` | 결과 기록 문서 | 50576118776 | 네 작업 통과 |
 
 ## Step 5: 스키마 변경 (2026-12-19)
 
@@ -445,5 +446,111 @@ ALL PASS: crash servers down net
 17: PASS  match: refused an empty sink, a sink of another source, another timeline, a source taken back, the source as its own sink, and a source without the publication
 18: PASS  match: refused an empty sink, a sink of another source, another timeline, a source taken back, the source as its own sink, and a source without the publication
 19: PASS  match: refused an empty sink, a sink of another source, another timeline, a source taken back, the source as its own sink, and a source without the publication
+```
+
+
+## Step 8: 측정 (2026-12-20)
+
+릴리스 빌드, PostgreSQL 17.12.
+
+**`make bench` (직접 접속, 1회째)**
+
+```text
+RESULT  added round trip ms  0
+RESULT  pause between transactions ms  50
+RESULT  latency ms p50 / p95 / max  4.9 / 8.6 / 24.2
+RESULT  idle 30s server CPU ms (source + sink)  20
+RESULT  idle 30s consumer CPU ms  0
+RESULT  idle 30s source WAL bytes  19080
+RESULT  20000 single-row transactions: seconds  0.35
+RESULT  20000 single-row transactions: rows/s  57143
+RESULT  20000 single-row transactions: peak RSS MB  10
+RESULT  one transaction of 200000 rows: seconds  2.54
+RESULT  one transaction of 200000 rows: rows/s  78740
+RESULT  one transaction of 200000 rows: peak RSS MB  9
+```
+
+**`make bench` (직접 접속, 2회째)**
+
+```text
+RESULT  added round trip ms  0
+RESULT  pause between transactions ms  50
+RESULT  latency ms p50 / p95 / max  5.0 / 9.8 / 31.1
+RESULT  idle 30s server CPU ms (source + sink)  10
+RESULT  idle 30s consumer CPU ms  0
+RESULT  idle 30s source WAL bytes  19080
+RESULT  20000 single-row transactions: seconds  0.35
+RESULT  20000 single-row transactions: rows/s  57143
+RESULT  20000 single-row transactions: peak RSS MB  11
+RESULT  one transaction of 200000 rows: seconds  2.68
+RESULT  one transaction of 200000 rows: rows/s  74627
+RESULT  one transaction of 200000 rows: peak RSS MB  9
+```
+
+**`make bench RTT_MS=1` (프록시만, 지연 0)**
+
+```text
+RESULT  added round trip ms  1
+RESULT  pause between transactions ms  50
+RESULT  latency ms p50 / p95 / max  5.8 / 7.3 / 31.6
+RESULT  idle 30s server CPU ms (source + sink)  0
+RESULT  idle 30s consumer CPU ms  0
+RESULT  idle 30s source WAL bytes  19080
+RESULT  20000 single-row transactions: seconds  0.35
+RESULT  20000 single-row transactions: rows/s  57143
+RESULT  20000 single-row transactions: peak RSS MB  10
+RESULT  one transaction of 200000 rows: seconds  2.85
+RESULT  one transaction of 200000 rows: rows/s  70175
+RESULT  one transaction of 200000 rows: peak RSS MB  9
+```
+
+**`make bench RTT_MS=2`**
+
+```text
+RESULT  added round trip ms  2
+RESULT  pause between transactions ms  50
+RESULT  latency ms p50 / p95 / max  16.2 / 21.1 / 42.2
+RESULT  idle 30s server CPU ms (source + sink)  0
+RESULT  idle 30s consumer CPU ms  0
+RESULT  idle 30s source WAL bytes  19080
+RESULT  20000 single-row transactions: seconds  1.16
+RESULT  20000 single-row transactions: rows/s  17241
+RESULT  20000 single-row transactions: peak RSS MB  10
+RESULT  one transaction of 200000 rows: seconds  5.95
+RESULT  one transaction of 200000 rows: rows/s  33613
+RESULT  one transaction of 200000 rows: peak RSS MB  9
+```
+
+**`make bench RTT_MS=20`**
+
+```text
+RESULT  added round trip ms  20
+RESULT  pause between transactions ms  50
+RESULT  latency ms p50 / p95 / max  51.3 / 62.7 / 99.6
+RESULT  idle 30s server CPU ms (source + sink)  0
+RESULT  idle 30s consumer CPU ms  0
+RESULT  idle 30s source WAL bytes  19080
+RESULT  20000 single-row transactions: seconds  3.62
+RESULT  20000 single-row transactions: rows/s  5525
+RESULT  20000 single-row transactions: peak RSS MB  10
+RESULT  one transaction of 200000 rows: seconds  14.64
+RESULT  one transaction of 200000 rows: rows/s  13661
+RESULT  one transaction of 200000 rows: peak RSS MB  9
+```
+
+**`make bench LAT_GAP_MS=150 ONLY_LATENCY=1`**
+
+```text
+RESULT  added round trip ms  0
+RESULT  pause between transactions ms  150
+RESULT  latency ms p50 / p95 / max  5.6 / 10.5 / 30.8
+```
+
+**`make bench RTT_MS=20 LAT_GAP_MS=150 ONLY_LATENCY=1`**
+
+```text
+RESULT  added round trip ms  20
+RESULT  pause between transactions ms  150
+RESULT  latency ms p50 / p95 / max  52.2 / 57.8 / 73.4
 ```
 

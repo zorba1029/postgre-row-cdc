@@ -4,12 +4,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A learning lab for PostgreSQL change data capture: the `cdc` binary reads committed row changes of `public.orders` from the WAL of one PostgreSQL server (logical replication, `pgoutput`) and stores them as JSON events in `row_events`, together with a checkpoint, in another PostgreSQL server. `producer` generates orders and seeded workloads; `verifier` checks what was stored. README and `notes/` are written in Korean; code, comments and log messages are in English.
+A learning lab for PostgreSQL change data capture: the `cdc` binary reads committed row changes of every table of the publication `row_lab_pub` from the WAL of one PostgreSQL server (logical replication, `pgoutput`) and stores them as JSON events in `row_events`, together with the versions of the tables' schemas (`row_schemas`) and a checkpoint, in another PostgreSQL server. `producer` generates orders and seeded workloads; `verifier` checks what was stored. README and `notes/` are written in Korean; code, comments and log messages are in English.
 
 The work follows written specs. Before changing structure or behaviour, read the spec of the current phase:
 
 - `notes/pg-row-dev-plan-spec.md` — the phase plan (v0.1 … v1.0), design principles, and the invariants I1–I7 that every phase's completion conditions refer to.
-- `notes/v0.4-spec.md` — the current phase (branch `v0.4-separation`): source and sink in different servers, the sink contract S1–S6, a replication-only role, timeouts, the verifier, the load generator, fault injection. Section 11 lists what changed after the spec was agreed; `notes/dev-log-v0.4.md` records each finished step with what was verified, what was not run, and mistakes.
+- `notes/v0.5-spec.md` — the current phase (branch `v0.5-generalization`): the event model (`Value`, `Old`, `RowEvent`), typed values and the stored event of format 2, schema versions, several tables and all four replica identities, TRUNCATE, schema changes, the sink transaction in two round trips, PostgreSQL 15–19. Section 3.7 says after which DDL the events still give the table's rows; section 6 what is still missing. `notes/dev-log-v0.5.md` records each finished step with what was verified, what was not run, and mistakes.
+- `notes/v0.4-spec.md` — source and sink in different servers, the sink contract S1–S6, a replication-only role, timeouts, the verifier, the load generator, fault injection.
 - `notes/v0.3-spec.md` — workspace split, `Source`/`Sink`/`Connector`, deterministic simulation. `notes/v0.2-spec.md` — the streaming design and the completion conditions 2–9 that `make verify` still checks.
 - `notes/kafka-contract-report.md` — the sink contract tried on Kafka (`experiments/kafka-contract`, not part of the workspace).
 
@@ -28,7 +29,7 @@ make smoke           # replay after an injected crash, rollback, duplicates (lab
 make live            # cdc + producer together; checks INSERT,UPDATE,DELETE order of one order (lab)
 make verify          # conditions of v0.2 and v0.4 in throw-away containers (ports 55433, 55443); 20 min and more
 make verifier-check  # the verifier must report events damaged on purpose (ports 55438, 55448)
-make faults          # load + injected faults through Toxiproxy, then the three comparisons; ~12 min
+make faults          # load + injected faults through Toxiproxy, then the four checks of the verifier; ~12 min
 make bench           # latency, idle cost, throughput with release binaries (ports 55434, 55444)
 make round-trips     # a sink transaction costs two round trips: bench twice, medians compared; not in CI
 make versions        # verifier-check, the shortened verify and faults on PostgreSQL 15-19; ~19 min each; not in CI
@@ -63,7 +64,7 @@ sink-postgres    multi-row INSERT + checkpoint, JSON event, ownership of the sin
 cdc-telemetry    log initialisation
 apps/cdc         CLI, signal handling, PgConnector (start state, opening both ends), setup, `tap`
 apps/producer    order generator; `load`: the seeded workload (plan.rs) and its journal (load.rs)
-apps/verifier    three comparisons of the sink with the source; shares no code with the pipeline
+apps/verifier    state, events, journal and schemas: the sink against the source; shares no code with the pipeline
 experiments/kafka-contract   Sink and Connector on Kafka, its own workspace
 ```
 
@@ -119,4 +120,4 @@ All binaries log through `tracing` to **stderr**; stdout carries only command re
 
 ## Scope and limits
 
-One table (`public.orders`, `REPLICA IDENTITY FULL`), one slot (`row_lab_slot`), one pipeline per sink, source and sink in different PostgreSQL servers, no TLS. No initial snapshot, no TRUNCATE, no DDL. An unsupported message stops the run without acknowledging the transaction. `cdc setup` is for the dedicated lab only. Section 6 of `notes/v0.4-spec.md` lists the known gaps to a production system and the phase each belongs to.
+The tables of one publication (`row_lab_pub`; the lab has `orders` with identity FULL, `order_items` DEFAULT, `accounts` USING INDEX, `type_lab` for the types, and the load's own tables), one slot (`row_lab_slot`), one pipeline per sink, source and sink in different PostgreSQL servers (15–19, the same version on both in every run so far), no TLS. TRUNCATE is one event per table. A changed schema is a new row of `row_schemas`; DDL itself is not delivered, and after DDL that changes existing rows (ADD COLUMN with a default, RENAME COLUMN) the events no longer give the table's rows. Integers, floats and booleans are JSON numbers and booleans; everything else is PostgreSQL's text. No initial snapshot, no streaming of transactions in progress, no two-phase decoding. An unsupported message stops the run without acknowledging the transaction. `cdc setup` is for the dedicated lab only, and refuses a sink that holds events of format 1. Section 6 of `notes/v0.5-spec.md` and of `notes/v0.4-spec.md` list the known gaps to a production system and the phase each belongs to.
