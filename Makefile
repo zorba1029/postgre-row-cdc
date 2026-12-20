@@ -1,4 +1,4 @@
-.PHONY: check sim build up smoke live verify verifier-check faults kafka-contract bench round-trips versions down
+.PHONY: check sim build up smoke live verify verifier-check faults kafka-contract bench round-trips versions kafka-precheck down
 
 BIG_ROWS ?= 1000000
 ROUNDS ?= 12
@@ -76,6 +76,9 @@ round-trips:
 
 versions:
 	sh scripts/versions.sh
+
+kafka-precheck:
+	sh experiments/kafka-precheck/run.sh
 
 down:
 	docker compose stop

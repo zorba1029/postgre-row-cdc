@@ -1,0 +1,16 @@
+# What notes/v0.6-spec.md section 8 asks before the Kafka sink is built (P2-P7). Not part of
+# the workspace; nothing here is used by the pipeline.
+[package]
+name = "kafka-precheck"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+rdkafka = { version = "0.40", default-features = false, features = ["libz", "tokio"] }
+tokio = { version = "1", features = ["rt"] }
+
+[profile.release]
+debug = false
