@@ -11,11 +11,12 @@
 //! versions: it reads the newest one of each table when it opens and compares in memory from
 //! then on. A new version is stored in the sink transaction of the first event that uses it,
 //! so a transaction that is sent again after a restart finds the version it made, or none.
-use crate::{event, versions::Versions};
 use anyhow::{bail, Context, Result};
 use cdc_core::{
-    lsn, parse_lsn, Error, Lsn, Point, Probe, Relation, RowEvent, Sink, SinkState, SourceId, SLOT,
+    lsn, parse_lsn, Error, Lsn, Point, Probe, Relation, RowEvent, Sink, SinkState, SourceId,
+    Versions, SLOT,
 };
+use cdc_json as event;
 use serde_json::Value;
 use std::sync::Arc;
 use tokio::task::JoinHandle;

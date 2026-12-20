@@ -12,7 +12,7 @@ publish = false
 cdc-core = { path = "../../crates/cdc-core" }
 cdc-engine = { path = "../../crates/cdc-engine" }
 cdc-telemetry = { path = "../../crates/cdc-telemetry" }
-sink-postgres = { path = "../../crates/sink-postgres" }
+cdc-json = { path = "../../crates/cdc-json" }
 
 anyhow = "1"
 rdkafka = { version = "0.40", default-features = false, features = ["libz", "tokio"] }

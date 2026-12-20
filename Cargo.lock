@@ -114,6 +114,7 @@ dependencies = [
  "anyhow",
  "cdc-core",
  "cdc-engine",
+ "cdc-json",
  "cdc-telemetry",
  "pgwire-replication",
  "postgres",
@@ -137,6 +138,15 @@ dependencies = [
  "cdc-core",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "cdc-json"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "cdc-core",
+ "serde_json",
 ]
 
 [[package]]
@@ -927,6 +937,7 @@ version = "0.4.0"
 dependencies = [
  "anyhow",
  "cdc-core",
+ "cdc-json",
  "serde_json",
  "tokio",
  "tokio-postgres",

@@ -7,6 +7,8 @@ Phase 6의 각 Step에서 실행한 검증과 측정의 결과 줄을 원문 그
 | 커밋 | 내용 | 실행 번호 | 결과 |
 |---|---|---|---|
 | `dda8538` | PR #7의 병합(`main`) | 50598793810 | 네 작업 통과 |
+| `16a7a82` | 명세 초안 | 50598612782 | 통과 |
+| `b7d3d4b` | Step 1의 선행 확인 | 50602251616 | 통과 |
 
 ## Step 1: 선행 확인 (2026-12-20)
 
@@ -133,3 +135,111 @@ RESULT p6 through the proxy with 20 ms added each way downstream:
 RESULT ping committed in 308.6 ms through 127.0.0.1:55495
 DONE
 ```
+
+## Step 2: 인코더 인터페이스와 `cdc-json` (2026-12-20)
+
+옮긴 뒤의 코드로 실행했다. PostgreSQL 17.
+
+**`make sim`** (5,000 시드)
+
+```text
+test seeds_hold_the_invariants ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 2.30s
+```
+
+**`make verifier-check`**
+
+```text
+PASS  undamaged events: state tables=4 source_rows=41 events=79 rebuilt_rows=41 missing=0 extra=0 different=0
+PASS  a changed value in the last event of a row is reported as different
+PASS  a removed DELETE is reported as an extra row
+PASS  a removed INSERT is reported as a missing row
+PASS  a removed UPDATE is reported as different
+PASS  a comparison that cannot be made ends with code 2, not with a verdict
+PASS  undamaged events: events from=0/19AB370 upto=0/1AC7708 reference_transactions=201 reference_events=2381 sink_transactions=201 sink_events=2381 missing=0 extra=0 different=0 misordered=0
+PASS  a removed event is reported as missing
+PASS  a changed value is reported as different
+PASS  a number stored as a text of the same digits is reported as different
+PASS  an event that points to a schema version that is not recorded is reported
+PASS  an event without the key of its row is reported as different
+PASS  a value in the place of one that was not delivered is reported as different
+PASS  a removed TRUNCATE is reported as missing
+PASS  a TRUNCATE with another option is reported as different
+PASS  a changed value in the old row is reported as different
+PASS  two events that exchanged places are reported as different
+PASS  an event the server did not decode is reported as extra
+PASS  a transaction the server did not decode is reported as extra
+PASS  a transaction at another place in the order of commits is reported as misordered
+PASS  the reference slot is dropped after the comparison; without it there is no verdict
+PASS  undamaged state of the load: state tables=10 source_rows=2077 events=2460 rebuilt_rows=2077 missing=0 extra=0 different=0
+PASS  a removed TRUNCATE is reported as the rows that are still there
+PASS  a row whose value was not delivered and is in no earlier event is reported as different
+PASS  a made-up value in the last event of a row is reported as different
+PASS  undamaged schemas: schemas tables=10 versions=20 events=2460 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  events whose schema version is not recorded are reported
+PASS  a schema version equal to the one before it is reported as repeated
+PASS  version numbers with a gap are reported
+PASS  an event with a column its schema version does not have is reported as stray
+PASS  an event without a column of its schema version is reported as stray
+PASS  a newest schema version that is not what the catalog says is reported as stale
+PASS  a schema version that is not what the DDL of the journal made is reported
+PASS  without the journal that damage is not seen: the journal is what the check adds
+PASS  undamaged journal: journal transactions=224 committed=200 rolled_back=24 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0
+PASS  a committed transaction that is not in the sink is reported as missing
+PASS  a committed transaction that is in the sink twice is reported as duplicated
+PASS  an event of a transaction that was rolled back is reported
+PASS  an event of a statement whose savepoint was rolled back is reported
+PASS  a statement with fewer rows in the sink than it wrote is reported
+PASS  a transaction of the load that the journal does not know is reported as unrecorded
+PASS  cdc setup names a reference slot that was left; verifier reference stop drops it
+ALL PASS
+```
+
+**`make verify BIG_ROWS=100000 ROUNDS=6 QUIET_SECS=120`**
+
+```text
+PASS  4 idle advance: slot moved from 0/199BE70 to 0/19EA460 with no row events
+PASS  msg: four logical messages, in and outside transactions, were dropped; the row beside them was stored
+PASS  6 reconnect: recovered from walsender, sink connection, source restart and sink restart (4 restarts)
+PASS  5 backpressure: sink blocked 15 s, same connection, 30000 rows stored afterwards
+PASS  graceful stop: exit 0, slot position equals checkpoint
+PASS  3 crash safety: 6 crashes under load, 31406 events, state identical
+PASS  9 large transaction: 100000 rows in 5 s, peak RSS 12 MB
+PASS  separation: no row_events or row_checkpoint in the source
+PASS  schema: 131406 events of format 2, numbers as numbers, all pointing to one version that equals the catalog
+PASS  role: the pipeline ran as cdc_replicator; the server refuses it reading and writing the table and creating objects; the roles own nothing
+PASS  match: refused an empty sink, a sink of another source, another timeline, a source taken back, the source as its own sink, and a source without the publication
+PASS  one: second pipeline ended after 30 s, start right after kill -9, superseded pipeline ended at its commit, and while idle at its restart
+PASS  8 start check: refused, slot ahead of checkpoint
+PASS  7 slot invalidation: running consumer exited with 1, restart refused
+PASS  hang: source frozen, then sink frozen, each until 15 s after the pipeline noticed (limits: 10 s of silence, 30 s for a call); restarted 2 and 2 times, caught up, state identical
+PASS  quiet: 120 s on an idle source with wal_sender_timeout=10s: no restart, same connection
+PASS  multi: 4 rows of 26 typed columns; a transaction over three kinds of identity in order (orders UPDATE, order_items UPDATE, order_items UPDATE, accounts UPDATE, accounts UPDATE, order_items DELETE, accounts DELETE); TRUNCATE of two published tables as two events
+PASS  multi: events from=0/199BE70 upto=0/19A1360 reference_transactions=5 reference_events=21 sink_transactions=5 sink_events=21 missing=0 extra=0 different=0 misordered=0
+PASS  multi: state tables=4 source_rows=2 events=21 rebuilt_rows=2 missing=0 extra=0 different=0; schemas tables=4 versions=4 events=21 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  ddl: a crash at each of four points of the transaction that uses a schema first left one version each; 13 versions of one table through added, dropped and re-added columns, a wider type, two identities and a new name; events from=0/19A2890 upto=0/19B12A0 reference_transactions=13 reference_events=17 sink_transactions=13 sink_events=17 missing=0 extra=0 different=0 misordered=0; state tables=5 source_rows=8 events=17 rebuilt_rows=8 missing=0 extra=0 different=0
+PASS  ddl: after ADD COLUMN DEFAULT and RENAME COLUMN the events are still the server's (reference_events=19 sink_transactions=15 sink_events=19 missing=0 extra=0 different=0 misordered=0); the rebuilt state differs, as the spec says
+PASS  load: two runs of seed 1 sent the same SQL; load seed=1 run=1 sessions=6 transactions=1800 committed=1547 rolled_back=253 failed=27 unknown=0 reconnects=0 ddl=55 seconds=9.5; 186766 events, state identical; 387 transactions spilled to disk, 340 long values
+PASS  load: events from=0/199BE70 upto=0/452A7C8 reference_transactions=1421 reference_events=186766 sink_transactions=1421 sink_events=186766 missing=0 extra=0 different=0 misordered=0
+PASS  load: journal transactions=1674 committed=1421 rolled_back=253 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0
+PASS  load: 14 not delivered, 68 changed keys, 47 TRUNCATE, 16 tables, 272 transactions of three tables or more; schemas tables=16 versions=71 events=186766 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  i7 idle source: 0 bytes of WAL in 45 s without the pipeline, 0 with it; the slot advanced meanwhile
+ALL PASS: 4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi ddl load i7
+```
+
+**`make faults`**
+
+```text
+PASS  crash: the pipeline died at four points and by a signal, and went on each time
+PASS  servers: walsender ended, source restarted with 1 transactions open, sink restarted; 3 restarts so far
+PASS  down: sink unreachable for 60 s, the pipeline kept trying; the log reported up to 6026232 bytes of WAL kept
+PASS  net source: silent both ways, one way each, 300 ms late, 20 kB/s, reset; 11 restarts so far
+PASS  net sink: silent both ways, one way each, 300 ms late, 20 kB/s, reset; 15 restarts so far
+PASS  load: 25 runs, 4 reconnects of its sessions, 0 transactions with unknown outcome; the pipeline restarted 15 times
+PASS  state tables=204 source_rows=84540 events=104212 rebuilt_rows=84540 missing=0 extra=0 different=0
+PASS  events from=0/1999530 upto=0/5A5B698 reference_transactions=11824 reference_events=104212 sink_transactions=11824 sink_events=104212 missing=0 extra=0 different=0 misordered=0
+PASS  journal transactions=13778 committed=11824 rolled_back=1954 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0
+PASS  schemas tables=204 versions=698 events=104212 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+ALL PASS: crash servers down net
+```
+

@@ -20,7 +20,7 @@ if [ -n "$drivers" ]; then
 fi
 # The verifier shares no code with what it checks.
 shared=$(cargo tree --locked -p verifier -e normal --prefix none |
-  grep -E '^(cdc-core|cdc-engine|source-postgres|sink-postgres|pgwire-replication) ' || :)
+  grep -E '^(cdc-core|cdc-engine|cdc-json|source-postgres|sink-postgres|pgwire-replication) ' || :)
 if [ -n "$shared" ]; then
   echo "verifier must not depend on:" >&2
   echo "$shared" | sort -u >&2

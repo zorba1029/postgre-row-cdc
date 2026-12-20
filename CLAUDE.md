@@ -9,7 +9,8 @@ A learning lab for PostgreSQL change data capture: the `cdc` binary reads commit
 The work follows written specs. Before changing structure or behaviour, read the spec of the current phase:
 
 - `notes/pg-row-dev-plan-spec.md` — the phase plan (v0.1 … v1.0), design principles, and the invariants I1–I7 that every phase's completion conditions refer to.
-- `notes/v0.5-spec.md` — the current phase (branch `v0.5-generalization`): the event model (`Value`, `Old`, `RowEvent`), typed values and the stored event of format 2, schema versions, several tables and all four replica identities, TRUNCATE, schema changes, the sink transaction in two round trips, PostgreSQL 15–19. Section 3.7 says after which DDL the events still give the table's rows; section 6 what is still missing. `notes/dev-log-v0.5.md` records each finished step with what was verified, what was not run, and mistakes.
+- `notes/v0.6-spec.md` — the current phase (branch `v0.6-kafka-sink`): a second sink, Kafka. One Kafka transaction per commit of the pipeline, a topic per table with the row's identity as key, the event with a `source` object, a topic of schema versions, the verifier reading Kafka. Section 9 lists the steps; `notes/dev-log-v0.6.md` says which are done. Until Step 3 is done there is no Kafka sink in the workspace.
+- `notes/v0.5-spec.md` — the event model (`Value`, `Old`, `RowEvent`), typed values and the stored event of format 2, schema versions, several tables and all four replica identities, TRUNCATE, schema changes, the sink transaction in two round trips, PostgreSQL 15–19. Section 3.7 says after which DDL the events still give the table's rows; section 6 what is still missing. `notes/dev-log-v0.5.md` records each finished step with what was verified, what was not run, and mistakes.
 - `notes/v0.4-spec.md` — source and sink in different servers, the sink contract S1–S6, a replication-only role, timeouts, the verifier, the load generator, fault injection.
 - `notes/v0.3-spec.md` — workspace split, `Source`/`Sink`/`Connector`, deterministic simulation. `notes/v0.2-spec.md` — the streaming design and the completion conditions 2–9 that `make verify` still checks.
 - `notes/kafka-contract-report.md` — the sink contract tried on Kafka (`experiments/kafka-contract`, not part of the workspace).
@@ -34,9 +35,10 @@ make bench           # latency, idle cost, throughput with release binaries (por
 make round-trips     # a sink transaction costs two round trips: bench twice, medians compared; not in CI
 make versions        # verifier-check, the shortened verify and faults on PostgreSQL 15-19; ~19 min each; not in CI
 make kafka-contract  # the sink contract on a throw-away Kafka broker; ~25 min
+make kafka-precheck  # what Kafka and its client do, asked before Phase 6 was designed; ~4 min
 ```
 
-- One test: `cargo test -p cdc-engine <name>` (packages: `cdc-core`, `cdc-engine`, `source-postgres`, `sink-postgres`, `cdc-telemetry`, `cdc-testkit`, `cdc`, `producer`, `verifier`).
+- One test: `cargo test -p cdc-engine <name>` (packages: `cdc-core`, `cdc-engine`, `cdc-json`, `source-postgres`, `sink-postgres`, `cdc-telemetry`, `cdc-testkit`, `cdc`, `producer`, `verifier`).
 - One simulation seed with its record: `SIM_SEED=<seed> cargo test -p cdc-testkit --test simulation seeds -- --nocapture`. `make check` runs 200 seeds. After changing `cdc-engine`, run `make sim`.
 - Decoder property tests (`proptest`) live in `crates/source-postgres/src/pgoutput_properties.rs`; `PROPTEST_CASES=200000 cargo test --release -p source-postgres properties` runs more cases. A failure is saved under `proptest-regressions/`; commit that file.
 - `make verify ONLY="4 6 load"` runs some conditions (`4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi ddl load i7`). `make verify BIG_ROWS=100000 ROUNDS=6 QUIET_SECS=120` is the shortened run CI uses. `make faults ONLY="crash servers"` likewise (`crash servers down net`); a failed run leaves its logs in `target/faults-logs`.
@@ -56,11 +58,13 @@ Connections come from the environment; without it the lab is used. `CDC_SOURCE_U
 Cargo workspace (`crates/*`, `apps/*`); dependency versions live in the root `Cargo.toml`.
 
 ```
-cdc-core         shared types (Change, Relation, Lsn, Point), the Source/Sink/Connector/Probe traits, Error
+cdc-core         shared types (Change, Relation, Lsn, Point), the Source/Sink/Connector/Probe/Encoder traits,
+                 Error, the numbering of schema versions (Versions)
 cdc-engine       Receiver Actor, Sink Actor, Supervisor            -> cdc-core, tokio, tracing
 source-postgres  replication connection, pgoutput Decoder, slot and server queries   -> cdc-core
 cdc-testkit      in-memory Source/Sink with faults, invariant checker, simulation (tests/simulation.rs)
-sink-postgres    multi-row INSERT + checkpoint, JSON event, ownership of the sink    -> cdc-core
+cdc-json         the event and a schema version as JSON; JsonEncoder for sinks that store records   -> cdc-core
+sink-postgres    multi-row INSERT + checkpoint, ownership of the sink    -> cdc-core, cdc-json
 cdc-telemetry    log initialisation
 apps/cdc         CLI, signal handling, PgConnector (start state, opening both ends), setup, `tap`
 apps/producer    order generator; `load`: the seeded workload (plan.rs) and its journal (load.rs)
@@ -72,7 +76,7 @@ Dependency direction is a rule, not a habit (`scripts/check-deps.sh`, part of `m
 
 - `cdc-core` depends on the standard library only.
 - `cdc-engine` must not depend on a database driver. It sees the outside only through the traits in `crates/cdc-core/src/port.rs`, so the same code runs against in-memory implementations.
-- `verifier` must not depend on `cdc-core`, `cdc-engine`, `source-postgres` or `sink-postgres`: what it reports is only worth something if it shares no code with what it checks.
+- `verifier` must not depend on `cdc-core`, `cdc-engine`, `cdc-json`, `source-postgres` or `sink-postgres`: what it reports is only worth something if it shares no code with what it checks.
 - Library crates never end the process.
 
 ### The pipeline

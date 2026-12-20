@@ -1,11 +1,29 @@
-//! How an event and a table's schema are stored (notes/v0.5-spec.md 3.5).
+//! Events and schema versions as JSON (notes/v0.5-spec.md 3.5, notes/v0.6-spec.md 3.2, 3.7).
+//! Every sink that stores JSON uses this, so that an event reads the same wherever it is.
 //!
 //! An event is version 2: `{"v":2, "op", "key", "before", "after"}` and, when values were
-//! not delivered, `"unchanged"`. The table is not named in the event: the row that holds it
-//! points to a version of the table's schema.
+//! not delivered, `"unchanged"`. In this form the table is not named: the PostgreSQL sink
+//! keeps the event in a row that points to a version of the table's schema. For a store of
+//! records, [`JsonEncoder`] adds `"source"`: where the event is in the source's history and
+//! which table and schema version it belongs to.
 use anyhow::{bail, ensure, Context, Result};
-use cdc_core::{Old, Op, Relation, Tuple, Value as Cell};
+use cdc_core::{
+    lsn, Column, Encoded, Encoder, Error, Old, Op, Relation, RowEvent, Tuple, Value as Cell,
+};
 use serde_json::{json, Map, Number, Value};
+
+/// `int8` in PostgreSQL's numbering of types.
+const INT8: u32 = 20;
+
+/// What a consumer may ask of the JSON.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Options {
+    /// Put `"source"` into the event.
+    pub source: bool,
+    /// Write `int8` values as text. JSON has no limit on a number, but a consumer that reads
+    /// numbers as doubles loses digits beyond 2^53.
+    pub int8_as_text: bool,
+}
 
 pub fn op_name(op: Op) -> &'static str {
     match op {
@@ -17,10 +35,13 @@ pub fn op_name(op: Op) -> &'static str {
 }
 
 /// `None`: the value was not delivered.
-fn value(cell: &Cell) -> Result<Option<Value>> {
+fn value(cell: &Cell, column: &Column, options: Options) -> Result<Option<Value>> {
     Ok(Some(match cell {
         Cell::Null => Value::Null,
         Cell::Bool(b) => Value::Bool(*b),
+        Cell::Int(n) if options.int8_as_text && column.type_oid == INT8 => {
+            Value::String(n.to_string())
+        }
         Cell::Int(n) => Value::Number((*n).into()),
         Cell::Float(f) => Value::Number(Number::from_f64(*f).context("a number JSON cannot say")?),
         Cell::Text(s) => Value::String(s.clone()),
@@ -41,7 +62,11 @@ fn tuple_of<'a>(relation: &Relation, tuple: &'a Tuple) -> Result<&'a Tuple> {
 /// The identity columns of a row, or `None` when the table's identity does not name
 /// columns. With FULL the server marks every column as key, so it is the setting that
 /// decides, not the marks.
-fn key(relation: &Relation, old: &Old, new: Option<&Tuple>) -> Result<Value> {
+///
+/// The columns are in the order of their names, whatever the order of the table's columns
+/// and however the JSON library keeps an object: the text of a key is what a store of
+/// records uses to put a row's changes in one place, so it must never vary.
+fn key(relation: &Relation, old: &Old, new: Option<&Tuple>, options: Options) -> Result<Value> {
     if !matches!(relation.identity, b'd' | b'i') {
         return Ok(Value::Null);
     }
@@ -50,14 +75,16 @@ fn key(relation: &Relation, old: &Old, new: Option<&Tuple>) -> Result<Value> {
     let Some(tuple) = old.tuple().or(new) else {
         return Ok(Value::Null);
     };
-    let mut out = Map::new();
+    let mut columns = vec![];
     for (column, cell) in relation.columns.iter().zip(tuple_of(relation, tuple)?) {
         if column.is_key {
-            let value = value(cell)?
+            let value = value(cell, column, options)?
                 .with_context(|| format!("key column {} was not delivered", column.name))?;
-            out.insert(column.name.clone(), value);
+            columns.push((column.name.clone(), value));
         }
     }
+    columns.sort_by(|a, b| a.0.cmp(&b.0));
+    let out: Map<String, Value> = columns.into_iter().collect();
     // A table that has DEFAULT as its identity and no primary key names no columns either.
     Ok(if out.is_empty() {
         Value::Null
@@ -66,8 +93,18 @@ fn key(relation: &Relation, old: &Old, new: Option<&Tuple>) -> Result<Value> {
     })
 }
 
-/// The stored form of an event.
+/// The event without `"source"`: what the PostgreSQL sink stores.
 pub fn to_json(relation: &Relation, op: Op, old: &Old, new: Option<&Tuple>) -> Result<Value> {
+    event(relation, op, old, new, Options::default())
+}
+
+fn event(
+    relation: &Relation,
+    op: Op,
+    old: &Old,
+    new: Option<&Tuple>,
+    options: Options,
+) -> Result<Value> {
     if let Op::Truncate {
         cascade,
         restart_identity,
@@ -87,7 +124,7 @@ pub fn to_json(relation: &Relation, op: Op, old: &Old, new: Option<&Tuple>) -> R
         Some(tuple) => {
             let mut out = Map::new();
             for (column, cell) in relation.columns.iter().zip(tuple) {
-                let value = value(cell)?
+                let value = value(cell, column, options)?
                     .with_context(|| format!("old value of {} was not delivered", column.name))?;
                 out.insert(column.name.clone(), value);
             }
@@ -107,10 +144,10 @@ pub fn to_json(relation: &Relation, op: Op, old: &Old, new: Option<&Tuple>) -> R
             {
                 // An unchanged value the server left out is in the old row when that is
                 // whole: taken from there, it is the value, not a guess.
-                let known = match value(cell)? {
+                let known = match value(cell, column, options)? {
                     Some(value) => Some(value),
                     None => match full {
-                        Some(old) => value(&old[i])?,
+                        Some(old) => value(&old[i], column, options)?,
                         None => None,
                     },
                 };
@@ -137,7 +174,7 @@ pub fn to_json(relation: &Relation, op: Op, old: &Old, new: Option<&Tuple>) -> R
     let mut event = json!({
         "v": 2,
         "op": op_name(op),
-        "key": key(relation, old, new)?,
+        "key": key(relation, old, new, options)?,
         "before": before,
         "after": after,
     });
@@ -160,23 +197,6 @@ pub fn columns_json(relation: &Relation) -> Value {
             })
         })
         .collect()
-}
-
-/// Whether two definitions are the same version of a table: what the server sent is equal.
-/// The names of types are not compared; for built-in types they come from a table in this
-/// program, and correcting that table must not make new versions.
-pub fn same_schema(a: &Relation, b: &Relation) -> bool {
-    a.oid == b.oid
-        && a.schema == b.schema
-        && a.name == b.name
-        && a.identity == b.identity
-        && a.columns.len() == b.columns.len()
-        && a.columns.iter().zip(&b.columns).all(|(x, y)| {
-            x.name == y.name
-                && x.type_oid == y.type_oid
-                && x.type_mod == y.type_mod
-                && x.is_key == y.is_key
-        })
 }
 
 /// The recorded form back into a definition, to compare what arrives with what is stored.
@@ -211,10 +231,78 @@ pub fn relation_from(
     })
 }
 
+/// Microseconds since 1970-01-01 UTC as `2026-12-20T05:14:34.975000Z`.
+fn timestamp(micros: i64) -> String {
+    const DAY: i64 = 86_400_000_000;
+    let (days, rest) = (micros.div_euclid(DAY), micros.rem_euclid(DAY));
+    // Days to a date of the Gregorian calendar, by 400-year eras that start on 1 March.
+    let shifted = days + 719_468;
+    let (era, day_of_era) = (shifted.div_euclid(146_097), shifted.rem_euclid(146_097));
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let march_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * march_month + 2) / 5 + 1;
+    let month = if march_month < 10 {
+        march_month + 3
+    } else {
+        march_month - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    let seconds = rest / 1_000_000;
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:06}Z",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60,
+        rest % 1_000_000
+    )
+}
+
+/// Events as JSON for a store of keyed records.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct JsonEncoder {
+    pub options: Options,
+}
+
+impl Encoder for JsonEncoder {
+    fn encode(&self, row: &RowEvent, schema_version: i32) -> Result<Encoded, Error> {
+        let mut value = event(
+            &row.relation,
+            row.op,
+            &row.old,
+            row.new.as_ref(),
+            self.options,
+        )
+        .map_err(Error::fatal)?;
+        let key = match &value["key"] {
+            Value::Null => None,
+            key => Some(key.to_string().into_bytes()),
+        };
+        if self.options.source {
+            value["source"] = json!({
+                "lsn": lsn(row.position),
+                "index": row.index,
+                "xid": row.tx.map(|tx| tx.xid),
+                "commit_time": row.tx.map(|tx| timestamp(tx.commit_time)),
+                "schema": row.relation.schema,
+                "table": row.relation.name,
+                "oid": row.relation.oid,
+                "schema_version": schema_version,
+            });
+        }
+        Ok(Encoded {
+            key,
+            value: value.to_string().into_bytes(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cdc_core::Column;
+    use cdc_core::{same_schema, Column, TxInfo};
+    use std::sync::Arc;
 
     fn text(s: &str) -> Cell {
         Cell::Text(s.into())
@@ -340,6 +428,50 @@ mod tests {
         .is_err());
     }
 
+    /// The bytes the PostgreSQL sink stores, for events of every shape. They were taken
+    /// from this code before it moved out of `sink-postgres` (Phase 6 Step 2) and must not
+    /// change: nothing else compares what is stored byte for byte.
+    #[test]
+    fn the_stored_bytes_stay_the_same() {
+        let full = relation("orders", b'f');
+        let keyed = relation("items", b'd');
+        let old = vec![Cell::Int(5), text("값 \"q\" \\ \n"), text("x")];
+        let new = vec![Cell::Int(5), Cell::Unchanged, Cell::Null];
+        let moved = vec![Cell::Int(4), Cell::Null, Cell::Null];
+        let kinds = vec![Cell::Int(i64::MAX), text("1.50"), text("NaN")];
+        let truncate = Op::Truncate {
+            cascade: false,
+            restart_identity: true,
+        };
+        let got = [
+            to_json(&full, Op::Update, &Old::Full(old.clone()), Some(&new)),
+            to_json(&full, Op::Delete, &Old::Full(old.clone()), None),
+            to_json(&full, Op::Insert, &Old::None, Some(&kinds)),
+            to_json(&keyed, Op::Update, &Old::None, Some(&new)),
+            to_json(&keyed, Op::Update, &Old::Key(moved.clone()), Some(&new)),
+            to_json(&keyed, Op::Delete, &Old::Key(moved), None),
+            to_json(&keyed, Op::Insert, &Old::None, Some(&old)),
+            to_json(&full, truncate, &Old::None, None),
+        ]
+        .map(|event| event.unwrap().to_string());
+        let columns = columns_json(&keyed).to_string();
+        let expected = [
+            r#"{"after":{"a":"값 \"q\" \\ \n","b":null,"id":5},"before":{"a":"값 \"q\" \\ \n","b":"x","id":5},"key":null,"op":"UPDATE","v":2}"#,
+            r#"{"after":null,"before":{"a":"값 \"q\" \\ \n","b":"x","id":5},"key":null,"op":"DELETE","v":2}"#,
+            r#"{"after":{"a":"1.50","b":"NaN","id":9223372036854775807},"before":null,"key":null,"op":"INSERT","v":2}"#,
+            r#"{"after":{"b":null,"id":5},"before":null,"key":{"id":5},"op":"UPDATE","unchanged":["a"],"v":2}"#,
+            r#"{"after":{"b":null,"id":5},"before":null,"key":{"id":4},"op":"UPDATE","unchanged":["a"],"v":2}"#,
+            r#"{"after":null,"before":null,"key":{"id":4},"op":"DELETE","v":2}"#,
+            r#"{"after":{"a":"값 \"q\" \\ \n","b":"x","id":5},"before":null,"key":{"id":5},"op":"INSERT","v":2}"#,
+            r#"{"after":null,"before":null,"cascade":false,"key":null,"op":"TRUNCATE","restart_identity":true,"v":2}"#,
+        ];
+        assert_eq!(got, expected);
+        assert_eq!(
+            columns,
+            r#"[{"key":true,"name":"id","type":"int8","type_mod":-1,"type_oid":20},{"key":false,"name":"a","type":"text","type_mod":-1,"type_oid":25},{"key":false,"name":"b","type":"text","type_mod":-1,"type_oid":25}]"#
+        );
+    }
+
     #[test]
     fn truncate_carries_its_options_and_no_row() {
         let rel = relation("orders", b'f');
@@ -407,5 +539,144 @@ mod tests {
         }
         assert!(relation_from(1, "public", "orders", b'f', &json!({})).is_err());
         assert!(relation_from(1, "public", "orders", b'f', &json!([{"name":"x"}])).is_err());
+    }
+
+    #[test]
+    fn a_commit_time_is_written_as_utc() {
+        let cases: [(i64, &str); 5] = [
+            (0, "1970-01-01T00:00:00.000000Z"),
+            (951782400000000, "2000-02-29T00:00:00.000000Z"),
+            (1766207674975000, "2025-12-20T05:14:34.975000Z"),
+            (-1, "1969-12-31T23:59:59.999999Z"),
+            (4102444799999999, "2099-12-31T23:59:59.999999Z"),
+        ];
+        for (micros, text) in cases {
+            assert_eq!(timestamp(micros), text);
+        }
+    }
+
+    fn row(relation: Relation, op: Op, old: Old, new: Option<Tuple>) -> RowEvent {
+        RowEvent {
+            position: (1 << 32) | 0x00AC_B110,
+            index: 3,
+            tx: Some(TxInfo {
+                xid: 2105,
+                commit_time: 1766207674975000,
+            }),
+            relation: Arc::new(relation),
+            op,
+            old,
+            new,
+        }
+    }
+
+    #[test]
+    fn a_record_has_the_identity_as_its_key_and_says_where_it_comes_from() {
+        let encoder = JsonEncoder {
+            options: Options {
+                source: true,
+                int8_as_text: false,
+            },
+        };
+        let new = vec![Cell::Int(5), text("a"), Cell::Null];
+        let moved = vec![Cell::Int(4), Cell::Null, Cell::Null];
+        let event = row(
+            relation("items", b'd'),
+            Op::Update,
+            Old::Key(moved),
+            Some(new.clone()),
+        );
+        let record = encoder.encode(&event, 7).unwrap();
+        // The key the row had, not the one it has now.
+        assert_eq!(record.key.as_deref(), Some(&br#"{"id":4}"#[..]));
+        assert_eq!(
+            String::from_utf8(record.value).unwrap(),
+            r#"{"after":{"a":"a","b":null,"id":5},"before":null,"key":{"id":4},"op":"UPDATE","source":{"commit_time":"2025-12-20T05:14:34.975000Z","index":3,"lsn":"1/ACB110","oid":1,"schema":"public","schema_version":7,"table":"items","xid":2105},"v":2}"#
+        );
+        // Without `source` the value is what the PostgreSQL sink stores.
+        let plain = JsonEncoder::default().encode(&event, 7).unwrap();
+        assert_eq!(
+            String::from_utf8(plain.value).unwrap(),
+            to_json(&event.relation, event.op, &event.old, event.new.as_ref())
+                .unwrap()
+                .to_string()
+        );
+        // No columns to name a row by: no key.
+        let full = row(relation("orders", b'f'), Op::Insert, Old::None, Some(new));
+        assert_eq!(encoder.encode(&full, 1).unwrap().key, None);
+        let truncate = Op::Truncate {
+            cascade: false,
+            restart_identity: false,
+        };
+        let emptied = row(relation("items", b'd'), truncate, Old::None, None);
+        assert_eq!(encoder.encode(&emptied, 1).unwrap().key, None);
+        // A row that was not read from the stream has no transaction.
+        let mut copied = row(
+            relation("items", b'd'),
+            Op::Delete,
+            Old::Key(vec![Cell::Int(4), Cell::Null, Cell::Null]),
+            None,
+        );
+        copied.tx = None;
+        let value: Value =
+            serde_json::from_slice(&encoder.encode(&copied, 1).unwrap().value).unwrap();
+        assert_eq!(value["source"]["xid"], Value::Null);
+        assert_eq!(value["source"]["commit_time"], Value::Null);
+    }
+
+    #[test]
+    fn key_columns_are_in_the_order_of_their_names() {
+        let column = |name: &str, is_key| Column {
+            name: name.into(),
+            type_oid: 23,
+            type_name: "int4".into(),
+            type_mod: -1,
+            is_key,
+        };
+        let table = Relation {
+            oid: 9,
+            schema: "public".into(),
+            name: "lines".into(),
+            identity: b'd',
+            columns: vec![
+                column("line", true),
+                column("note", false),
+                column("order_id", true),
+                column("a", true),
+            ],
+        };
+        let new = vec![Cell::Int(1), Cell::Null, Cell::Int(5), Cell::Int(2)];
+        let record = JsonEncoder::default()
+            .encode(&row(table, Op::Insert, Old::None, Some(new)), 1)
+            .unwrap();
+        assert_eq!(
+            record.key.as_deref(),
+            Some(&br#"{"a":2,"line":1,"order_id":5}"#[..])
+        );
+    }
+
+    #[test]
+    fn int8_can_be_written_as_text() {
+        let encoder = JsonEncoder {
+            options: Options {
+                source: false,
+                int8_as_text: true,
+            },
+        };
+        let mut table = relation("items", b'd');
+        // `a` becomes an int4: only int8 is written as text.
+        table.columns[1].type_oid = 23;
+        let new = vec![Cell::Int(i64::MAX), Cell::Int(7), Cell::Null];
+        let record = encoder
+            .encode(&row(table, Op::Insert, Old::None, Some(new)), 1)
+            .unwrap();
+        assert_eq!(
+            record.key.as_deref(),
+            Some(&br#"{"id":"9223372036854775807"}"#[..])
+        );
+        assert_eq!(
+            String::from_utf8(record.value).unwrap(),
+            r#"{"after":{"a":7,"b":null,"id":"9223372036854775807"},"before":null,"key":{"id":"9223372036854775807"},"op":"INSERT","v":2}"#
+        );
     }
 }

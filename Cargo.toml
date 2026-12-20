@@ -11,6 +11,7 @@ publish = false
 [workspace.dependencies]
 cdc-core = { path = "crates/cdc-core" }
 cdc-engine = { path = "crates/cdc-engine" }
+cdc-json = { path = "crates/cdc-json" }
 cdc-telemetry = { path = "crates/cdc-telemetry" }
 source-postgres = { path = "crates/source-postgres" }
 sink-postgres = { path = "crates/sink-postgres" }

@@ -1,7 +1,6 @@
-//! The PostgreSQL sink: the stored JSON event and a [`cdc_core::Sink`] that writes events
-//! and the checkpoint in one transaction.
-pub mod event;
+//! The PostgreSQL sink: a [`cdc_core::Sink`] that writes events and the checkpoint in one
+//! transaction. The JSON of an event comes from `cdc-json`, the numbers of schema versions
+//! from `cdc-core`: other sinks use the same.
 mod sink;
-mod versions;
 
 pub use sink::{connect, owner, state, Claim, PgSink};

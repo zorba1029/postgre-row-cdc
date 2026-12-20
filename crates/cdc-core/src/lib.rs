@@ -1,12 +1,16 @@
 //! Types shared by every crate of the pipeline. Depends on the standard library only.
+mod encode;
 mod error;
 mod port;
+mod schema;
 
+pub use encode::{Encoded, Encoder};
 pub use error::Error;
 pub use port::{
     Connector, Durable, RowEvent, Sink, SinkState, SlotState, Source, SourceEvent, SourceId,
     StartState,
 };
+pub use schema::{same_schema, NewVersion, Versions};
 use std::{str::FromStr, sync::Arc};
 
 /// Name of the replication slot; also the key of the sink checkpoint.
