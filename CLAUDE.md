@@ -13,6 +13,8 @@ The work follows written specs. Before changing structure or behaviour, read the
 - `notes/v0.3-spec.md` — workspace split, `Source`/`Sink`/`Connector`, deterministic simulation. `notes/v0.2-spec.md` — the streaming design and the completion conditions 2–9 that `make verify` still checks.
 - `notes/kafka-contract-report.md` — the sink contract tried on Kafka (`experiments/kafka-contract`, not part of the workspace).
 
+Each phase also keeps the output its checks and measurements printed: `notes/results-v0.N.md` holds the result lines (`PASS`, `FAIL`, `ALL PASS`, `RESULT`) of every run a step's dev-log entry relies on, verbatim, with the command, and the CI run of each commit. Add to it in the step's commit; a run that failed belongs there too.
+
 The spec describes the target and the dev-log what was built; where they differ, the dev-log says why. Check the dev-log and the code for what is actually there, and do not document or call planned things as if they existed.
 
 ## Commands
