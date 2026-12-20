@@ -22,6 +22,7 @@ Phase 5의 각 Step에서 실행한 검증과 측정의 결과 줄을 원문 그
 | `b5a3258` | Step 7 | 50522057359 | 네 작업 통과 |
 | `c21d09b` | 결과 기록 문서 | 50576118776 | 네 작업 통과 |
 | `49d46aa` | Step 8 | 50578274964 (push), 50578307795 (PR #7) | 네 작업 통과 |
+| `72be91a` | 실습 환경의 확인, `.vscode` | 50584806466 (push), 50584810073 (PR #7) | push 실행은 네 작업 통과. PR 실행은 `faults` 실패("walsender: its end was not noticed") |
 
 ## Step 5: 스키마 변경 (2026-12-19)
 
@@ -566,5 +567,41 @@ PASS
 
 ```text
 PASS order=7 INSERT,UPDATE,DELETE
+```
+
+**CI의 `faults` 실패 (`72be91a`, 실행 50584810073)**
+
+```text
+PASS  crash: the pipeline died at four points and by a signal, and went on each time
+FAIL  walsender: its end was not noticed (0 told to end at 05:14:57 minus 20 s; walsenders now: 120 pg-row-cdc active WalSenderWaitForWal started 05:14:38)
+```
+
+**고친 뒤: `make faults ONLY="crash servers"` 3회**
+
+```text
+1: PASS  crash: the pipeline died at four points and by a signal, and went on each time
+1: PASS  servers: walsender ended, source restarted with 1 transactions open, sink restarted; 3 restarts so far
+1: PASS  load: 1 runs, 4 reconnects of its sessions, 0 transactions with unknown outcome; the pipeline restarted 3 times
+1: PASS  state tables=12 source_rows=2484 events=3303 rebuilt_rows=2484 missing=0 extra=0 different=0
+1: PASS  events from=0/1999530 upto=0/1C26AA8 reference_transactions=490 reference_events=3303 sink_transactions=490 sink_events=3303 missing=0 extra=0 different=0 misordered=0
+1: PASS  journal transactions=563 committed=490 rolled_back=73 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0
+1: PASS  schemas tables=12 versions=28 events=3303 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+1: ALL PASS: crash servers
+2: PASS  crash: the pipeline died at four points and by a signal, and went on each time
+2: PASS  servers: walsender ended, source restarted with 1 transactions open, sink restarted; 3 restarts so far
+2: PASS  load: 1 runs, 4 reconnects of its sessions, 0 transactions with unknown outcome; the pipeline restarted 3 times
+2: PASS  state tables=12 source_rows=2630 events=3466 rebuilt_rows=2630 missing=0 extra=0 different=0
+2: PASS  events from=0/1999530 upto=0/1C2A348 reference_transactions=491 reference_events=3466 sink_transactions=491 sink_events=3466 missing=0 extra=0 different=0 misordered=0
+2: PASS  journal transactions=563 committed=491 rolled_back=72 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0
+2: PASS  schemas tables=12 versions=28 events=3466 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+2: ALL PASS: crash servers
+3: PASS  crash: the pipeline died at four points and by a signal, and went on each time
+3: PASS  servers: walsender ended, source restarted with 1 transactions open, sink restarted; 3 restarts so far
+3: PASS  load: 1 runs, 4 reconnects of its sessions, 0 transactions with unknown outcome; the pipeline restarted 3 times
+3: PASS  state tables=12 source_rows=2615 events=3445 rebuilt_rows=2615 missing=0 extra=0 different=0
+3: PASS  events from=0/1999530 upto=0/1C44770 reference_transactions=488 reference_events=3445 sink_transactions=488 sink_events=3445 missing=0 extra=0 different=0 misordered=0
+3: PASS  journal transactions=563 committed=488 rolled_back=75 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0
+3: PASS  schemas tables=12 versions=28 events=3445 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+3: ALL PASS: crash servers
 ```
 

@@ -128,7 +128,18 @@ if wants servers; then
   n=$(restarts)
   # How many were told to end, and what is there afterwards: this check has failed twice
   # (notes/dev-log-v0.4.md Step 10, notes/dev-log-v0.5.md Step 5) without saying which.
+  # `recovered` is true as soon as the sink has everything, which the pipeline killed above
+  # may have stored already: the one started after it may not be streaming yet, and then
+  # there is no walsender to end (seen in CI: 0 were told to end, and the walsender found
+  # afterwards had started a second later). Wait for it.
+  t=0
+  until [ "$(q "SELECT count(*) FROM pg_stat_replication WHERE application_name='pg-row-cdc' AND state='streaming'")" = 1 ]; do
+    t=$((t + 1))
+    [ "$t" -le 60 ] || fail "walsender: the pipeline did not start streaming in 30 s"
+    sleep 0.5
+  done
   ended=$(q "SELECT count(*) FILTER (WHERE pg_terminate_backend(pid)) FROM pg_stat_replication WHERE application_name='pg-row-cdc'")
+  [ "$ended" = 1 ] || fail "walsender: $ended were told to end instead of one"
   noticed "walsender" "$n" 20 || fail "walsender: its end was not noticed ($ended told to end at $(date -u +%H:%M:%S) minus 20 s; walsenders now: $(q "SELECT coalesce(string_agg(pid || ' ' || coalesce(application_name, '-') || ' ' || coalesce(state, '-') || ' ' || coalesce(wait_event, '-') || ' started ' || backend_start::time(0), ', '), 'none') FROM pg_stat_activity WHERE backend_type = 'walsender'"))"
   recovered "walsender" 120
   # A transaction that has written to the table is open when the source goes down, besides
