@@ -1,4 +1,4 @@
-.PHONY: check sim build up smoke live verify verifier-check faults kafka-sink kafka-contract bench round-trips versions kafka-precheck down
+.PHONY: check sim build up smoke live verify verifier-check faults kafka-sink kafka-faults kafka-contract bench round-trips versions kafka-precheck down
 
 BIG_ROWS ?= 1000000
 ROUNDS ?= 12
@@ -65,6 +65,13 @@ faults: build
 # About 10 minutes. ONLY="setup one" runs some.
 kafka-sink:
 	sh scripts/kafka-sink.sh
+
+# Faults on the Kafka path (notes/v0.6-spec.md 3.10): the load runs while the pipeline is
+# killed, source and broker are restarted, the network is disturbed and a second pipeline
+# takes the sink; then one large transaction with the broker frozen. The verifier reads Kafka
+# afterwards. Ports 55461-55467, about 15 minutes. ONLY="crash two" runs some.
+kafka-faults:
+	sh scripts/kafka-faults.sh
 
 # The sink contract on Kafka (notes/kafka-contract-report.md): a throw-away broker on port
 # 55492, about 25 minutes. Builds experiments/kafka-contract, which is not in the workspace.

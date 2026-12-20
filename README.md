@@ -202,6 +202,7 @@ DB 없이 실행하는 고장 시뮬레이션은 `make sim SEEDS=5000`이다. �
 | `make round-trips` | 왕복 지연을 준 실행과 주지 않은 실행의 지연을 비교해 Sink 트랜잭션이 왕복 2회인지 본다 |
 | `make versions` | PostgreSQL 15–19 각각에서 `verifier-check`, 줄인 `verify`, `faults`를 실행한다. 버전 하나에 약 19분. `PG_VERSION=16 make verify`처럼 한 버전만 줄 수도 있다 |
 | `make kafka-sink` | Kafka Sink를 임시 소스와 브로커(포트 55439, 55449, 55497–55499)에서 확인한다: 브로커에서의 Sink 계약, 초기화와 시작 검사, 키와 파티션과 TRUNCATE와 스키마 버전, 네 중단 지점, 묶음 상한, 다른 파이프라인의 인수, 그리고 `verifier`가 Kafka를 읽어 하는 검사(`multi`, 파티션 1개와 3개에서의 `load`, 손상 검출 `damage`). 약 10분 |
+| `make kafka-faults` | Kafka 경로의 고장 주입(포트 55461–55467): 부하가 계속되는 동안 파이프라인 강제 종료, 원본과 브로커의 재시작, 네트워크 단절과 지연, 다른 파이프라인의 인수를 일으키고, 브로커를 멈춘 채 100만 행 트랜잭션을 넣는다. 끝에 `verifier`가 Kafka를 읽어 검사한다. 약 20분 |
 | `make kafka-contract` | (Phase 4의 실험) Sink 계약을 임시 Kafka 브로커에서 확인한다. 약 25분. 결과는 [notes/kafka-contract-report.md](notes/kafka-contract-report.md) |
 
 위 명령은 모두 전용 임시 컨테이너를 쓰며 실습 환경을 건드리지 않는다. 긴 실행 중에 장비가 절전에 들어가면 컨테이너 런타임이 멈출 수 있으므로 macOS에서는 `caffeinate -i make faults`처럼 실행한다. 실행 중에 컨테이너 런타임을 다시 시작하면 검사가 실패한다.

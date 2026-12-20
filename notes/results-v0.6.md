@@ -13,6 +13,7 @@ Phase 6의 각 Step에서 실행한 검증과 측정의 결과 줄을 원문 그
 | `da68972` | README의 테이블 종류 | 50608518074 | 통과 |
 | `0c8ba6e` | Step 3의 Kafka Sink | 50615670770 | 네 작업 통과(`rdkafka`의 첫 CI 빌드) |
 | `84825e9` | Step 4의 Sink 인터페이스 점검 | 50624666213 | 네 작업 통과 |
+| `8c4259c` | Step 5의 `verifier`가 Kafka에서 읽는다 | 50638756969 | 네 작업 통과 |
 
 ## Step 1: 선행 확인 (2026-12-20)
 
@@ -834,4 +835,167 @@ PASS  events from=0/1999530 upto=0/557E1A0 reference_transactions=10895 referenc
 PASS  journal transactions=12682 committed=10895 rolled_back=1787 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0
 PASS  schemas tables=188 versions=642 events=94114 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
 ALL PASS: crash servers down net
+```
+
+## Step 6: Kafka 경로의 고장 주입 (2026-12-21)
+
+PostgreSQL 17, Kafka 4.4.0, Toxiproxy 2.12.0.
+
+**`make kafka-faults`** (100만 행. 첫 전체 통과)
+
+```text
+PASS  crash: the pipeline died at four points and by a signal, and went on each time
+PASS  servers: walsender ended, source restarted with 2 transactions open, broker restarted (0 restarts of the pipeline) and killed (0); 2 restarts so far
+PASS  down: broker unreachable for 60 s, the pipeline stayed and went on afterwards (4 restarts meanwhile)
+PASS  net source: silent both ways, one way each, 300 ms late, 20 kB/s, reset; 10 restarts so far
+PASS  net sink: silent both ways, one way each, 300 ms late, 20 kB/s, reset; 13 restarts so far
+PASS  two: a second pipeline opened the sink of a pipeline that was frozen; when that one woke up it ended as superseded (exit code 1), and the second went on
+PASS  big: 1000000 rows in one transaction while the broker was frozen for 40 s; stored 71 s after the transaction, 2 restarts; peak RSS 86 MB while frozen, 87 MB in all
+PASS  load: 28 runs, 4 reconnects of its sessions, 0 transactions with unknown outcome; the pipeline restarted 16 times
+PASS  kafka topics=230 partitions=686 records=1117475 events=1116459 schemas=786 position=0/106EF258 uncommitted=22 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  state tables=228 source_rows=1094676 events=1116459 rebuilt_rows=1094676 missing=0 extra=0 different=0
+PASS  events from=0/1999530 upto=0/106EF258 reference_transactions=13202 reference_events=1116459 sink_transactions=13202 sink_events=1116459 missing=0 extra=0 different=0 misordered=0
+PASS  journal transactions=15430 committed=13201 rolled_back=2229 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0
+PASS  schemas tables=228 versions=786 events=1116459 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+ALL PASS: crash servers down net two big
+```
+
+같은 명령의 두 번째 실행:
+
+```text
+PASS  crash: the pipeline died at four points and by a signal, and went on each time
+PASS  servers: walsender ended, source restarted with 1 transactions open, broker restarted (0 restarts of the pipeline) and killed (0); 2 restarts so far
+PASS  down: broker unreachable for 60 s, the pipeline stayed and went on afterwards (3 restarts meanwhile)
+PASS  net source: silent both ways, one way each, 300 ms late, 20 kB/s, reset; 9 restarts so far
+PASS  net sink: silent both ways, one way each, 300 ms late, 20 kB/s, reset; 12 restarts so far
+PASS  two: a second pipeline opened the sink of a pipeline that was frozen; when that one woke up it ended as superseded (exit code 1), and the second went on
+PASS  big: 1000000 rows in one transaction while the broker was frozen for 40 s; stored 71 s after the transaction, 2 restarts; peak RSS 86 MB while frozen, 87 MB in all
+PASS  load: 25 runs, 4 reconnects of its sessions, 0 transactions with unknown outcome; the pipeline restarted 15 times
+PASS  kafka topics=206 partitions=614 records=1104921 events=1104007 schemas=698 position=0/FEF2868 uncommitted=394 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  state tables=204 source_rows=1084403 events=1104007 rebuilt_rows=1084403 missing=0 extra=0 different=0
+PASS  events from=0/1999530 upto=0/FEF2868 reference_transactions=11822 reference_events=1104007 sink_transactions=11822 sink_events=1104007 missing=0 extra=0 different=0 misordered=0
+PASS  journal transactions=13778 committed=11821 rolled_back=1957 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0
+PASS  schemas tables=204 versions=698 events=1104007 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+ALL PASS: crash servers down net two big
+```
+
+**`BIG_ROWS=100000 make kafka-faults`** 의 첫 실행(실패. `two`가 슬롯을 쥔 파이프라인 옆에서 두 번째 `cdc`를 그냥 시작했고, 그것은 시작 검사에서 끝나 Sink를 열지 않았다):
+
+```text
+PASS  crash: the pipeline died at four points and by a signal, and went on each time
+PASS  servers: walsender ended, source restarted with 2 transactions open, broker restarted (0 restarts of the pipeline) and killed (0); 2 restarts so far
+PASS  down: broker unreachable for 60 s, the pipeline stayed and went on afterwards (4 restarts meanwhile)
+PASS  net source: silent both ways, one way each, 300 ms late, 20 kB/s, reset; 10 restarts so far
+PASS  net sink: silent both ways, one way each, 300 ms late, 20 kB/s, reset; 13 restarts so far
+FAIL  two: the first pipeline is still running after 60 s
+```
+
+**`ONLY="two big" BIG_ROWS=100000 make kafka-faults`** (`two`를 고친 뒤. `big`은 브로커를 3초 뒤에 20초 멈추는 앞선 방식이다)
+
+```text
+PASS  two: a second pipeline opened the sink of a pipeline that was frozen; when that one woke up it ended as superseded (exit code 1), and the second went on
+PASS  big: 100000 rows in one transaction in 25 s, the broker frozen for 20 s of them; peak RSS 17 MB
+PASS  load: 1 runs, 0 reconnects of its sessions, 0 transactions with unknown outcome; the pipeline restarted 1 times
+PASS  kafka topics=14 partitions=38 records=103499 events=103469 schemas=28 position=0/2C85098 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  state tables=12 source_rows=102633 events=103469 rebuilt_rows=102633 missing=0 extra=0 different=0
+PASS  events from=0/1999530 upto=0/2C85098 reference_transactions=494 reference_events=103469 sink_transactions=494 sink_events=103469 missing=0 extra=0 different=0 misordered=0
+PASS  journal transactions=563 committed=493 rolled_back=70 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0
+PASS  schemas tables=12 versions=28 events=103469 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+ALL PASS: two big
+```
+
+**`make check`** (종료 코드 0), **`make sim`**
+
+```text
+dependency rules hold
+simulation: seeds 1..5001 run, 0 failed
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 2.38s
+```
+
+**`make kafka-sink`** (`verifier kafka`가 레코드를 흘려 읽게 한 뒤)
+
+```text
+PASS  contract: 10 scenarios on the broker: commit, what is not committed, a position that moved, one writer, a transaction open for too long, schema versions, partitions and TRUNCATE, a sink that was not set up, a record that is too large, two tables for one topic
+PASS  setup: two compacted topics and the first position record at the slot's position 0/19994F8; a second setup changes nothing; a sink that was not set up, a prefix with a dot and a broker that does not answer (5 s) are refused
+PASS  events: 46 events of three tables in topics of 3 partitions; no key and partition 0 for identity FULL; 30 keys in the partitions Kafka's Java client chooses; a changed key is one event under the old key; order within each partition; TRUNCATE once in every partition; a changed schema is version 2, once
+PASS  crash: the pipeline ended at each of the four points and the next run went on: 28 events are read, none twice; before the commit none of them was read, after it all; the 6 events of the commit that was interrupted are in the log twice for a consumer that does not ask for committed records; the verifier refuses to read while that transaction is open
+PASS  crash: kafka topics=4 partitions=8 records=28 events=28 schemas=2 position=0/19EEF30 uncommitted=7 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  batch: 40 waiting source transactions of 25 rows were 40 Kafka transactions with CDC_BATCH_ROWS=1 and 1 with the default of 1000; 4000 events are read, none twice; a limit of 0 is refused
+PASS  one: a pipeline whose sink another pipeline opened ended as superseded at its next commit, at its next idle advance, and at its restart before opening the sink; it did not start again and did not write the position record; the next pipeline went on and no event is read twice
+PASS  multi: 4 rows of 26 typed columns; a transaction over three kinds of identity in order (orders UPDATE, order_items UPDATE, order_items UPDATE, accounts UPDATE, accounts UPDATE, order_items DELETE, accounts DELETE); TRUNCATE of two published tables as two events, each in every partition
+PASS  multi: kafka topics=6 partitions=14 records=27 events=21 schemas=4 position=0/19A1398 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  multi: events from=0/199BE70 upto=0/19A1398 reference_transactions=5 reference_events=21 sink_transactions=5 sink_events=21 missing=0 extra=0 different=0 misordered=0
+PASS  multi: state tables=4 source_rows=2 events=21 rebuilt_rows=2 missing=0 extra=0 different=0; schemas tables=4 versions=4 events=21 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  load (1 partition(s)): load seed=1 run=1 sessions=6 transactions=1800 committed=1550 rolled_back=250 failed=25 unknown=0 reconnects=0 ddl=55 seconds=8.6
+PASS  load (1 partition(s)): kafka topics=18 partitions=18 records=186771 events=186771 schemas=71 position=0/4508920 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  load (1 partition(s)): state tables=16 source_rows=184261 events=186771 rebuilt_rows=184261 missing=0 extra=0 different=0
+PASS  load (1 partition(s)): events from=0/1999530 upto=0/4508920 reference_transactions=1424 reference_events=186771 sink_transactions=1424 sink_events=186771 missing=0 extra=0 different=0 misordered=0
+PASS  load (1 partition(s)): journal transactions=1674 committed=1424 rolled_back=250 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0
+PASS  load (1 partition(s)): 14 not delivered, 71 changed keys, 45 TRUNCATE, 16 tables; schemas tables=16 versions=71 events=186771 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  load (3 partition(s)): load seed=1 run=1 sessions=6 transactions=1800 committed=1557 rolled_back=243 failed=17 unknown=0 reconnects=0 ddl=55 seconds=8.9
+PASS  load (3 partition(s)): kafka topics=18 partitions=50 records=186960 events=186866 schemas=71 position=0/4510C20 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  load (3 partition(s)): state tables=16 source_rows=184332 events=186866 rebuilt_rows=184332 missing=0 extra=0 different=0
+PASS  load (3 partition(s)): events from=0/1999530 upto=0/4510C20 reference_transactions=1431 reference_events=186866 sink_transactions=1431 sink_events=186866 missing=0 extra=0 different=0 misordered=0
+PASS  load (3 partition(s)): journal transactions=1674 committed=1431 rolled_back=243 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0
+PASS  load (3 partition(s)): 14 not delivered, 69 changed keys, 47 TRUNCATE, 16 tables; schemas tables=16 versions=71 events=186866 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  undamaged: kafka topics=5 partitions=11 records=94 events=92 schemas=3 position=0/199CFD0 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  an event that is in its partition twice is reported: duplicated=1
+PASS  an event that is also in another partition is reported: misplaced=1 split=1, as read twice, and as out of order behind the later events of that partition
+PASS  an event of an earlier transaction after a later one is reported: misordered=2
+PASS  a record whose key is not the key of its event is reported: malformed=1
+PASS  a TRUNCATE that is not in every partition is reported: truncate_copies=1
+PASS  a copy with another content that was never committed is reported: changed=1 (and not as read twice)
+PASS  a transaction that is open is not read past: exit code 2 until the broker ended it
+PASS  a schema version that is recorded twice is reported: schema_twice=1
+PASS  an event beyond the position the sink recorded is reported: ahead=1
+PASS  a position that moved back is reported: position_back=1
+ALL PASS: contract setup events crash batch one multi load damage
+```
+
+**`make verifier-check`**
+
+```text
+PASS  undamaged events: state tables=4 source_rows=41 events=79 rebuilt_rows=41 missing=0 extra=0 different=0
+PASS  a changed value in the last event of a row is reported as different
+PASS  a removed DELETE is reported as an extra row
+PASS  a removed INSERT is reported as a missing row
+PASS  a removed UPDATE is reported as different
+PASS  a comparison that cannot be made ends with code 2, not with a verdict
+PASS  undamaged events: events from=0/19AB370 upto=0/1AC74E8 reference_transactions=201 reference_events=2380 sink_transactions=201 sink_events=2380 missing=0 extra=0 different=0 misordered=0
+PASS  a removed event is reported as missing
+PASS  a changed value is reported as different
+PASS  a number stored as a text of the same digits is reported as different
+PASS  an event that points to a schema version that is not recorded is reported
+PASS  an event without the key of its row is reported as different
+PASS  a value in the place of one that was not delivered is reported as different
+PASS  a removed TRUNCATE is reported as missing
+PASS  a TRUNCATE with another option is reported as different
+PASS  a changed value in the old row is reported as different
+PASS  two events that exchanged places are reported as different
+PASS  an event the server did not decode is reported as extra
+PASS  a transaction the server did not decode is reported as extra
+PASS  a transaction at another place in the order of commits is reported as misordered
+PASS  the reference slot is dropped after the comparison; without it there is no verdict
+PASS  undamaged state of the load: state tables=10 source_rows=2078 events=2459 rebuilt_rows=2078 missing=0 extra=0 different=0
+PASS  a removed TRUNCATE is reported as the rows that are still there
+PASS  a row whose value was not delivered and is in no earlier event is reported as different
+PASS  a made-up value in the last event of a row is reported as different
+PASS  undamaged schemas: schemas tables=10 versions=20 events=2459 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  events whose schema version is not recorded are reported
+PASS  a schema version equal to the one before it is reported as repeated
+PASS  version numbers with a gap are reported
+PASS  an event with a column its schema version does not have is reported as stray
+PASS  an event without a column of its schema version is reported as stray
+PASS  a newest schema version that is not what the catalog says is reported as stale
+PASS  a schema version that is not what the DDL of the journal made is reported
+PASS  without the journal that damage is not seen: the journal is what the check adds
+PASS  undamaged journal: journal transactions=224 committed=200 rolled_back=24 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0
+PASS  a committed transaction that is not in the sink is reported as missing
+PASS  a committed transaction that is in the sink twice is reported as duplicated
+PASS  an event of a transaction that was rolled back is reported
+PASS  an event of a statement whose savepoint was rolled back is reported
+PASS  a statement with fewer rows in the sink than it wrote is reported
+PASS  a transaction of the load that the journal does not know is reported as unrecorded
+PASS  cdc setup names a reference slot that was left; verifier reference stop drops it
+ALL PASS
 ```

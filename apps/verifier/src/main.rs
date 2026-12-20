@@ -35,6 +35,8 @@ verifier kafka
     partition is in the order of the source, that every event is in the partition of its key
     and nothing is committed beyond the sink's position; and store a copy in the database
     VERIFIER_SINK_URL names, for the comparisons above. That database must hold nothing else
+verifier kafka position
+    print the position the Kafka sink recorded last (position lsn=… generation=… owner=…)
 
   VERIFIER_SOURCE_URL  where the published tables are; a role that may read them and replicate (cdc_verifier)
   VERIFIER_SINK_URL    where the stored events are
@@ -60,6 +62,12 @@ fn sink() -> Result<Client> {
     connect("VERIFIER_SINK_URL", LAB_SINK)
 }
 
+/// The Kafka sink to read.
+fn kafka_url() -> Result<String> {
+    env::var("VERIFIER_KAFKA_URL")
+        .context("VERIFIER_KAFKA_URL is not set: kafka://<host:port>/<prefix>")
+}
+
 fn work() -> Result<Client> {
     let mut work = connect("VERIFIER_WORK_URL", LAB_WORK)?;
     // "does not exist, skipping" for everything a first run drops.
@@ -76,6 +84,7 @@ enum Command {
     Journal(Vec<PathBuf>),
     Schemas(Vec<PathBuf>),
     Kafka,
+    KafkaPosition,
 }
 
 fn parse(args: &[String]) -> Result<Command> {
@@ -83,6 +92,7 @@ fn parse(args: &[String]) -> Result<Command> {
     Ok(match words.as_slice() {
         ["state"] => Command::State,
         ["kafka"] => Command::Kafka,
+        ["kafka", "position"] => Command::KafkaPosition,
         ["schemas", files @ ..] => Command::Schemas(files.iter().map(PathBuf::from).collect()),
         ["reference", "start"] => Command::ReferenceStart,
         ["reference", "stop"] => Command::ReferenceStop,
@@ -136,10 +146,12 @@ fn run(command: Command) -> Result<bool> {
             print!("{outcome}");
             Ok(outcome.matches())
         }
+        Command::KafkaPosition => {
+            println!("{}", kafka::position_line(&kafka_url()?)?);
+            Ok(true)
+        }
         Command::Kafka => {
-            let url = env::var("VERIFIER_KAFKA_URL")
-                .context("VERIFIER_KAFKA_URL is not set: kafka://<host:port>/<prefix>")?;
-            let outcome = kafka::run(&url, &mut sink()?)?;
+            let outcome = kafka::run(&kafka_url()?, &mut sink()?)?;
             print!("{outcome}");
             Ok(outcome.matches())
         }
@@ -189,6 +201,7 @@ mod tests {
     fn commands() {
         assert_eq!(parsed("state").unwrap(), Command::State);
         assert_eq!(parsed("kafka").unwrap(), Command::Kafka);
+        assert_eq!(parsed("kafka position").unwrap(), Command::KafkaPosition);
         assert_eq!(parsed("schemas").unwrap(), Command::Schemas(vec![]));
         assert_eq!(
             parsed("schemas a").unwrap(),

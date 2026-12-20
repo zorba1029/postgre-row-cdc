@@ -41,6 +41,8 @@ use tracing::{debug, info};
 const SCHEME: &str = "kafka://";
 const SLOT: &str = "row_lab_slot";
 const EXAMPLES: usize = 5;
+/// Rows of the copy are sent to the database when they are this many bytes.
+const SEND: usize = 1 << 20;
 /// One question to the broker.
 const STEP: Duration = Duration::from_secs(10);
 /// A partition that gives nothing for this long is not going to.
@@ -219,11 +221,18 @@ fn record(message: &BorrowedMessage<'_>) -> Record {
     }
 }
 
-/// Every record of a topic up to `ends`, partition by partition in the order of each.
+/// Gives every record of a topic up to `ends` to `each`, as it arrives: the records of a
+/// partition in their order, those of several partitions mixed. Returns how many.
 ///
 /// A consumer of its own for each topic: the signal for the end of a partition names the
-/// partition only.
-fn read(sink: &Sink, committed: bool, topic: &str, ends: &[(i64, i64)]) -> Result<Vec<Record>> {
+/// partition only. Nothing is kept here, so a topic may hold more than memory does.
+fn read(
+    sink: &Sink,
+    committed: bool,
+    topic: &str,
+    ends: &[(i64, i64)],
+    mut each: impl FnMut(Record) -> Result<()>,
+) -> Result<usize> {
     let mut assignment = TopicPartitionList::new();
     let mut open = 0;
     for (partition, (low, end)) in (0i32..).zip(ends) {
@@ -232,7 +241,7 @@ fn read(sink: &Sink, committed: bool, topic: &str, ends: &[(i64, i64)]) -> Resul
             open += 1;
         }
     }
-    let mut records = vec![];
+    let mut records = 0;
     if open == 0 {
         return Ok(records);
     }
@@ -253,7 +262,8 @@ fn read(sink: &Sink, committed: bool, topic: &str, ends: &[(i64, i64)]) -> Resul
                 let partition = message.partition();
                 let end = ends[partition as usize].1;
                 if message.offset() < end {
-                    records.push(record(&message));
+                    records += 1;
+                    each(record(&message))?;
                 }
                 // The markers that end a transaction take offsets too, so the last record
                 // is seldom the last offset; the signal below ends the partition then.
@@ -267,7 +277,16 @@ fn read(sink: &Sink, committed: bool, topic: &str, ends: &[(i64, i64)]) -> Resul
             Some(Err(e)) => return Err(e).with_context(|| format!("reading {topic}")),
         }
     }
-    // Records of several partitions arrive mixed; within a partition they are in order.
+    Ok(records)
+}
+
+/// The records of a small topic, partition by partition in the order of each.
+fn read_all(sink: &Sink, topic: &str, ends: &[(i64, i64)]) -> Result<Vec<Record>> {
+    let mut records = vec![];
+    read(sink, true, topic, ends, |record| {
+        records.push(record);
+        Ok(())
+    })?;
     records.sort_by_key(|r| (r.partition, r.offset));
     Ok(records)
 }
@@ -579,32 +598,50 @@ fn schemas(records: &[Record], outcome: &mut Outcome) -> Result<String> {
 struct Copied {
     /// The events it holds so far, of every topic,
     stored: HashSet<(u64, u32)>,
-    /// and the rows of the topic that is being read.
+    /// and rows that are not sent to it yet.
     rows: String,
 }
 
-/// The committed records of one table's topic: checks them and adds their events to the
-/// copy. `position`: the sink's.
-fn table(
-    sink: &Sink,
-    (topic, partitions): (&str, i32),
-    records: &[Record],
+/// The committed records of one table's topic, as they are read.
+struct Table<'a> {
+    sink: &'a Sink,
+    topic: &'a str,
+    partitions: i32,
+    /// The sink's position.
     position: u64,
-    copied: &mut Copied,
-    outcome: &mut Outcome,
-) {
-    // Where each key was read, and in which partitions each TRUNCATE.
-    let mut homes: HashMap<&[u8], i32> = HashMap::new();
-    let mut truncates: BTreeMap<(u64, u32), Vec<i32>> = BTreeMap::new();
-    let mut seen: HashSet<(i32, u64, u32)> = HashSet::new();
-    let mut last: Option<(i32, u64, u32)> = None;
-    for record in records {
+    /// Where each key was read,
+    homes: HashMap<Vec<u8>, i32>,
+    /// in which partitions each TRUNCATE,
+    truncates: BTreeMap<(u64, u32), Vec<i32>>,
+    /// every event of every partition,
+    seen: HashSet<(i32, u64, u32)>,
+    /// and the event read last from each partition.
+    last: HashMap<i32, (u64, u32)>,
+}
+
+impl<'a> Table<'a> {
+    fn new(sink: &'a Sink, topic: &'a str, partitions: i32, position: u64) -> Self {
+        Self {
+            sink,
+            topic,
+            partitions,
+            position,
+            homes: HashMap::new(),
+            truncates: BTreeMap::new(),
+            seen: HashSet::new(),
+            last: HashMap::new(),
+        }
+    }
+
+    /// Checks one record and adds its event to the copy.
+    fn record(&mut self, record: &Record, copied: &mut Copied, outcome: &mut Outcome) {
+        let topic = self.topic;
         let place = format!("{topic} [{}] offset {}", record.partition, record.offset);
-        let event = match event(sink, &record.value) {
+        let event = match event(self.sink, &record.value) {
             Ok(event) => event,
             Err(e) => {
                 outcome.found("malformed", || format!("{place}: {e:#}"));
-                continue;
+                return;
             }
         };
         let id = (event.lsn, event.index);
@@ -637,26 +674,31 @@ fn table(
         }
 
         // Once in a partition, and in the order of the source.
-        if !seen.insert((record.partition, event.lsn, event.index)) {
+        if !self.seen.insert((record.partition, event.lsn, event.index)) {
             outcome.found("duplicated", || format!("{place}: {name} again"));
-            continue;
+            return;
         }
-        if let Some((partition, lsn_before, index_before)) = last {
-            if partition == record.partition && id < (lsn_before, index_before) {
+        if let Some((lsn_before, index_before)) = self.last.insert(record.partition, id) {
+            if id < (lsn_before, index_before) {
                 outcome.found("misordered", || {
                     format!("{place}: {name} after {}#{index_before}", lsn(lsn_before))
                 });
             }
         }
-        last = Some((record.partition, event.lsn, event.index));
 
         // In the partition its key names.
         if event.truncate {
-            truncates.entry(id).or_default().push(record.partition);
+            self.truncates.entry(id).or_default().push(record.partition);
         } else {
             let home = match record.key.as_deref() {
                 Some(key) => {
-                    let first = *homes.entry(key).or_insert(record.partition);
+                    let first = match self.homes.get(key) {
+                        Some(first) => *first,
+                        None => {
+                            self.homes.insert(key.to_vec(), record.partition);
+                            record.partition
+                        }
+                    };
                     if first != record.partition {
                         outcome.found("split", || {
                             format!(
@@ -665,7 +707,7 @@ fn table(
                             )
                         });
                     }
-                    partition_of(key, partitions)
+                    partition_of(key, self.partitions)
                 }
                 None => 0,
             };
@@ -676,9 +718,12 @@ fn table(
             }
         }
 
-        if event.lsn >= position {
+        if event.lsn >= self.position {
             outcome.found("ahead", || {
-                format!("{place}: {name} is beyond the position {}", lsn(position))
+                format!(
+                    "{place}: {name} is beyond the position {}",
+                    lsn(self.position)
+                )
             });
         }
         // One row for an event, whichever partition gave it first.
@@ -691,31 +736,42 @@ fn table(
             });
         }
     }
-    let everywhere: Vec<i32> = (0..partitions).collect();
-    for ((at, index), mut found) in truncates {
-        found.sort_unstable();
-        if found != everywhere {
-            outcome.found("truncate_copies", || {
-                format!(
-                    "{topic}: the TRUNCATE {}#{index} is in the partitions {found:?} of {partitions}",
-                    lsn(at)
-                )
-            });
+
+    /// After the last record: a TRUNCATE is in every partition.
+    fn finish(self, outcome: &mut Outcome) {
+        let (topic, partitions) = (self.topic, self.partitions);
+        let everywhere: Vec<i32> = (0..partitions).collect();
+        for ((at, index), mut found) in self.truncates {
+            found.sort_unstable();
+            if found != everywhere {
+                outcome.found("truncate_copies", || {
+                    format!(
+                        "{topic}: the TRUNCATE {}#{index} is in the partitions {found:?} of {partitions}",
+                        lsn(at)
+                    )
+                });
+            }
         }
     }
 }
 
 /// Everything in the log of a table's topic, committed or not: an event that is there
 /// more than once has the same content each time (S4).
-fn uncommitted(sink: &Sink, topic: &str, records: &[Record], outcome: &mut Outcome) {
-    let mut first: HashMap<(i32, u64, u32), u64> = HashMap::new();
-    for record in records {
+#[derive(Default)]
+struct Everything {
+    /// The content of the first copy of each event of each partition.
+    first: HashMap<(i32, u64, u32), u64>,
+}
+
+impl Everything {
+    fn record(&mut self, sink: &Sink, topic: &str, record: &Record, outcome: &mut Outcome) {
         let Ok(event) = event(sink, &record.value) else {
             // A record nobody can read is reported where it is committed.
-            continue;
+            return;
         };
         let content = content(record);
-        let before = *first
+        let before = *self
+            .first
             .entry((record.partition, event.lsn, event.index))
             .or_insert(content);
         if before != content {
@@ -730,6 +786,39 @@ fn uncommitted(sink: &Sink, topic: &str, records: &[Record], outcome: &mut Outco
             });
         }
     }
+}
+
+/// The sink's position as its newest position record gives it, in one line: for a script
+/// that waits for the pipeline. Reads the end of one topic only.
+pub fn position_line(url: &str) -> Result<String> {
+    /// Offsets before the end to start at; the markers of transactions take some of them.
+    const WINDOW: i64 = 200;
+    let sink = Sink::parse(url)?;
+    let topic = sink.checkpoint();
+    let (low, end) = consumer(&sink, true)?
+        .fetch_watermarks(&topic, 0, STEP)
+        .with_context(|| format!("asking for the end of {topic}"))?;
+    let mut newest = None;
+    for from in [low.max(end - WINDOW), low] {
+        read(&sink, true, &topic, &[(from, end)], |record| {
+            if record.key.as_deref() == Some(SLOT.as_bytes()) {
+                newest = Some(record.value);
+            }
+            Ok(())
+        })?;
+        if newest.is_some() || from == low {
+            break;
+        }
+    }
+    let value: Value = serde_json::from_slice(&newest.with_context(|| {
+        format!("{topic} holds no position record: the sink is not initialised")
+    })?)?;
+    Ok(format!(
+        "position lsn={} generation={} owner={}",
+        value["lsn"].as_str().context("position: lsn")?,
+        value["generation"],
+        value["owner"].as_str().context("position: owner")?
+    ))
 }
 
 pub fn run(url: &str, copy: &mut Client) -> Result<Outcome> {
@@ -775,12 +864,12 @@ pub fn run(url: &str, copy: &mut Client) -> Result<Outcome> {
 
     let started = Instant::now();
     let (at, checkpoint_row) = {
-        let records = read(&sink, true, &checkpoint, &limits[&checkpoint].0)?;
+        let records = read_all(&sink, &checkpoint, &limits[&checkpoint].0)?;
         position(&sink, &records, &mut outcome)?
     };
     outcome.position = lsn(at);
     let schema_rows = {
-        let records = read(&sink, true, &schema_topic, &limits[&schema_topic].0)?;
+        let records = read_all(&sink, &schema_topic, &limits[&schema_topic].0)?;
         schemas(&records, &mut outcome)?
     };
 
@@ -797,24 +886,26 @@ pub fn run(url: &str, copy: &mut Client) -> Result<Outcome> {
             continue;
         }
         let (readable, whole) = &limits[topic];
-        let records = read(&sink, true, topic, readable)?;
-        copied.rows.clear();
-        table(
-            &sink,
-            (topic, *partitions),
-            &records,
-            at,
-            &mut copied,
-            &mut outcome,
-        );
+        let mut table = Table::new(&sink, topic, *partitions, at);
         let mut writer = tx.copy_in("COPY public.row_events FROM STDIN")?;
+        let committed = read(&sink, true, topic, readable, |record| {
+            table.record(&record, &mut copied, &mut outcome);
+            if copied.rows.len() >= SEND {
+                writer.write_all(copied.rows.as_bytes())?;
+                copied.rows.clear();
+            }
+            Ok(())
+        })?;
         writer.write_all(copied.rows.as_bytes())?;
+        copied.rows.clear();
         writer.finish()?;
-        let committed = records.len();
-        drop(records);
-        let everything = read(&sink, false, topic, whole)?;
-        outcome.uncommitted += everything.len().saturating_sub(committed);
-        uncommitted(&sink, topic, &everything, &mut outcome);
+        table.finish(&mut outcome);
+        let mut everything = Everything::default();
+        let all = read(&sink, false, topic, whole, |record| {
+            everything.record(&sink, topic, &record, &mut outcome);
+            Ok(())
+        })?;
+        outcome.uncommitted += all.saturating_sub(committed);
     }
     tx.commit()?;
     store(copy, "row_schemas", &schema_rows)?;
