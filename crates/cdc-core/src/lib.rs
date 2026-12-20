@@ -1,9 +1,11 @@
 //! Types shared by every crate of the pipeline. Depends on the standard library only.
+mod claim;
 mod encode;
 mod error;
 mod port;
 mod schema;
 
+pub use claim::{superseded, Claim};
 pub use encode::{Encoded, Encoder};
 pub use error::Error;
 pub use port::{

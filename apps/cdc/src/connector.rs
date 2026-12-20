@@ -1,12 +1,54 @@
 //! Puts the PostgreSQL source and the PostgreSQL sink together. They are different
 //! databases: nothing is written to the source (notes/v0.4-spec.md).
 use anyhow::anyhow;
-use cdc_core::{Connector, Error, Lsn, Probe, StartState};
-use sink_postgres::{Claim, PgSink};
+use cdc_core::{Claim, Connector, Error, Lsn, Probe, StartState};
+use sink_postgres::PgSink;
 use source_postgres::PgSource;
 use std::sync::Arc;
 use tokio_postgres::Client;
 use tracing::{debug, info, warn};
+
+/// What the publication publishes and how many tables it has. Without the publication the
+/// stream would start and fail at the first change.
+pub async fn publication(source: &Client) -> Result<(String, i64), Error> {
+    match source_postgres::publication(source).await? {
+        Some(found) => Ok(found),
+        None => Err(Error::fatal(anyhow!(
+            "the publication {} does not exist on the source; run `cdc setup source`",
+            source_postgres::streaming::PUBLICATION
+        ))),
+    }
+}
+
+/// A publication without TRUNCATE, or without tables yet, is the operator's choice: it is
+/// said, not refused.
+pub fn say_publication(publication: Option<&(String, i64)>) {
+    if let Some((publishes, tables)) = publication {
+        info!(publication = %source_postgres::streaming::PUBLICATION, %publishes, tables,
+            "collecting what the publication publishes");
+    }
+}
+
+/// While the sink is away the pipeline cannot say where its checkpoint is, but the source
+/// can say what the wait costs it: the WAL after the position its slot has confirmed, which
+/// is the last checkpoint the pipeline reported.
+pub async fn report_kept(source: Option<&Client>) {
+    let Some(source) = source else { return };
+    let (Ok(Some(slot)), Ok(wal_end)) = (
+        source_postgres::slot_state(source).await,
+        source_postgres::wal_end(source).await,
+    ) else {
+        return;
+    };
+    if let Some(confirmed) = slot.confirmed {
+        warn!(
+            confirmed = %cdc_core::lsn(confirmed),
+            wal_end = %cdc_core::lsn(wal_end),
+            behind_bytes = wal_end.saturating_sub(confirmed),
+            "the sink cannot be reached; the source keeps the WAL after the slot's confirmed position"
+        );
+    }
+}
 
 pub struct PgConnector {
     source_url: String,
@@ -16,10 +58,7 @@ pub struct PgConnector {
     source: Option<Client>,
     /// SQL connection to the sink for the start check.
     sink: Option<Client>,
-    /// The name of this process in the sink, and whom it may take the sink from. Once it
-    /// has tried to open the sink, that is itself and the owner it found then; once it has
-    /// opened it, itself only. Any other owner is a pipeline that opened the sink later,
-    /// and this one must not take it back (S6).
+    /// The name of this process in the sink, and whom it may take the sink from (S6).
     claim: Claim,
     /// What the publication publishes and how many tables it has, as the start check saw it.
     publication: Option<(String, i64)>,
@@ -34,39 +73,8 @@ impl PgConnector {
             probe,
             source: None,
             sink: None,
-            claim: Claim { owner, from: None },
+            claim: Claim::new(owner),
             publication: None,
-        }
-    }
-
-    fn superseded(&self, now: &str) -> Error {
-        Error::fatal(anyhow!(
-            "superseded: another pipeline ({now}) opened this sink after this one ({}). \
-             Only one pipeline may write to a sink",
-            self.claim.owner
-        ))
-    }
-}
-
-impl PgConnector {
-    /// While the sink is away the pipeline cannot say where its checkpoint is, but the
-    /// source can say what the wait costs it: the WAL after the position its slot has
-    /// confirmed, which is the last checkpoint the pipeline reported.
-    async fn report_kept(&self) {
-        let Some(source) = &self.source else { return };
-        let (Ok(Some(slot)), Ok(wal_end)) = (
-            source_postgres::slot_state(source).await,
-            source_postgres::wal_end(source).await,
-        ) else {
-            return;
-        };
-        if let Some(confirmed) = slot.confirmed {
-            warn!(
-                confirmed = %cdc_core::lsn(confirmed),
-                wal_end = %cdc_core::lsn(wal_end),
-                behind_bytes = wal_end.saturating_sub(confirmed),
-                "the sink cannot be reached; the source keeps the WAL after the slot's confirmed position"
-            );
         }
     }
 }
@@ -84,7 +92,7 @@ impl Connector for PgConnector {
             match sink_postgres::connect(&self.sink_url).await {
                 Ok(sink) => self.sink = Some(sink),
                 Err(e) => {
-                    self.report_kept().await;
+                    report_kept(self.source.as_ref()).await;
                     return Err(e);
                 }
             }
@@ -99,21 +107,12 @@ impl Connector for PgConnector {
                 "source and sink are the same database ({id}); the sink must be a different one"
             )));
         }
-        // Without the publication the stream starts and fails at the first change.
-        let Some((publishes, tables)) = source_postgres::publication(source).await? else {
-            return Err(Error::fatal(anyhow!(
-                "the publication {} does not exist on the source; run `cdc setup source`",
-                source_postgres::streaming::PUBLICATION
-            )));
-        };
-        self.publication = Some((publishes, tables));
+        self.publication = Some(publication(source).await?);
         // A commit of a superseded sink fails by itself. This is for the pipeline that was
         // superseded while it had nothing to commit and is starting again for another reason.
         // `PgSink::connect` compares once more, in the statement that opens the sink.
-        if let (Some(from), Some(now)) = (&self.claim.from, sink_postgres::owner(sink).await?) {
-            if !from.contains(&now) {
-                return Err(self.superseded(&now));
-            }
+        if let Some(now) = sink_postgres::owner(sink).await? {
+            self.claim.check(&now)?;
         }
         // The sink first: what it recorded is then never newer than the WAL end read after it.
         let sink = sink_postgres::state(sink).await?;
@@ -131,20 +130,16 @@ impl Connector for PgConnector {
             return Err(Error::transient(anyhow!("`open` before `inspect`")));
         };
         let server_timeout = source_postgres::wal_sender_timeout(source).await?;
-        if self.claim.from.is_none() {
-            // Set before the sink is opened: the opening may succeed without this process
+        if self.claim.from().is_none() {
+            // Before the sink is opened: the opening may succeed without this process
             // learning it, and must then not be taken for another pipeline's.
             let found = sink_postgres::owner(sink).await?.unwrap_or_default();
-            self.claim.from = Some(vec![self.claim.owner.clone(), found]);
+            self.claim.attempting(&found);
         }
-        if let Some((publishes, tables)) = &self.publication {
-            // A publication without TRUNCATE, or without tables yet, is the operator's choice.
-            info!(publication = %source_postgres::streaming::PUBLICATION, %publishes, tables,
-                "collecting what the publication publishes");
-        }
+        say_publication(self.publication.as_ref());
         let sink = PgSink::connect(&self.sink_url, self.probe.clone(), &self.claim).await?;
         // From here on nobody else may have it. The sink is opened even if the source fails.
-        self.claim.from = Some(vec![self.claim.owner.clone()]);
+        self.claim.opened();
         let source =
             PgSource::connect(&self.source_url, start, self.probe.clone(), server_timeout).await?;
         Ok((source, sink))

@@ -3,7 +3,7 @@
 //! Strategy is one-for-all: the two actors share the changes in flight in the channel, so when
 //! one stops the other is stopped too and both start again from the sink's checkpoint.
 //! A transient error (lost connection) is retried with backoff; anything else ends the run.
-use crate::{receiver_actor, receiver_actor::PeerStopped, sink_actor};
+use crate::{receiver_actor, receiver_actor::PeerStopped, sink_actor, Settings};
 use anyhow::{anyhow, bail, ensure, Result};
 use cdc_core::{lsn, Connector, Durable, Lsn, Sink, SinkState, Source, StartState, SLOT};
 use std::{future::Future, pin::Pin, time::Duration};
@@ -197,6 +197,7 @@ async fn inspect_when_free<C: Connector>(
 async fn pipeline<S: Source, K: Sink>(
     source: S,
     sink: K,
+    settings: Settings,
     start: Lsn,
     until: Option<Lsn>,
     stop: &mut Stop<'_, impl Future<Output = ()>>,
@@ -208,7 +209,9 @@ async fn pipeline<S: Source, K: Sink>(
     });
     let (stop_tx, stop_rx) = watch::channel(false);
     // The actors' lines carry the span of this life (`stream{run=N}`).
-    let mut sink = tokio::spawn(sink_actor::run(sink, changes_rx, durable_tx).in_current_span());
+    let mut sink = tokio::spawn(
+        sink_actor::run(sink, settings.batch_rows, changes_rx, durable_tx).in_current_span(),
+    );
     let mut receiver = tokio::spawn(
         receiver_actor::run(source, changes_tx, durable_rx, stop_rx, start, until)
             .in_current_span(),
@@ -265,6 +268,7 @@ async fn pipeline<S: Source, K: Sink>(
 /// Reads where to start, checks that nothing was lost, opens both ends and runs them.
 async fn life<C: Connector>(
     connector: &mut C,
+    settings: Settings,
     once: bool,
     restart: bool,
     busy_since: &mut Option<Instant>,
@@ -297,7 +301,7 @@ async fn life<C: Connector>(
         None => info!(mode = %"streaming", start = %lsn(start), "consumer ready: public.orders"),
     }
     let (source, sink) = bounded("opening the source and the sink", connector.open(start)).await?;
-    pipeline(source, sink, start, until, stop).await
+    pipeline(source, sink, settings, start, until, stop).await
 }
 
 /// Runs the pipeline until `stop` completes or a fatal error occurs. With `once`, also ends
@@ -305,6 +309,7 @@ async fn life<C: Connector>(
 /// instead of a restart. `seed` spreads the backoff.
 pub async fn run<C: Connector>(
     connector: &mut C,
+    settings: Settings,
     once: bool,
     seed: u64,
     stop: impl Future<Output = ()>,
@@ -322,9 +327,16 @@ pub async fn run<C: Connector>(
         run += 1;
         let span = info_span!("stream", run);
         let started = Instant::now();
-        let result = life(connector, once, run > 1, &mut busy_since, &mut stop)
-            .instrument(span.clone())
-            .await;
+        let result = life(
+            connector,
+            settings,
+            once,
+            run > 1,
+            &mut busy_since,
+            &mut stop,
+        )
+        .instrument(span.clone())
+        .await;
         let error = match result {
             Ok(()) => {
                 span.in_scope(|| info!("consumer stopped"));

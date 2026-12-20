@@ -14,9 +14,8 @@ use tokio::{
 };
 use tracing::debug;
 
-/// A batch is committed at a source transaction boundary once it holds this many rows,
-const BATCH_ROWS: usize = 1000;
-/// or has been open this long, or the mailbox is empty.
+/// A batch is committed at a source transaction boundary once it holds as many rows as the
+/// settings say, or has been open this long, or the mailbox is empty.
 const BATCH_AGE: Duration = Duration::from_millis(50);
 
 /// How long one call of the sink may take. A sink that is connected but does not answer
@@ -50,8 +49,10 @@ struct SinkActor<K> {
     pending: Option<Lsn>,
     /// When the first row of the open batch arrived.
     since: Option<Instant>,
-    /// Rows written since the last commit.
+    /// Rows written since the last commit,
     rows: usize,
+    /// and how many of them close the batch at the next transaction boundary.
+    batch_rows: usize,
     /// Source transactions completed since the last commit.
     transactions: usize,
 }
@@ -154,7 +155,7 @@ impl<K: Sink> SinkActor<K> {
                 self.transactions += 1;
                 self.pending = Some(end_lsn);
                 let aged = self.since.is_some_and(|t| t.elapsed() >= BATCH_AGE);
-                if mailbox_empty || aged || self.rows >= BATCH_ROWS {
+                if mailbox_empty || aged || self.rows >= self.batch_rows {
                     self.close().await?;
                 }
             }
@@ -175,6 +176,7 @@ impl<K: Sink> SinkActor<K> {
 /// the next start.
 pub async fn run<K: Sink>(
     sink: K,
+    batch_rows: usize,
     mut mailbox: mpsc::Receiver<Change>,
     durable: watch::Sender<Durable>,
 ) -> Result<()> {
@@ -185,6 +187,7 @@ pub async fn run<K: Sink>(
         pending: None,
         since: None,
         rows: 0,
+        batch_rows,
         transactions: 0,
     };
 

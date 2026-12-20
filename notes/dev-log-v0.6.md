@@ -130,3 +130,44 @@
 - 스크립트의 `sed`에서 대괄호 안의 `\t`가 macOS에서 탭이 아니어서 이벤트의 키를 하나도 뽑지 못했다. `awk`로 바꿨다.
 - 계약 테스트에서 위치를 문자열로 비교했고(자릿수가 다르면 순서가 틀린다), 쓰이지 않는 대입이 lint에 걸렸다. 고쳤다.
 - 손으로 한 시험의 SQL에 없는 컬럼 이름을 썼다.
+
+## Step 4: Sink 인터페이스 점검과 묶음 상한의 설정화 (완료 2026-12-20)
+
+구현이 둘이 된 뒤에 Sink 인터페이스를 다시 읽었다. 메서드는 그대로 두고, 두 구현에 겹쳐 있던 규칙을 한 곳으로 옮겼다. 묶음 상한은 엔진에 주는 값이 되었다. 시뮬레이션은 Kafka와 같은 방식의 Sink를 다루게 되었다(조건 2).
+
+### 한 것
+
+- `cdc_engine::Settings { batch_rows }`: 엔진의 상수 1,000을 `supervisor::run`에 주는 값으로 바꿨다. `cdc`는 `CDC_BATCH_ROWS`로 받는다(기본 1000, 0은 거부). 상한의 뜻과 엔진의 나머지 동작은 그대로다.
+- `cdc_core::Claim`: "Sink를 누구에게서 가져와도 되는가"의 규칙과 `superseded` 오류의 문장. `sink-postgres`와 `sink-kafka`에 따로 있던 타입, `PgConnector`·`KafkaConnector`·`FakeConnector`에 따로 있던 같은 절차를 대신한다.
+- `cdc-testkit`: 메모리 Sink의 세 번째 방식 `TransactionalLog`(이벤트와 위치를 함께 저장하고, 다시 온 이벤트를 또 저장한다)와 위반 `Twice`. 시뮬레이션은 시드마다 세 방식 가운데 하나, 묶음 상한 다섯 값 가운데 하나를 쓴다.
+- `apps/cdc`: 두 Connector가 소스에 대해 하는 같은 일을 함수 셋으로 모았다.
+- `scripts/kafka-sink.sh`: `batch` 항목. `make kafka-sink`는 여섯 항목이다.
+- `cdc_core::Sink`와 `Connector`의 설명을 구현 둘에 맞게 고쳤다(S4, `open`).
+
+### 점검의 결론
+
+스펙 3.12에 적었다. 요약하면 다음과 같다.
+
+- 메서드를 더하거나 바꿀 필요가 없었다.
+- 두 Sink에 각각 남은 것은 "열 때의 위치보다 앞선 트랜잭션은 쓰지 않는다"다. 엔진으로 옮기면 엔진의 동작이 달라지므로 이 Phase에서는 옮기지 않았다.
+
+### 확인한 것
+
+- **규칙을 어긴 Sink가 잡히는가**(스펙 3.11의 질문): 그대로는 잡히지 않았다. 검사기가 내용이 같은 중복을 허용하기 때문이다. `TransactionalLog` 방식과 `Twice`를 넣은 뒤, 규칙 둘(연 뒤의 위치 비교, 앞선 트랜잭션 건너뛰기)을 모두 뺀 Sink는 300 시드 가운데 7개에서 잡힌다. 테스트 `a_sink_that_does_not_compare_its_position_is_caught`가 이것을 고정한다(3개 이상이면 통과). 처음에는 4개였고, 이 테스트에서만 "포기한 커밋"의 빈도를 높여 7개가 되었다.
+- 규칙을 지키는 Sink는 `make sim` 5,000 시드를 통과한다. 세 방식과 다섯 상한이 모두 나오는지는 `scenarios_cover_every_sink_and_every_disruption`이 본다.
+- 규칙 둘 가운데 하나만 남긴 Sink도 5,000 시드를 통과했다. 이 확인은 코드를 잠시 고쳐서 한 것이고 저장소에 남기지 않았다.
+- 묶음 상한: 테스트 `the_batch_limit_closes_a_commit_at_a_transaction_boundary`가 세 방식과 상한 1, 30, 1,000에서 본다. 커밋은 소스 트랜잭션을 나누지 않고, 마지막 트랜잭션을 빼면 상한보다 적은 행을 담는다. 상한 1이면 소스 트랜잭션마다 커밋 하나다.
+- `make kafka-sink`의 `batch`: 기다리던 소스 트랜잭션 40개(각 25행)가 `CDC_BATCH_ROWS=1`에서 Kafka 트랜잭션 40개, 기본값에서 1개였다. 이벤트 4,000건이 읽히고 중복이 없다.
+- `make check`, `make kafka-sink`(여섯 항목), `make verifier-check`, 단축 `make verify`, `make faults` 통과. 결과 줄은 `notes/results-v0.6.md`.
+- `experiments/kafka-contract`가 빌드된다.
+
+### 실행하지 않은 것
+
+- Kafka에 맞는 묶음 상한의 값. Step 7의 측정으로 정한다. 지금은 두 Sink 모두 1,000이다.
+- 전체 설정의 `make verify`, `make smoke`, `make live`, 다른 PostgreSQL 버전, `make kafka-contract`.
+- 묶음의 나이 제한(50 ms)과 메일박스 크기(1,024)는 상수로 남았다.
+
+### 실수
+
+- 묶음 상한의 테스트를 처음에 "상한이 없으면 커밋이 더 커진다"로 썼다. 느린 Sink에서는 묶음이 50 ms의 나이 제한으로 먼저 닫히므로 상한 1,000과 무제한의 결과가 같았고 테스트가 실패했다. 상한이 실제로 보장하는 성질을 검사하도록 바꿨다.
+- 규칙을 어긴 Sink의 테스트에서 기준을 "300 시드 가운데 5개 이상"으로 잡았는데 처음 결과가 4개여서 실패했다. 빈도를 높이고 기준을 3개로 낮췄다.

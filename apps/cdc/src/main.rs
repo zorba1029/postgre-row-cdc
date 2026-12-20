@@ -4,7 +4,7 @@ mod tap;
 
 use anyhow::{bail, ensure, Context, Result};
 use cdc_core::{NoProbe, Point, Probe, SLOT};
-use cdc_engine::supervisor;
+use cdc_engine::{supervisor, Settings};
 use cdc_telemetry as logging;
 use postgres::{config::Host, Client, NoTls};
 use std::sync::Arc;
@@ -27,6 +27,9 @@ cdc [--once] [--crash-at before-sink|mid-sink|after-sink|after-feedback]
                         and nothing else (`setup source` creates cdc_replicator)
   CDC_SINK_URL          the database events and the checkpoint are stored in, or a Kafka
                         sink: kafka://<host:port>[,<host:port>...]/<prefix>
+  CDC_BATCH_ROWS        rows after which the pipeline commits at the end of the source
+                        transaction it is in (default 1000); it also commits when nothing
+                        is waiting, so this matters only while the source is faster
   CDC_KAFKA_PARTITIONS, CDC_KAFKA_REPLICATION
                         a Kafka sink: of the topics it creates for tables (default 1, 1)
   CDC_KAFKA_TXN_TIMEOUT_MS
@@ -115,6 +118,16 @@ impl Probe for CrashProbe {
     }
 }
 
+/// What the environment says about the pipeline itself, whatever the sink is.
+fn settings() -> Result<Settings> {
+    let mut settings = Settings::default();
+    if let Some(rows) = kafka::var::<usize>("CDC_BATCH_ROWS")? {
+        ensure!(rows > 0, "CDC_BATCH_ROWS must be at least 1");
+        settings.batch_rows = rows;
+    }
+    Ok(settings)
+}
+
 fn stream(once: bool, crash_at: Option<Point>) -> Result<()> {
     let seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -125,6 +138,7 @@ fn stream(once: bool, crash_at: Option<Point>) -> Result<()> {
         None => Arc::new(NoProbe),
     };
     let (source, sink) = (source_url(), sink_url());
+    let settings = settings()?;
     // One name per process: start time and process id.
     let owner = format!("{seed:x}-{}", std::process::id());
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -135,6 +149,7 @@ fn stream(once: bool, crash_at: Option<Point>) -> Result<()> {
             kafka::KafkaConnector::new(source, kafka::config(&sink)?, probe, owner)?;
         return runtime.block_on(supervisor::run(
             &mut connector,
+            settings,
             once,
             seed,
             stop_requested(),
@@ -144,6 +159,7 @@ fn stream(once: bool, crash_at: Option<Point>) -> Result<()> {
     let mut connector = connector::PgConnector::new(source, sink, probe, owner);
     runtime.block_on(supervisor::run(
         &mut connector,
+        settings,
         once,
         seed,
         stop_requested(),

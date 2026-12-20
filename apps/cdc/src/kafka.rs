@@ -1,15 +1,16 @@
 //! The PostgreSQL source with the Kafka sink (notes/v0.6-spec.md): the connector of the
 //! pipeline, and what `setup sink` and `inspect` do when the sink is Kafka.
+use crate::connector::{publication, report_kept, say_publication};
 use anyhow::{anyhow, ensure, Context, Result};
-use cdc_core::{lsn, Connector, Error, Lsn, Probe, SinkState, SourceId, StartState};
+use cdc_core::{Claim, Connector, Error, Lsn, Probe, SinkState, SourceId, StartState};
 use cdc_json::{JsonEncoder, Options};
-use sink_kafka::{Claim, Config, KafkaSink};
+use sink_kafka::{Config, KafkaSink};
 use source_postgres::PgSource;
 use std::{env, str::FromStr, sync::Arc};
 use tokio_postgres::Client;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
-fn var<T: FromStr>(name: &str) -> Result<Option<T>> {
+pub fn var<T: FromStr>(name: &str) -> Result<Option<T>> {
     match env::var(name) {
         Ok(text) => match text.parse() {
             Ok(value) => Ok(Some(value)),
@@ -92,31 +93,10 @@ impl KafkaConnector {
             encoder: encoder()?,
             probe,
             source: None,
-            claim: Claim { owner, from: None },
+            claim: Claim::new(owner),
             seen: String::new(),
             publication: None,
         })
-    }
-
-    /// While the sink is away the pipeline cannot say where its position is, but the
-    /// source can say what the wait costs it: the WAL after the position its slot has
-    /// confirmed, which is the last position the pipeline reported.
-    async fn report_kept(&self) {
-        let Some(source) = &self.source else { return };
-        let (Ok(Some(slot)), Ok(wal_end)) = (
-            source_postgres::slot_state(source).await,
-            source_postgres::wal_end(source).await,
-        ) else {
-            return;
-        };
-        if let Some(confirmed) = slot.confirmed {
-            warn!(
-                confirmed = %lsn(confirmed),
-                wal_end = %lsn(wal_end),
-                behind_bytes = wal_end.saturating_sub(confirmed),
-                "the sink cannot be reached; the source keeps the WAL after the slot's confirmed position"
-            );
-        }
     }
 }
 
@@ -134,37 +114,21 @@ impl Connector for KafkaConnector {
             Ok(found) => found,
             Err(e) => {
                 if e.is_transient() {
-                    self.report_kept().await;
+                    report_kept(self.source.as_ref()).await;
                 }
                 return Err(e);
             }
         };
         let source = self.source.as_ref().expect("set above");
         let (id, timeline) = source_postgres::identity(source).await?;
-        // Without the publication the stream starts and fails at the first change.
-        let Some((publishes, tables)) = source_postgres::publication(source).await? else {
-            return Err(Error::fatal(anyhow!(
-                "the publication {} does not exist on the source; run `cdc setup source`",
-                source_postgres::streaming::PUBLICATION
-            )));
-        };
-        self.publication = Some((publishes, tables));
+        self.publication = Some(publication(source).await?);
         let sink = match &found {
             None => SinkState::Uninitialised,
             Some(record) => {
                 // A commit of a superseded sink fails by itself. This is for the pipeline
                 // that is starting again for another reason, before it opens a producer
                 // and by that turns the newer pipeline's down.
-                if let Some(from) = &self.claim.from {
-                    if !from.contains(&record.owner) {
-                        return Err(Error::fatal(anyhow!(
-                            "superseded: another pipeline ({}) opened this sink after this one \
-                             ({}). Only one pipeline may write to a sink",
-                            record.owner,
-                            self.claim.owner
-                        )));
-                    }
-                }
+                self.claim.check(&record.owner)?;
                 self.seen = record.owner.clone();
                 record.state().map_err(Error::fatal)?
             }
@@ -183,16 +147,10 @@ impl Connector for KafkaConnector {
             return Err(Error::transient(anyhow!("`open` before `inspect`")));
         };
         let server_timeout = source_postgres::wal_sender_timeout(source).await?;
-        if self.claim.from.is_none() {
-            // Set before the sink is opened: the opening may succeed without this process
-            // learning it, and must then not be taken for another pipeline's.
-            self.claim.from = Some(vec![self.claim.owner.clone(), self.seen.clone()]);
-        }
-        if let Some((publishes, tables)) = &self.publication {
-            // A publication without TRUNCATE, or without tables yet, is the operator's choice.
-            info!(publication = %source_postgres::streaming::PUBLICATION, %publishes, tables,
-                "collecting what the publication publishes");
-        }
+        // Before the sink is opened: the opening may succeed without this process learning
+        // it, and must then not be taken for another pipeline's.
+        self.claim.attempting(&self.seen);
+        say_publication(self.publication.as_ref());
         let sink = KafkaSink::open(
             self.config.clone(),
             Box::new(self.encoder),
@@ -202,7 +160,7 @@ impl Connector for KafkaConnector {
         )
         .await?;
         // From here on nobody else may have it. The sink is opened even if the source fails.
-        self.claim.from = Some(vec![self.claim.owner.clone()]);
+        self.claim.opened();
         let source =
             PgSource::connect(&self.source_url, start, self.probe.clone(), server_timeout).await?;
         Ok((source, sink))

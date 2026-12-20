@@ -9,7 +9,7 @@ use std::{
 };
 use tokio::sync::Notify;
 
-/// The two kinds of sink the pipeline must be correct with.
+/// The kinds of sink the pipeline must be correct with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SinkMode {
     /// Events and position are stored in one transaction and a repeated key is ignored,
@@ -19,6 +19,27 @@ pub enum SinkMode {
     /// part of what was written may have been kept. The position is recorded after the
     /// events, in a step of its own that can fail or be cut off by a crash.
     Append,
+    /// Events and position are stored in one transaction, as in `Transactional`, but
+    /// nothing recognises a repeated key: an event that is written again is stored again,
+    /// like the Kafka sink. Such a sink has to leave out by itself what is stored already.
+    /// When it opens it compares its position with the one the pipeline starts from, and
+    /// it writes no event of a transaction that ended before its position
+    /// (`cdc_core::Connector::open`).
+    TransactionalLog,
+}
+
+impl SinkMode {
+    pub const ALL: [Self; 3] = [Self::Transactional, Self::Append, Self::TransactionalLog];
+
+    /// Events and position are stored in one transaction: what was not committed is gone.
+    pub fn atomic(self) -> bool {
+        self != Self::Append
+    }
+
+    /// The store ignores an event whose key it holds already.
+    pub fn drops_repeats(self) -> bool {
+        self == Self::Transactional
+    }
 }
 
 /// How often each fault happens: once in `n` calls on average, never when 0.
@@ -188,6 +209,9 @@ pub struct Schema {
 pub struct State {
     pub script: Script,
     pub mode: SinkMode,
+    /// A sink that does not do what `SinkMode::TransactionalLog` asks of it when it opens.
+    /// Only to show that the checker notices (tests/simulation.rs).
+    pub careless: bool,
     pub rng: Rng,
     pub faults: Faults,
     /// The source the process is connected to, and its timeline.
@@ -304,7 +328,7 @@ impl State {
         self.schemas.extend(schemas);
         for (event, version) in events {
             let new = self.keys.insert((event.position, event.index));
-            if new || self.mode == SinkMode::Append {
+            if new || !self.mode.drops_repeats() {
                 self.store.push(event);
                 self.versions.push(version);
             }
@@ -441,6 +465,7 @@ impl World {
             Arc::new(Mutex::new(State {
                 script,
                 mode,
+                careless: false,
                 rng: Rng::new(seed),
                 faults: Faults::default(),
                 source: source.clone(),
@@ -484,6 +509,11 @@ impl World {
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// See `State::careless`.
+    pub fn set_careless(&self) {
+        self.state().careless = true;
     }
 
     pub fn set_faults(&self, faults: Faults) {

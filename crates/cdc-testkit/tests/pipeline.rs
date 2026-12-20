@@ -1,5 +1,5 @@
 //! The real pipeline (`cdc-engine`) against the in-memory source and sink.
-use cdc_engine::supervisor;
+use cdc_engine::{supervisor, Settings};
 use cdc_testkit::{
     check, FakeConnector, Faults, Record, Script, Shape, SinkMode, Violation, World,
 };
@@ -7,7 +7,7 @@ use std::time::Duration;
 
 /// The mailbox (1,024) plus the change each actor holds in its hands.
 const LIMIT: usize = 1026;
-const MODES: [SinkMode; 2] = [SinkMode::Transactional, SinkMode::Append];
+const MODES: [SinkMode; 3] = SinkMode::ALL;
 
 fn world(seed: u64, mode: SinkMode) -> World {
     World::new(Script::generate(seed, Shape::default()), mode, seed)
@@ -16,13 +16,17 @@ fn world(seed: u64, mode: SinkMode) -> World {
 /// Runs until the server knows that everything is stored, then asks for a stop.
 /// Virtual time: an hour passes in an instant when nothing else is left to do.
 async fn run_until_caught_up(world: &World, seed: u64) -> Vec<Violation> {
+    run_with(world, Settings::default(), seed).await
+}
+
+async fn run_with(world: &World, settings: Settings, seed: u64) -> Vec<Violation> {
     let caught_up = async {
         while !world.caught_up() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     };
     let mut connector = FakeConnector::new(world.clone());
-    let run = supervisor::run(&mut connector, false, seed, caught_up);
+    let run = supervisor::run(&mut connector, settings, false, seed, caught_up);
     match tokio::time::timeout(Duration::from_secs(3600), run).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => panic!("seed {seed}: pipeline failed: {e:#}"),
@@ -37,9 +41,15 @@ async fn stores_the_script_in_one_pass() {
         for seed in 1..=10 {
             let world = world(seed, mode);
             let mut connector = FakeConnector::new(world.clone());
-            supervisor::run(&mut connector, true, seed, std::future::pending())
-                .await
-                .unwrap();
+            supervisor::run(
+                &mut connector,
+                Settings::default(),
+                true,
+                seed,
+                std::future::pending(),
+            )
+            .await
+            .unwrap();
             assert_eq!(check(&world, LIMIT), vec![], "{mode:?} seed {seed}");
             // Nothing was received twice.
             let state = world.state();
@@ -95,6 +105,67 @@ async fn a_slow_sink_is_not_taken_for_a_dead_source() {
             .filter(|r| matches!(r, Record::Opened { .. }))
             .count();
         assert_eq!(opened, 1, "{mode:?}: the pipeline started again");
+    }
+}
+
+/// The batch limit is a setting. A commit of the sink holds whole source transactions, and
+/// it is closed by the first one that brings it to the limit, if nothing closed it before.
+#[tokio::test(start_paused = true)]
+async fn the_batch_limit_closes_a_commit_at_a_transaction_boundary() {
+    for mode in MODES {
+        let seed = 3;
+        let script = Script::generate(seed, Shape::default());
+        let transactions: Vec<usize> = script
+            .transactions
+            .iter()
+            .map(|t| t.events())
+            .filter(|events| *events > 0)
+            .collect();
+        let mut counts = vec![];
+        for batch_rows in [1, 30, 1000] {
+            let world = world(seed, mode);
+            // A sink that is slower than the source, so that there is something to batch.
+            world.set_faults(Faults {
+                sink_stalls: 50,
+                ..Faults::default()
+            });
+            let found = run_with(&world, Settings { batch_rows }, seed).await;
+            assert_eq!(found, vec![], "{mode:?} {batch_rows}");
+            // The events of each commit that stored any, in order.
+            let state = world.state();
+            let commits: Vec<usize> = state
+                .record
+                .iter()
+                .filter_map(|r| match r {
+                    Record::Committed { events, .. } if *events > 0 => Some(*events),
+                    _ => None,
+                })
+                .collect();
+            let mut next = transactions.iter();
+            for events in &commits {
+                let (mut held, mut before) = (0, 0);
+                while held < *events {
+                    before = held;
+                    held += next.next().expect("a commit of more than the script holds");
+                }
+                assert_eq!(
+                    held, *events,
+                    "{mode:?} {batch_rows}: a transaction was split"
+                );
+                assert!(
+                    before < batch_rows,
+                    "{mode:?} {batch_rows}: a commit of {events} events went on after {before}"
+                );
+            }
+            assert_eq!(next.next(), None, "{mode:?} {batch_rows}");
+            counts.push(commits.len());
+        }
+        // A limit of one row: every source transaction is a commit of its own.
+        assert_eq!(counts[0], transactions.len(), "{mode:?}");
+        assert!(
+            counts[0] > counts[1] && counts[1] > counts[2],
+            "{mode:?} {counts:?}"
+        );
     }
 }
 

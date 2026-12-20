@@ -18,6 +18,10 @@ pub enum Violation {
     OutOfOrder { key: Key, after: Key },
     /// I4 identifiable duplicates: two stored events share a key and differ.
     Conflict { key: Key },
+    /// Stored once: a store that keeps a repeated event holds one twice, although events and
+    /// position are stored together (`SinkMode::TransactionalLog`). A reader of that store
+    /// gets the event twice and nothing told it to expect that.
+    Twice { key: Key },
     /// I5 safe position: a position was reported before the sink had made it durable.
     ReportAhead { reported: Lsn, durable: Lsn },
     /// I6 bounded resources: more rows were held between source and sink than allowed.
@@ -76,6 +80,8 @@ pub fn check(world: &World, limit: usize) -> Vec<Violation> {
         if let Some(&earlier) = first.get(&key) {
             if state.store[earlier] != *event {
                 violations.push(Violation::Conflict { key });
+            } else if state.mode == SinkMode::TransactionalLog {
+                violations.push(Violation::Twice { key });
             }
             continue;
         }
@@ -124,7 +130,7 @@ pub fn check(world: &World, limit: usize) -> Vec<Violation> {
     // versions are exactly those the stored events make in the script's order, with the
     // same numbers. A log may hold a transaction twice, with an older definition after a
     // newer one, which is a version of its own by the rule.
-    if state.mode == SinkMode::Transactional {
+    if state.mode.atomic() {
         let stored: Vec<RowEvent> = expected
             .iter()
             .filter(|e| first.contains_key(&(e.position, e.index)))
@@ -213,9 +219,21 @@ mod tests {
 
     #[test]
     fn a_correct_run_passes() {
-        for mode in [SinkMode::Transactional, SinkMode::Append] {
+        for mode in SinkMode::ALL {
             assert_eq!(kinds(&correct(mode)), vec![]);
         }
+    }
+
+    #[test]
+    fn detects_an_event_stored_twice_where_nothing_drops_it() {
+        let world = correct(SinkMode::TransactionalLog);
+        let again = {
+            let state = world.state();
+            (state.store[7].clone(), state.versions[7])
+        };
+        let key = (again.0.position, again.0.index);
+        world.state().keep([again], []);
+        assert_eq!(kinds(&world), vec![Violation::Twice { key }]);
     }
 
     #[test]

@@ -156,7 +156,7 @@ async fn run(config: Arc<Config>, shape: Shape, once: bool) -> Result<i32> {
         }
     };
     let started = Instant::now();
-    let result = supervisor::run(&mut connector, once, 1, stop).await;
+    let result = supervisor::run(&mut connector, cdc_engine::Settings::default(), once, 1, stop).await;
     let elapsed = started.elapsed();
     let mut commits = stats.commit_micros.lock().unwrap().clone();
     commits.sort_unstable();

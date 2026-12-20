@@ -65,6 +65,12 @@ pub trait Source: Send + 'static {
 /// Where events are stored. The pipeline decides when to commit; how many events travel
 /// together inside one commit is the implementation's business.
 ///
+/// Two implementations stand behind this wording (notes/v0.6-spec.md 3.12): a database that
+/// stores events and position in one transaction and ignores a repeated key, and Kafka,
+/// which stores both in one transaction and keeps whatever is written. Neither needed
+/// another method. What they share beyond the methods is in this crate: who may open a
+/// sink ([`crate::Claim`]) and how schema versions are numbered ([`crate::Versions`]).
+///
 /// The contract (notes/v0.4-spec.md 3.2), written for a sink that cannot store events and
 /// position in one transaction:
 ///
@@ -76,7 +82,9 @@ pub trait Source: Send + 'static {
 /// - S3. The stored position is recorded only after every event at or before it is stored,
 ///   and it never moves back.
 /// - S4. An event that arrives again with the same key `(commit_lsn, index)` either changes
-///   nothing or can be recognised by a consumer through that key.
+///   nothing or can be recognised by a consumer through that key. A sink that stores events
+///   and position together and cannot ignore a repeated key leaves out by itself what it
+///   has stored: see [`Connector::open`].
 /// - S5. Before a run the sink's state can be read: [`SinkState`], through
 ///   [`Connector::inspect`].
 /// - S6. One writer. [`Connector::open`] makes the sink it returns the only one that may
@@ -189,13 +197,17 @@ pub trait Connector {
     /// The pipeline gives up an `open` that takes too long, and an answer can be lost: the
     /// sink may have been opened without the connector learning it. The connector must
     /// recognise that opening as its own the next time, for example by a name it chose
-    /// before the call, and must not take it for another pipeline's.
+    /// before the call, and must not take it for another pipeline's. [`crate::Claim`] is
+    /// this rule and the one before.
     ///
     /// `start` comes from an `inspect` made while another writer could still move the
     /// sink's position: an older pipeline, or a commit this pipeline stopped waiting for
     /// (S2). A sink that drops repeated events by their key does not care. Any other sink
     /// compares its position with `start` once it is the only writer, and fails transiently
-    /// when it moved; the next run then starts from the position that is true.
+    /// when it moved; the next run then starts from the position that is true. It also
+    /// writes no event of a transaction that ended at or before the position it opened
+    /// with. Either of the two keeps an event from being stored twice; a sink that does
+    /// neither stores one twice, which the simulation shows (`cdc-testkit`).
     fn open(
         &mut self,
         start: Lsn,

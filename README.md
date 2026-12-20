@@ -21,6 +21,8 @@ Rust stable과 Docker Compose v2가 필요하다. 같은 프로젝트 폴더에�
 실습 환경은 서버 둘이다: 원본 127.0.0.1:55432(`row_lab`), Sink 127.0.0.1:55436(`row_sink`).
 접속 대상은 환경 변수(`CDC_SOURCE_URL`, `CDC_SINK_URL`, `CDC_SOURCE_ADMIN_URL`)로 바꾼다. 주지 않으면 실습 환경을 쓴다.
 
+`CDC_BATCH_ROWS`(기본 1000)는 묶음 상한이다: 지난 커밋 뒤에 받은 행이 이 수에 이르면 받고 있는 소스 트랜잭션의 끝에서 Sink에 커밋한다.
+
 `CDC_SINK_URL=kafka://<호스트:포트>/<접두어>`를 주면 Kafka에 쓴다(v0.6, 개발 중). `cdc setup sink`가 `<접두어>.checkpoint`와 `<접두어>.schemas` 토픽을 만들고, 이벤트는 테이블마다 `<접두어>.<스키마>.<테이블>` 토픽에 행의 식별자를 키로 하여 쓴다. 토픽을 읽는 쪽은 `isolation.level=read_committed`를 써야 한다. `verifier`는 아직 Kafka를 읽지 않는다. 설계는 [notes/v0.6-spec.md](notes/v0.6-spec.md)에 있다.
 
 ### 터미널 1 · 준비와 변경 감시
@@ -199,7 +201,7 @@ DB 없이 실행하는 고장 시뮬레이션은 `make sim SEEDS=5000`이다. �
 | `make bench` | 릴리스 빌드로 지연, 유휴 비용, 적재 처리량을 측정한다. `RTT_MS=20`은 엔진과 각 서버 사이에 왕복 지연을 준다. 결과는 [notes/measurement.md](notes/measurement.md) |
 | `make round-trips` | 왕복 지연을 준 실행과 주지 않은 실행의 지연을 비교해 Sink 트랜잭션이 왕복 2회인지 본다 |
 | `make versions` | PostgreSQL 15–19 각각에서 `verifier-check`, 줄인 `verify`, `faults`를 실행한다. 버전 하나에 약 19분. `PG_VERSION=16 make verify`처럼 한 버전만 줄 수도 있다 |
-| `make kafka-sink` | Kafka Sink를 임시 소스와 브로커(포트 55439, 55449, 55497–55499)에서 확인한다: 브로커에서의 Sink 계약, 초기화와 시작 검사, 키와 파티션과 TRUNCATE와 스키마 버전, 네 중단 지점, 다른 파이프라인의 인수. 약 5분 |
+| `make kafka-sink` | Kafka Sink를 임시 소스와 브로커(포트 55439, 55449, 55497–55499)에서 확인한다: 브로커에서의 Sink 계약, 초기화와 시작 검사, 키와 파티션과 TRUNCATE와 스키마 버전, 네 중단 지점, 묶음 상한, 다른 파이프라인의 인수. 약 6분 |
 | `make kafka-contract` | (Phase 4의 실험) Sink 계약을 임시 Kafka 브로커에서 확인한다. 약 25분. 결과는 [notes/kafka-contract-report.md](notes/kafka-contract-report.md) |
 
 위 명령은 모두 전용 임시 컨테이너를 쓰며 실습 환경을 건드리지 않는다. 긴 실행 중에 장비가 절전에 들어가면 컨테이너 런타임이 멈출 수 있으므로 macOS에서는 `caffeinate -i make faults`처럼 실행한다. 실행 중에 컨테이너 런타임을 다시 시작하면 검사가 실패한다.

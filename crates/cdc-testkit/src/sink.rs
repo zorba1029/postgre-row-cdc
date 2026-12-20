@@ -1,6 +1,6 @@
-//! A sink in memory, in the two modes of [`SinkMode`].
+//! A sink in memory, in the modes of [`SinkMode`].
 use crate::{world::front, Record, Schema, SinkMode, World};
-use cdc_core::{Error, Lsn, Relation, RowEvent, Sink};
+use cdc_core::{lsn, Claim, Error, Lsn, Relation, RowEvent, Sink};
 use std::{collections::HashMap, sync::Arc};
 
 /// The newest version of each table's schema, and the rule that numbers the next one
@@ -61,22 +61,28 @@ pub struct MemorySink {
 }
 
 impl MemorySink {
-    /// Opening a sink makes every sink opened before it unable to commit. `from`: the
-    /// holders the sink may be taken from, `None` for anyone. If it has another holder, a
-    /// different pipeline opened it after this one, which was superseded and must not take
-    /// the sink back.
-    pub(crate) fn open(world: World, from: Option<&[u64]>) -> Result<Self, Error> {
+    /// Opening a sink makes every sink opened before it unable to commit. If the sink has a
+    /// holder the claim does not allow, a different pipeline opened it after this one,
+    /// which was superseded and must not take the sink back.
+    ///
+    /// `start`: where the pipeline is about to start. A sink that cannot drop a repeated
+    /// event compares it with its position, now that nothing else can move it.
+    pub(crate) fn open(world: World, claim: &Claim, start: Lsn) -> Result<Self, Error> {
         let (generation, stored, floor) = {
             let mut state = world.state();
-            if from.is_some_and(|from| !from.contains(&state.holder)) {
-                return Err(Error::fatal(
-                    "memory sink: superseded: another sink was opened after the one of this pipeline",
-                ));
-            }
+            claim.check(&state.holder.to_string())?;
             // Read after the generation was raised: nothing of an earlier sink is stored
             // after that.
             let generation = state.sink_opened();
-            (generation, Numbering::of(&state.schemas), state.checkpoint)
+            let position = state.checkpoint;
+            if state.mode == SinkMode::TransactionalLog && !state.careless && position != start {
+                return Err(Error::transient(format!(
+                    "memory sink: the position moved from {} to {} before this sink was opened",
+                    lsn(start),
+                    lsn(position)
+                )));
+            }
+            (generation, Numbering::of(&state.schemas), position)
         };
         Ok(Self {
             world,
@@ -115,9 +121,10 @@ impl MemorySink {
     fn give_up(&mut self) -> (usize, usize) {
         let events = self.pending.len();
         let mut state = self.world.state();
-        let kept = match state.mode {
-            SinkMode::Transactional => 0,
-            SinkMode::Append => state.rng.between(0, events as u64) as usize,
+        let kept = if state.mode.atomic() {
+            0
+        } else {
+            state.rng.between(0, events as u64) as usize
         };
         // The store this sink wrote to was lost and replaced: what it had written went
         // with it, and nothing of it is in the new one.
@@ -160,8 +167,11 @@ impl Sink for MemorySink {
             return std::future::pending().await;
         }
         // `position` is where the commit record starts and the floor where one ended.
-        let transactional = self.world.state().mode == SinkMode::Transactional;
-        if transactional && event.position < self.floor {
+        let leaves_out = {
+            let state = self.world.state();
+            state.mode.atomic() && !state.careless
+        };
+        if leaves_out && event.position < self.floor {
             return Ok(());
         }
         let (number, made) = self.numbering.number(&event.relation, event.position);
@@ -212,7 +222,7 @@ impl Sink for MemorySink {
             let mut state = self.world.state();
             state.keep(self.pending.drain(..), self.made.drain(..));
             self.stored = self.numbering.clone();
-            let transactional = state.mode == SinkMode::Transactional;
+            let transactional = state.mode.atomic();
             if transactional {
                 state.committed(position, events);
             }

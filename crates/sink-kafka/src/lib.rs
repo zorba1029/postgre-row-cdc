@@ -23,4 +23,4 @@ pub use names::table_topic;
 pub use partition::partition_of;
 pub use position::Position;
 pub use reader::{stored, tail, Record};
-pub use sink::{initialise, Claim, KafkaSink};
+pub use sink::{initialise, KafkaSink};

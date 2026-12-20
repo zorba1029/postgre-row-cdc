@@ -13,7 +13,7 @@
 //! so a transaction that is sent again after a restart finds the version it made, or none.
 use anyhow::{bail, Context, Result};
 use cdc_core::{
-    lsn, parse_lsn, Error, Lsn, Point, Probe, Relation, RowEvent, Sink, SinkState, SourceId,
+    lsn, parse_lsn, Claim, Error, Lsn, Point, Probe, Relation, RowEvent, Sink, SinkState, SourceId,
     Versions, SLOT,
 };
 use cdc_json as event;
@@ -59,18 +59,6 @@ pub async fn connect(url: &str) -> Result<Client, Error> {
         Ok(db)
     };
     opened.await.map_err(classify)
-}
-
-/// Who opens the sink.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Claim {
-    /// The name this process chose for itself. It is written into the sink, so an opening
-    /// whose answer was lost is recognised as this process's own afterwards.
-    pub owner: String,
-    /// The owners the sink may be taken from; `None`: from anyone, which is what the first
-    /// opening of a process does. If the sink has another owner, a different pipeline has
-    /// opened it since, and this one is superseded (S6).
-    pub from: Option<Vec<String>>,
 }
 
 /// The name of the pipeline that opened the sink last ("" if none has); `None` when the
@@ -219,17 +207,13 @@ impl PgSink {
                 "UPDATE public.row_checkpoint SET generation=generation+1, owner=$2
  WHERE slot_name=$1 AND ($3::text[] IS NULL OR owner = ANY($3))
  RETURNING generation, end_lsn::text",
-                &[&SLOT, &claim.owner, &claim.from],
+                &[&SLOT, &claim.owner(), &claim.from()],
             )
             .await?;
         let (generation, floor): (i64, String) = match opened {
             Some(row) => (row.get(0), row.get(1)),
             None => match owner(&db).await? {
-                Some(now) => bail!(
-                    "superseded: another pipeline ({now}) opened this sink after this one \
-                     ({}). Only one pipeline may write to a sink",
-                    claim.owner
-                ),
+                Some(now) => bail!("{}", claim.superseded(&now)),
                 None => bail!("the sink is not initialised; run `cdc setup`"),
             },
         };

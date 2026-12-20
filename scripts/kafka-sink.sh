@@ -5,6 +5,7 @@
 #   setup     `cdc setup sink` and the start check
 #   events    the pipeline end to end: keys, partitions, TRUNCATE, schema versions
 #   crash     the four crash points: nothing is lost and nothing is read twice
+#   batch     CDC_BATCH_ROWS decides how many source transactions share a Kafka transaction
 #   one       another pipeline opens the sink: this one ends and does not come back
 # What the topics hold is read with `cdc inspect`, as a consumer of committed records, and
 # with the tools of the broker's distribution. The verifier does not read Kafka yet.
@@ -17,7 +18,7 @@ K=$C-broker
 SOURCE_PORT=55439
 SINK_PORT=55449
 KAFKA_PORT=55497
-ONLY=${ONLY:-"contract setup events crash one"}
+ONLY=${ONLY:-"contract setup events crash batch one"}
 bin=./target/debug
 . scripts/pair.sh
 . scripts/broker.sh
@@ -235,6 +236,31 @@ ccrash() {
   pass "crash: the pipeline ended at each of the four points and the next run went on: $expected events are read, none twice; before the commit none of them was read, after it all; the 6 events of the commit that was interrupted are in the log twice for a consumer that does not ask for committed records"
 }
 
+cbatch() {
+  sink batch 3
+  # Kafka transactions that stored events, in the log of one run.
+  commits() { grep -c "sink transaction committed.* rows=[1-9]" "$logs/$1" || :; }
+  for limit in 1 1000; do
+    # Waiting transactions: the pipeline finds more to read whenever it could commit.
+    for n in $(seq 1 40); do
+      q "INSERT INTO order_items(order_id,line,sku) SELECT 700 + $n, m, 'batch-$limit' FROM generate_series(1,25) m" >/dev/null
+    done
+    CDC_BATCH_ROWS=$limit RUST_LOG=info,cdc_engine=debug once "batch-$limit"
+    [ "$rc" = 0 ] || fail "batch: the run with a limit of $limit failed"
+    q "DELETE FROM order_items WHERE order_id > 700" >/dev/null
+    once "batch-$limit-clear"
+  done
+  one=$(commits batch-1)
+  default=$(commits batch-1000)
+  [ "$one" = 40 ] || fail "batch: with a limit of 1 row, 40 source transactions were $one Kafka transactions"
+  [ "$default" -lt 40 ] || fail "batch: with a limit of 1000 rows, 40 source transactions of 25 rows were $default Kafka transactions"
+  [ "$(count order_items)" = 4000 ] || fail "batch: $(count order_items) events are read, expected 4000"
+  [ "$(twice)" = 0 ] || fail "batch: $(twice) events are read twice"
+  CDC_BATCH_ROWS=0 once batch-zero
+  [ "$rc" != 0 ] && grep -q "CDC_BATCH_ROWS must be at least 1" "$logs/batch-zero" || fail "batch: a limit of 0 was taken"
+  pass "batch: 40 waiting source transactions of 25 rows were $one Kafka transactions with CDC_BATCH_ROWS=1 and $default with the default of 1000; 4000 events are read, none twice; a limit of 0 is refused"
+}
+
 # another: what another pipeline that opens the sink leaves behind, made with the broker's
 # own tools: a producer with the sink's transactional id, which turns the running one down,
 # and its name in the position record. A real pipeline does both in one step, after which
@@ -333,7 +359,7 @@ cone() {
 cargo build --locked --workspace --bins
 broker_start || fail "the broker did not start"
 pair_start || fail "databases did not start"
-for part in contract setup events crash one; do
+for part in contract setup events crash batch one; do
   if wants "$part"; then "c$part"; fi
 done
 echo "ALL PASS: $ONLY"

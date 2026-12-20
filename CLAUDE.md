@@ -34,7 +34,7 @@ make faults          # load + injected faults through Toxiproxy, then the four c
 make bench           # latency, idle cost, throughput with release binaries (ports 55434, 55444)
 make round-trips     # a sink transaction costs two round trips: bench twice, medians compared; not in CI
 make versions        # verifier-check, the shortened verify and faults on PostgreSQL 15-19; ~19 min each; not in CI
-make kafka-sink      # the Kafka sink: contract tests on a broker, setup, events, crash points, one writer; ~5 min; not in CI
+make kafka-sink      # the Kafka sink: contract tests on a broker, setup, events, crash points, batch limit, one writer; ~6 min; not in CI
 make kafka-contract  # the experiment of Phase 4: the sink contract on a throw-away Kafka broker; ~25 min
 make kafka-precheck  # what Kafka and its client do, asked before Phase 6 was designed; ~4 min
 ```
@@ -52,7 +52,7 @@ make kafka-precheck  # what Kafka and its client do, asked before Phase 6 was de
 
 Running by hand: `./target/debug/cdc setup` (or `setup source`, `setup sink`), then `./target/debug/cdc` (`--once`, `--crash-at before-sink|mid-sink|after-sink|after-feedback`), `cdc tap [--once]`, `cdc inspect`; `producer demo INTERVAL_MS`, `producer create CUSTOMER CENTS`, `producer load --seed N ...`; `verifier state`, `verifier reference start|stop`, `verifier events`, `verifier journal FILE...`, `verifier schemas [FILE...]`.
 
-Connections come from the environment; without it the lab is used. `CDC_SOURCE_URL` (the pipeline, as `cdc_replicator`), `CDC_SINK_URL`, `CDC_SOURCE_ADMIN_URL` (`setup source` and the producer), `VERIFIER_SOURCE_URL` (as `cdc_verifier`), `VERIFIER_SINK_URL`, `VERIFIER_WORK_URL`. `scripts/pair.sh` sets all of them for a throw-away pair.
+Connections come from the environment; without it the lab is used. `CDC_SOURCE_URL` (the pipeline, as `cdc_replicator`), `CDC_SINK_URL`, `CDC_SOURCE_ADMIN_URL` (`setup source` and the producer), `VERIFIER_SOURCE_URL` (as `cdc_verifier`), `VERIFIER_SINK_URL`, `VERIFIER_WORK_URL`. `scripts/pair.sh` sets all of them for a throw-away pair. `CDC_BATCH_ROWS` (default 1000) is the batch limit of the pipeline, with either sink.
 
 `CDC_SINK_URL=kafka://<host:port>[,…]/<prefix>` chooses the Kafka sink (the prefix: letters, digits, `_`, `-`). Its settings: `CDC_KAFKA_PARTITIONS` and `CDC_KAFKA_REPLICATION` (of the topics it creates for tables; default 1), `CDC_KAFKA_TXN_TIMEOUT_MS` (default 900000), `CDC_KAFKA_QUEUE_KBYTES`, `CDC_KAFKA_INT8_AS_TEXT=1`, `CDC_KAFKA_CLIENT=name=value,…`. `cdc setup sink` creates `<prefix>.checkpoint` and `<prefix>.schemas`; `cdc inspect [--last N]` prints committed records (topic, partition, offset, key, value, separated by tabs). A consumer of the topics must use `isolation.level=read_committed`.
 
@@ -62,10 +62,11 @@ Cargo workspace (`crates/*`, `apps/*`); dependency versions live in the root `Ca
 
 ```
 cdc-core         shared types (Change, Relation, Lsn, Point), the Source/Sink/Connector/Probe/Encoder traits,
-                 Error, the numbering of schema versions (Versions)
+                 Error, the numbering of schema versions (Versions), who may open a sink (Claim)
 cdc-engine       Receiver Actor, Sink Actor, Supervisor            -> cdc-core, tokio, tracing
 source-postgres  replication connection, pgoutput Decoder, slot and server queries   -> cdc-core
-cdc-testkit      in-memory Source/Sink with faults, invariant checker, simulation (tests/simulation.rs)
+cdc-testkit      in-memory Source/Sink with faults (a sink like PostgreSQL, a log, a sink like Kafka),
+                 invariant checker, simulation (tests/simulation.rs)
 cdc-json         the event and a schema version as JSON; JsonEncoder for sinks that store records   -> cdc-core
 sink-postgres    multi-row INSERT + checkpoint, ownership of the sink    -> cdc-core, cdc-json
 sink-kafka       one Kafka transaction per commit, topic per table, position and schema topics,
@@ -99,12 +100,12 @@ Supervisor: asks the Connector for the start state, opens Source and Sink, runs 
 - **A sink transaction is two exchanges.** `sink-postgres` sends `BEGIN READ WRITE`, new schema versions, the rows and the checkpoint without waiting for each answer (`tokio::join!` with `biased;`), checks that the checkpoint moved, then sends `COMMIT`. The connection is read-only by default, so that none of these can take effect outside the transaction. Every 500 rows are answered before more are sent. A sink that returned an error is not used again.
 - **Position rule (I5).** The only position reported to the server is the one the sink has made durable. Events and checkpoint are stored in one sink transaction. Each run starts from the sink's checkpoint, not from the slot.
 - **Delivery is at-least-once.** Every event has the key `(commit_lsn, event_index)`; the sink inserts with `ON CONFLICT DO NOTHING`, so a replayed transaction shows `inserted=0`.
-- **Backpressure.** The channel between the actors is bounded; when the sink is slow the receiver stops reading. The Sink Actor commits only between source transactions (batch closes at 1,000 rows, 50 ms, or an empty mailbox).
+- **Backpressure.** The channel between the actors is bounded; when the sink is slow the receiver stops reading. The Sink Actor commits only between source transactions (batch closes at `Settings::batch_rows` rows, default 1,000 and `CDC_BATCH_ROWS`, at 50 ms, or at an empty mailbox).
 - **Idle advance.** While the published table is quiet, keepalives become `Change::Idle` markers (at most one per 10 s) so the checkpoint and the slot still move.
 - **Supervision is one-for-all.** When one actor stops, the other is stopped and both restart from the checkpoint. Only errors the source or sink classified as transient (`cdc_core::Error::transient`) are retried, with backoff 1 s … 30 s; everything else ends the process. Classification happens in `source-postgres` / `sink-postgres`, never in the engine.
 - **Every call to the outside is bounded.** Sink calls 30 s, reading the start state and opening 10 s, closing the source 15 s; beyond that the call is given up as a transient error. A source that sends nothing for its `silence_limit` (the server's `wal_sender_timeout`; the client stays quiet when idle so that the server asks) is taken for dead. A source that ends the stream is a transient error too.
 - **Start check.** The run is refused when the slot is missing, invalidated (`wal_status=lost`), ahead of the sink checkpoint, or when the sink is not initialised for this source (system identifier, database, timeline), or is the source itself. These are fatal by design; do not turn them into retries.
-- **One pipeline per sink (S6).** Each process chooses an owner name; opening the sink writes it to `row_checkpoint.owner` and raises `generation`, and a commit checks the generation. A pipeline that finds another owner ends as `superseded` and never takes the sink back. An opening whose answer was lost is recognised as its own by the name. There is no advisory lock; the slot allows one reader.
+- **One pipeline per sink (S6).** The rule is `cdc_core::Claim`, used by every connector and sink, the in-memory ones included. Each process chooses an owner name; opening the sink writes it to `row_checkpoint.owner` and raises `generation`, and a commit checks the generation. A pipeline that finds another owner ends as `superseded` and never takes the sink back. An opening whose answer was lost is recognised as its own by the name. There is no advisory lock; the slot allows one reader.
 - **Crash injection.** The source and the sink tell a `Probe` when they pass a named `Point`, only for a transaction that carried events. `--crash-at` installs `CrashProbe` (`apps/cdc`), which exits with code 86 there. `smoke.sh`, `verify.sh` and `faults.sh` depend on the code and on replay afterwards.
 
 ### Rules for `cdc-engine` (v0.3-spec 3.4)

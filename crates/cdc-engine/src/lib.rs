@@ -11,3 +11,20 @@
 pub mod receiver_actor;
 pub mod sink_actor;
 pub mod supervisor;
+
+/// What the pipeline is given when it is built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Settings {
+    /// The Sink Actor commits at the end of a source transaction once it has handed this
+    /// many rows to the sink since the last commit. It also commits when nothing else is
+    /// waiting or the rows have waited for 50 ms, so this limit matters only while the
+    /// source is faster than the sink. A source transaction is never split: one that is
+    /// larger than the limit is one commit. 0 is taken as 1.
+    pub batch_rows: usize,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { batch_rows: 1000 }
+    }
+}

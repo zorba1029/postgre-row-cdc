@@ -21,7 +21,8 @@ use crate::{
     reader::{schema_records, stored},
 };
 use cdc_core::{
-    lsn, Encoder, Error, Lsn, Op, Point, Probe, Relation, RowEvent, Sink, SourceId, Versions, SLOT,
+    lsn, superseded, Claim, Encoder, Error, Lsn, Op, Point, Probe, Relation, RowEvent, Sink,
+    SourceId, Versions, SLOT,
 };
 use rdkafka::{
     admin::{AdminClient, AdminOptions, NewTopic, TopicReplication},
@@ -119,13 +120,6 @@ async fn blocking<T: Send + 'static>(
         Ok(result) => result.map_err(|e| failed(what, e)),
         Err(e) => Err(Error::transient(format!("{what}: {e}"))),
     }
-}
-
-fn superseded(now: &str, this: &str) -> Error {
-    Error::fatal(format!(
-        "superseded: another pipeline ({now}) opened this sink after this one ({this}). Only \
-         one pipeline may write to a sink"
-    ))
 }
 
 /// Receives the result of every record. Only the first failure is kept: it is the cause,
@@ -353,18 +347,6 @@ async fn create(
     }
 }
 
-/// Who opens the sink.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Claim {
-    /// The name this process chose for itself. It is written into the position record, so
-    /// an opening whose answer was lost is recognised as this process's own afterwards.
-    pub owner: String,
-    /// The owners the sink may be taken from; `None`: from anyone, which is what the first
-    /// opening of a process does. If the sink has another owner, a different pipeline has
-    /// opened it since, and this one is superseded (S6).
-    pub from: Option<Vec<String>>,
-}
-
 /// One source transaction inside the open Kafka transaction.
 struct Source {
     /// `None`: the events did not come from a transaction of the stream.
@@ -431,11 +413,7 @@ impl KafkaSink {
         let Some(found) = found? else {
             return Err(Error::fatal("the sink is not initialised; run `cdc setup`"));
         };
-        if let Some(from) = &claim.from {
-            if !from.contains(&found.owner) {
-                return Err(superseded(&found.owner, &claim.owner));
-            }
-        }
+        claim.check(&found.owner)?;
         if found.lsn != start {
             return Err(Error::transient(format!(
                 "the sink's position moved from {} to {} before this sink was opened",
@@ -458,7 +436,7 @@ impl KafkaSink {
         }
         let versions = Versions::new(newest.into_values());
         let record = Position {
-            owner: claim.owner.clone(),
+            owner: claim.owner().to_owned(),
             generation: found.generation + 1,
             ..found
         };

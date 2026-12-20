@@ -1,15 +1,12 @@
 use crate::Disaster;
 use crate::{FakeSource, MemorySink, Record, World};
-use cdc_core::{Connector, Error, Lsn, SinkState, SlotState, StartState};
+use cdc_core::{Claim, Connector, Error, Lsn, SinkState, SlotState, StartState};
 
 pub struct FakeConnector {
     world: World,
-    /// The name of this process in the sink,
-    me: u64,
-    /// and the holders it may take the sink from; `None`: anyone. The connector lives as
-    /// long as the process. Once it has tried to open the sink, that is itself and the
-    /// holder it found then; once it knows that it opened it, itself only.
-    from: Option<Vec<u64>>,
+    /// The name of this process in the sink, and the holders it may take the sink from:
+    /// the rule every connector follows. The connector lives as long as the process.
+    claim: Claim,
 }
 
 impl FakeConnector {
@@ -17,8 +14,7 @@ impl FakeConnector {
         let me = world.state().me;
         Self {
             world,
-            me,
-            from: None,
+            claim: Claim::new(me.to_string()),
         }
     }
 
@@ -56,15 +52,7 @@ impl Connector for FakeConnector {
         // A superseded pipeline must not open the sink again: that would take it back from
         // the pipeline that replaced it (S6). Its commit may have failed without saying so.
         // `open` looks again, for the pipeline that is replaced between here and there.
-        if self
-            .from
-            .as_ref()
-            .is_some_and(|from| !from.contains(&state.holder))
-        {
-            return Err(Error::fatal(
-                "fake sink: superseded: another sink was opened after the one of this pipeline",
-            ));
-        }
+        self.claim.check(&state.holder.to_string())?;
         // A source that was taken back ends before the position the sink recorded, and its
         // slot went back with it.
         let wal_end = if state.struck == Some(Disaster::Rewound) {
@@ -96,12 +84,10 @@ impl Connector for FakeConnector {
     async fn open(&mut self, start: Lsn) -> Result<(FakeSource, MemorySink), Error> {
         self.world.pause().await;
         self.connect().await?;
-        if self.from.is_none() {
-            // Before the sink is opened: the opening may succeed without the answer.
-            let found = self.world.state().holder;
-            self.from = Some(vec![self.me, found]);
-        }
-        let sink = MemorySink::open(self.world.clone(), self.from.as_deref())?;
+        // Before the sink is opened: the opening may succeed without the answer.
+        let found = self.world.state().holder;
+        self.claim.attempting(&found.to_string());
+        let sink = MemorySink::open(self.world.clone(), &self.claim, start)?;
         {
             let mut state = self.world.state();
             let faults = state.faults;
@@ -111,7 +97,7 @@ impl Connector for FakeConnector {
             }
         }
         // From here on nobody else may have it. The sink is opened even if the source fails.
-        self.from = Some(vec![self.me]);
+        self.claim.opened();
         self.connect().await?;
         Ok((FakeSource::open(self.world.clone(), start), sink))
     }

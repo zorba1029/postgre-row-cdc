@@ -6,10 +6,11 @@
 //! doing anything, so that `cargo test` needs no broker; `make kafka-sink` starts one and
 //! checks that none was skipped. Each test has topics of its own.
 use cdc_core::{
-    Column, Error, NoProbe, Old, Op, Relation, RowEvent, Sink, SinkState, SourceId, TxInfo, Value,
+    Claim, Column, Error, NoProbe, Old, Op, Relation, RowEvent, Sink, SinkState, SourceId, TxInfo,
+    Value,
 };
 use cdc_json::{JsonEncoder, Options};
-use sink_kafka::{initialise, partition_of, stored, tail, Claim, Config, KafkaSink, Record};
+use sink_kafka::{initialise, partition_of, stored, tail, Config, KafkaSink, Record};
 use std::{sync::Arc, time::Duration};
 
 const START: u64 = 0x100;
@@ -108,10 +109,15 @@ async fn open(
             int8_as_text: false,
         },
     };
-    let claim = Claim {
-        owner: owner.into(),
-        from: from.map(|from| from.iter().map(|name| (*name).to_string()).collect()),
-    };
+    // As a connector leaves its claim: before the first opening, after an attempt whose
+    // answer may have been lost, and after an opening it knows of.
+    let mut claim = Claim::new(owner);
+    match from {
+        None => {}
+        Some([only]) if *only == owner => claim.opened(),
+        Some([me, found]) if *me == owner => claim.attempting(found),
+        Some(other) => panic!("no claim of {owner} allows {other:?}"),
+    }
     KafkaSink::open(
         config.clone(),
         Box::new(encoder),
