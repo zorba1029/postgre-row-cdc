@@ -21,6 +21,7 @@ Phase 5의 각 Step에서 실행한 검증과 측정의 결과 줄을 원문 그
 | `eb4cc32` | Step 6 | 50512755313 | 네 작업 통과 |
 | `b5a3258` | Step 7 | 50522057359 | 네 작업 통과 |
 | `c21d09b` | 결과 기록 문서 | 50576118776 | 네 작업 통과 |
+| `49d46aa` | Step 8 | 50578274964 (push), 50578307795 (PR #7) | 네 작업 통과 |
 
 ## Step 5: 스키마 변경 (2026-12-19)
 
@@ -552,5 +553,18 @@ RESULT  latency ms p50 / p95 / max  5.6 / 10.5 / 30.8
 RESULT  added round trip ms  20
 RESULT  pause between transactions ms  150
 RESULT  latency ms p50 / p95 / max  52.2 / 57.8 / 73.4
+```
+
+**`make smoke`** (실습 환경. Sink와 슬롯을 비우고 `cdc setup`을 다시 실행한 뒤)
+
+```text
+INSERT,INSERT,UPDATE,DELETE
+PASS
+```
+
+**`make live`** (실습 환경)
+
+```text
+PASS order=7 INSERT,UPDATE,DELETE
 ```
 
