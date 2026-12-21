@@ -4,15 +4,20 @@ mod encode;
 mod error;
 mod port;
 mod schema;
+mod snapshot;
 
 pub use claim::{superseded, Claim};
 pub use encode::{Encoded, Encoder};
 pub use error::Error;
 pub use port::{
-    Connector, Durable, RowEvent, Sink, SinkState, SlotState, Source, SourceEvent, SourceId,
-    StartState,
+    Connector, Durable, Opened, RowEvent, Sink, SinkState, SlotState, Source, SourceEvent,
+    SourceId, StartState,
 };
 pub use schema::{same_schema, NewVersion, Versions};
+pub use snapshot::{
+    advance, snapshot_position, Advance, Chunks, NoSnapshot, Piece, Progress, Snapshot, TableId,
+    TableProgress, SNAPSHOT_INDEX,
+};
 use std::{str::FromStr, sync::Arc};
 
 /// Name of the replication slot; also the key of the sink checkpoint.
@@ -116,6 +121,14 @@ pub enum Op {
         cascade: bool,
         restart_identity: bool,
     },
+    /// A row as a snapshot of its table showed it (notes/v0.7-spec.md 3.6): the whole row
+    /// as the new one. Not from the stream, so the event has no transaction.
+    Read,
+    /// The rows of a snapshot of the table follow. What was delivered of the table before
+    /// is no longer its content. No row is carried.
+    SnapshotBegin,
+    /// Every row of the snapshot was delivered. No row is carried.
+    SnapshotEnd,
 }
 
 impl From<RowOp> for Op {

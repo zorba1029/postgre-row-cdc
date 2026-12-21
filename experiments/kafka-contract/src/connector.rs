@@ -20,6 +20,7 @@ pub struct KafkaConnector {
 impl Connector for KafkaConnector {
     type Source = GenSource;
     type Sink = KafkaSink;
+    type Snapshot = cdc_core::NoSnapshot;
 
     async fn inspect(&mut self) -> Result<StartState, Error> {
         let found = sink::stored(self.config.clone()).await?;

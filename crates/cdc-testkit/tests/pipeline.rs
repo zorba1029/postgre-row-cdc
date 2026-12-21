@@ -129,7 +129,11 @@ async fn the_batch_limit_closes_a_commit_at_a_transaction_boundary() {
                 sink_stalls: 50,
                 ..Faults::default()
             });
-            let found = run_with(&world, Settings { batch_rows }, seed).await;
+            let settings = Settings {
+                batch_rows,
+                ..Settings::default()
+            };
+            let found = run_with(&world, settings, seed).await;
             assert_eq!(found, vec![], "{mode:?} {batch_rows}");
             // The events of each commit that stored any, in order.
             let state = world.state();
@@ -219,4 +223,95 @@ async fn a_silent_source_and_a_hanging_sink_are_given_up() {
             );
         }
     }
+}
+
+/// A sink without a position and no slot: the pipeline asks for the tables, creates the
+/// slot, reads every table and then the stream.
+#[tokio::test(start_paused = true)]
+async fn a_first_start_takes_a_snapshot_of_every_table() {
+    for mode in [SinkMode::Transactional, SinkMode::TransactionalLog] {
+        for seed in 1..=10 {
+            let world = world(seed, mode);
+            world.unstarted(None, 3);
+            assert_eq!(
+                run_until_caught_up(&world, seed).await,
+                vec![],
+                "{mode:?} {seed}"
+            );
+            let state = world.state();
+            let count = |op: cdc_core::Op| state.store.iter().filter(|e| e.op == op).count();
+            let tables = state.script.relations.len();
+            assert_eq!(count(cdc_core::Op::SnapshotBegin), tables);
+            assert_eq!(count(cdc_core::Op::SnapshotEnd), tables);
+            assert_eq!(state.snapshots.len(), tables);
+            // Each table once, under one snapshot.
+            let taken = |r: &&Record| matches!(r, Record::SnapshotTaken { .. });
+            assert_eq!(state.record.iter().filter(taken).count(), 1);
+            // The rows come first, and nothing was stored twice.
+            let first_change = state.store.iter().position(|e| e.tx.is_some());
+            let last_row = state.store.iter().rposition(|e| e.tx.is_none()).unwrap();
+            assert!(first_change.is_none_or(|at| at > last_row));
+            assert!(count(cdc_core::Op::Read) > 0);
+        }
+    }
+}
+
+/// A table the publication does not name gets no snapshot, and its changes are delivered
+/// from where the slot starts.
+#[tokio::test(start_paused = true)]
+async fn a_table_without_a_snapshot_is_delivered_from_the_slot_on() {
+    for seed in 1..=10 {
+        let world = world(seed, SinkMode::Transactional);
+        let unlisted = world.state().script.relations[seed as usize % 5].oid;
+        world.unstarted(Some(unlisted), 1000);
+        assert_eq!(run_until_caught_up(&world, seed).await, vec![]);
+        let state = world.state();
+        assert!(state.snapshots.iter().all(|t| t.table.oid != unlisted));
+        let of_table = |e: &&cdc_core::RowEvent| e.relation.oid == unlisted;
+        assert!(state.store.iter().filter(of_table).all(|e| e.tx.is_some()));
+    }
+}
+
+/// `SnapshotMode::Never`: the slot is created and nothing is read. Any sink can do that.
+#[tokio::test(start_paused = true)]
+async fn a_first_start_without_a_snapshot_creates_the_slot() {
+    for mode in MODES {
+        for seed in 1..=5 {
+            let world = world(seed, mode);
+            world.unstarted(None, 3);
+            let settings = Settings {
+                snapshot: cdc_engine::SnapshotMode::Never,
+                ..Settings::default()
+            };
+            assert_eq!(
+                run_with(&world, settings, seed).await,
+                vec![],
+                "{mode:?} {seed}"
+            );
+            let state = world.state();
+            assert!(state.slot && state.snapshots.is_empty());
+            assert!(state.store.iter().all(|e| e.tx.is_some()));
+            assert!(state.store.iter().all(|e| e.position >= state.slot_origin));
+        }
+    }
+}
+
+/// A sink that cannot store events and the record of snapshots together refuses, and the
+/// pipeline ends: it does not go on to a stream that would leave the rows out.
+#[tokio::test(start_paused = true)]
+async fn a_sink_that_cannot_take_a_snapshot_ends_the_run() {
+    let world = world(3, SinkMode::Append);
+    world.unstarted(None, 3);
+    let mut connector = FakeConnector::new(world.clone());
+    let run = supervisor::run(
+        &mut connector,
+        Settings::default(),
+        false,
+        3,
+        std::future::pending(),
+    );
+    let error = format!("{:#}", run.await.unwrap_err());
+    assert!(error.contains("cannot store events and the record of snapshots together"));
+    let state = world.state();
+    assert!(!state.slot && state.store.is_empty());
 }

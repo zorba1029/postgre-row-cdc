@@ -68,12 +68,12 @@ fn row(relation: &Arc<Relation>, id: i64, note: &str) -> Vec<Value> {
     row
 }
 
-fn event(relation: &Arc<Relation>, position: u64, index: u32, op: Op, id: i64) -> RowEvent {
+fn event(relation: &Arc<Relation>, position: u64, index: u64, op: Op, id: i64) -> RowEvent {
     let tuple = row(relation, id, "n");
     let (old, new) = match op {
-        Op::Insert | Op::Update => (Old::None, Some(tuple)),
+        Op::Insert | Op::Update | Op::Read => (Old::None, Some(tuple)),
         Op::Delete => (Old::Key(tuple), None),
-        Op::Truncate { .. } => (Old::None, None),
+        Op::Truncate { .. } | Op::SnapshotBegin | Op::SnapshotEnd => (Old::None, None),
     };
     RowEvent {
         position,
@@ -231,7 +231,8 @@ async fn a_commit_makes_events_schema_and_position_readable_together() {
         SinkState::Initialised {
             source: source(),
             timeline: 1,
-            checkpoint: 0x300
+            checkpoint: 0x300,
+            snapshots: vec![],
         }
     );
     // A commit without events moves the position only.

@@ -2,17 +2,23 @@
 //!
 //! Mailbox: the bounded `Change` channel. Sends: `Durable` on a watch channel, after each
 //! commit of the sink. It gives every row its key `(commit_lsn, index)` and commits only
-//! between two source transactions.
+//! between two source transactions. It leaves out what a snapshot of the table already
+//! showed (notes/v0.7-spec.md 3.2).
 use anyhow::{ensure, Context, Result};
 use cdc_core::{
     lsn, Change, Durable, Error, Lsn, Old, Op, Relation, RowEvent, Sink, Tuple, TxInfo,
 };
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     sync::{mpsc, watch},
     time::Instant,
 };
-use tracing::debug;
+use tracing::{debug, trace, warn};
 
 /// A batch is committed at a source transaction boundary once it holds as many rows as the
 /// settings say, or has been open this long, or the mailbox is empty.
@@ -23,7 +29,10 @@ const BATCH_AGE: Duration = Duration::from_millis(50);
 /// the given-up call did or will still do is covered by the contract (S2).
 pub const SINK_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
-async fn bounded<T>(what: &str, call: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
+pub(crate) async fn bounded<T>(
+    what: &str,
+    call: impl Future<Output = Result<T, Error>>,
+) -> Result<T, Error> {
     match tokio::time::timeout(SINK_CALL_TIMEOUT, call).await {
         Ok(result) => result,
         Err(_) => Err(Error::transient(format!(
@@ -37,8 +46,8 @@ async fn bounded<T>(what: &str, call: impl Future<Output = Result<T, Error>>) ->
 struct Current {
     tx: TxInfo,
     commit_lsn: Lsn,
-    /// Events handed to the sink so far: the index of the next one.
-    rows: u32,
+    /// Events received so far, delivered or not: the index of the next one.
+    rows: u64,
 }
 
 struct SinkActor<K> {
@@ -55,6 +64,11 @@ struct SinkActor<K> {
     batch_rows: usize,
     /// Source transactions completed since the last commit.
     transactions: usize,
+    /// For each table whose snapshot is done, the position it was made at: an event of the
+    /// table that committed before it is in the snapshot's rows and is not delivered.
+    from: HashMap<u32, Lsn>,
+    /// Tables without a snapshot that were told about.
+    unrecorded: HashSet<u32>,
 }
 
 impl<K: Sink> SinkActor<K> {
@@ -91,16 +105,42 @@ impl<K: Sink> SinkActor<K> {
         new: Option<Tuple>,
     ) -> Result<()> {
         let current = self.current.as_mut().context("row outside transaction")?;
+        // The index counts what is left out too: an event has the same key whether or not
+        // others of its transaction are delivered.
+        let index = current.rows;
+        current.rows += 1;
+        match self.from.get(&relation.oid) {
+            // A transaction that committed exactly there is not in the snapshot.
+            Some(from) if current.commit_lsn < *from => {
+                trace!(
+                    commit = %lsn(current.commit_lsn),
+                    index,
+                    relation = relation.oid,
+                    "in the snapshot of its table; not delivered"
+                );
+                return Ok(());
+            }
+            Some(_) => {}
+            None => {
+                if !self.from.is_empty() && self.unrecorded.insert(relation.oid) {
+                    warn!(
+                        table = %format_args!("{}.{}", relation.schema, relation.name),
+                        relation = relation.oid,
+                        "no snapshot is recorded for this table: its events are delivered, the \
+                         rows it held before the stream are not"
+                    );
+                }
+            }
+        }
         let event = RowEvent {
             position: current.commit_lsn,
-            index: current.rows,
+            index,
             tx: Some(current.tx),
             relation,
             op,
             old,
             new,
         };
-        current.rows += 1;
         bounded("write", self.sink.write(event)).await?;
         self.rows += 1;
         self.since.get_or_insert_with(Instant::now);
@@ -174,9 +214,12 @@ impl<K: Sink> SinkActor<K> {
 /// Runs until the mailbox is closed. Then commits what ended at a transaction boundary, or
 /// discards the batch if a source transaction is unfinished; that part is received again on
 /// the next start.
+///
+/// `from`: for each table whose snapshot is done, the position the snapshot was made at.
 pub async fn run<K: Sink>(
     sink: K,
     batch_rows: usize,
+    from: HashMap<u32, Lsn>,
     mut mailbox: mpsc::Receiver<Change>,
     durable: watch::Sender<Durable>,
 ) -> Result<()> {
@@ -189,6 +232,8 @@ pub async fn run<K: Sink>(
         rows: 0,
         batch_rows,
         transactions: 0,
+        from,
+        unrecorded: HashSet::new(),
     };
 
     while let Some(change) = mailbox.recv().await {

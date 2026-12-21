@@ -103,6 +103,8 @@ impl KafkaConnector {
 impl Connector for KafkaConnector {
     type Source = PgSource;
     type Sink = KafkaSink;
+    // Not built yet (notes/v0.7-spec.md 9, Step 7).
+    type Snapshot = cdc_core::NoSnapshot;
 
     async fn inspect(&mut self) -> Result<StartState, Error> {
         if self.source.as_ref().is_none_or(Client::is_closed) {

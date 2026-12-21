@@ -9,6 +9,7 @@ mod connector;
 mod rng;
 mod script;
 mod sink;
+mod snapshot;
 mod source;
 mod world;
 
@@ -17,5 +18,6 @@ pub use connector::FakeConnector;
 pub use rng::Rng;
 pub use script::{Row, Script, Shape, Step, Transaction};
 pub use sink::MemorySink;
+pub use snapshot::FakeSnapshot;
 pub use source::FakeSource;
 pub use world::{Disaster, Faults, Plan, Record, Schema, SinkMode, World};

@@ -64,6 +64,8 @@ impl Position {
             source: SourceId::new(system, database),
             timeline: self.timeline,
             checkpoint: self.lsn,
+            // Not stored yet (notes/v0.7-spec.md 9, Step 7).
+            snapshots: vec![],
         })
     }
 }
@@ -88,7 +90,8 @@ mod tests {
             SinkState::Initialised {
                 source,
                 timeline: 3,
-                checkpoint: 0x1_ACB110
+                checkpoint: 0x1_ACB110,
+                snapshots: vec![],
             }
         );
         assert!(Position::from_bytes(b"{}").is_err());

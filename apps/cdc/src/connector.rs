@@ -82,6 +82,8 @@ impl PgConnector {
 impl Connector for PgConnector {
     type Source = PgSource;
     type Sink = PgSink;
+    // Not built yet (notes/v0.7-spec.md 9, Step 3).
+    type Snapshot = cdc_core::NoSnapshot;
 
     async fn inspect(&mut self) -> Result<StartState, Error> {
         if self.source.as_ref().is_none_or(Client::is_closed) {

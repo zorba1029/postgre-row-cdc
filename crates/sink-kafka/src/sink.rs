@@ -379,6 +379,9 @@ fn op_name(op: Op) -> &'static str {
         Op::Update => "UPDATE",
         Op::Delete => "DELETE",
         Op::Truncate { .. } => "TRUNCATE",
+        Op::Read => "READ",
+        Op::SnapshotBegin => "SNAPSHOT_BEGIN",
+        Op::SnapshotEnd => "SNAPSHOT_END",
     }
 }
 

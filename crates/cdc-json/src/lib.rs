@@ -32,6 +32,9 @@ pub fn op_name(op: Op) -> &'static str {
         Op::Update => "UPDATE",
         Op::Delete => "DELETE",
         Op::Truncate { .. } => "TRUNCATE",
+        Op::Read => "READ",
+        Op::SnapshotBegin => "SNAPSHOT_BEGIN",
+        Op::SnapshotEnd => "SNAPSHOT_END",
     }
 }
 
@@ -116,6 +119,16 @@ fn event(
             "cascade": cascade, "restart_identity": restart_identity,
         }));
     }
+    // The markers of a snapshot carry no row either (notes/v0.7-spec.md 3.6).
+    if matches!(op, Op::SnapshotBegin | Op::SnapshotEnd) {
+        ensure!(
+            new.is_none() && old.tuple().is_none(),
+            "a marker of a snapshot with a row"
+        );
+        return Ok(json!({
+            "v": 2, "op": op_name(op), "key": null, "before": null, "after": null,
+        }));
+    }
     // The whole row before the change, only when the server sent the whole row.
     let full = match old {
         Old::Full(tuple) => Some(tuple_of(relation, tuple)?),
@@ -170,7 +183,11 @@ fn event(
             new.is_none() && old.tuple().is_some(),
             "a DELETE needs the old row or its key, and nothing else"
         ),
-        Op::Truncate { .. } => bail!("unreachable"),
+        Op::Read => ensure!(
+            new.is_some() && old.tuple().is_none() && unchanged.is_empty(),
+            "a READ is the whole row and nothing else"
+        ),
+        Op::Truncate { .. } | Op::SnapshotBegin | Op::SnapshotEnd => bail!("unreachable"),
     }
     let mut event = json!({
         "v": 2,
@@ -526,6 +543,50 @@ mod tests {
             to_json(&rel, op, &Old::None, None).unwrap(),
             json!({"v":2,"op":"TRUNCATE","key":null,"before":null,"after":null,
                    "cascade":true,"restart_identity":false})
+        );
+    }
+
+    /// Format 2 with three more values of `op` (notes/v0.7-spec.md 3.6).
+    #[test]
+    fn the_events_of_a_snapshot() {
+        let keyed = relation("items", b'd');
+        let whole = vec![Cell::Int(5), text("a"), Cell::Null];
+        let got = [
+            to_json(&keyed, Op::SnapshotBegin, &Old::None, None),
+            to_json(&keyed, Op::Read, &Old::None, Some(&whole)),
+            to_json(&keyed, Op::SnapshotEnd, &Old::None, None),
+        ]
+        .map(|event| event.unwrap().to_string());
+        let expected = [
+            r#"{"after":null,"before":null,"key":null,"op":"SNAPSHOT_BEGIN","v":2}"#,
+            r#"{"after":{"a":"a","b":null,"id":5},"before":null,"key":{"id":5},"op":"READ","v":2}"#,
+            r#"{"after":null,"before":null,"key":null,"op":"SNAPSHOT_END","v":2}"#,
+        ];
+        assert_eq!(got, expected);
+        // A row that was read is whole and has no row before it; a marker has no row.
+        let gap = vec![Cell::Int(5), Cell::Unchanged, Cell::Null];
+        assert!(to_json(&keyed, Op::Read, &Old::None, Some(&gap)).is_err());
+        assert!(to_json(&keyed, Op::Read, &Old::None, None).is_err());
+        assert!(to_json(&keyed, Op::Read, &Old::Key(whole.clone()), Some(&whole)).is_err());
+        assert!(to_json(&keyed, Op::SnapshotBegin, &Old::None, Some(&whole)).is_err());
+        assert!(to_json(&keyed, Op::SnapshotEnd, &Old::Key(whole), None).is_err());
+
+        // In a record: no transaction, and an index beyond what a transaction can hold.
+        let encoder = JsonEncoder {
+            options: Options {
+                source: true,
+                int8_as_text: false,
+            },
+        };
+        let mut event = row(relation("items", b'd'), Op::Read, Old::None, None);
+        event.new = Some(vec![Cell::Int(5), text("a"), Cell::Null]);
+        event.tx = None;
+        event.index = cdc_core::SNAPSHOT_INDEX + 7;
+        let record = encoder.encode(&event, 2).unwrap();
+        assert_eq!(record.key.as_deref(), Some(&br#"{"id":5}"#[..]));
+        assert_eq!(
+            String::from_utf8(record.value).unwrap(),
+            r#"{"after":{"a":"a","b":null,"id":5},"before":null,"key":{"id":5},"op":"READ","source":{"commit_time":null,"index":4294967303,"lsn":"1/ACB110","oid":1,"schema":"public","schema_version":2,"table":"items","xid":null},"v":2}"#
         );
     }
 

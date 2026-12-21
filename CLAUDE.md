@@ -9,7 +9,7 @@ A learning lab for PostgreSQL change data capture: the `cdc` binary reads commit
 The work follows written specs. Before changing structure or behaviour, read the spec of the current phase:
 
 - `notes/pg-row-dev-plan-spec.md` — the phase plan (v0.1 … v1.0), design principles, and the invariants I1–I7 that every phase's completion conditions refer to.
-- `notes/v0.7-spec.md` — the current phase (branch `v0.7-snapshot`): the initial snapshot. Rows that were there before the slot are read under the exported snapshot of a temporary slot and delivered as `READ` events; the stream then leaves out, per table, what committed before that snapshot. Decided and prechecked (section 8); **nothing of it is built yet**: section 9 lists the steps, `notes/dev-log-v0.7.md` says which are done.
+- `notes/v0.7-spec.md` — the current phase (branch `v0.7-snapshot`): the initial snapshot. Rows that were there before the slot are read under the exported snapshot of a temporary slot and delivered as `READ` events; the stream then leaves out, per table, what committed before that snapshot. Section 9 lists the steps, `notes/dev-log-v0.7.md` says which are done. **Built so far (Step 2): the model, the engine and the simulation only** — `Op::{Read, SnapshotBegin, SnapshotEnd}`, `RowEvent.index: u64`, the record of snapshots (`cdc_core::Progress`, `Sink::advance`), the `Snapshot` trait, the snapshot phase of the engine (`cdc-engine/src/snapshot.rs`) and the leaving out per table in the Sink Actor, all run against the in-memory source and sink. No real source reads a table yet: `PgConnector` and `KafkaConnector` use `cdc_core::NoSnapshot`, both real sinks report no record of snapshots, and the `cdc` binary behaves as before.
 - `notes/v0.6-spec.md` — the last finished phase (branch `v0.6-kafka-sink`): a second sink, Kafka. One Kafka transaction per commit of the pipeline, a topic per table with the row's identity as key, the event with a `source` object, a topic of schema versions, the verifier reading Kafka. Section 9 lists the steps, all done (`notes/dev-log-v0.6.md`); section 6 what is still missing (one broker without replication, no tombstones, one partition for tables without a key, a source transaction must fit in the Kafka transaction timeout).
 - `notes/v0.5-spec.md` — the event model (`Value`, `Old`, `RowEvent`), typed values and the stored event of format 2, schema versions, several tables and all four replica identities, TRUNCATE, schema changes, the sink transaction in two round trips, PostgreSQL 15–19. Section 3.7 says after which DDL the events still give the table's rows; section 6 what is still missing. `notes/dev-log-v0.5.md` records each finished step with what was verified, what was not run, and mistakes.
 - `notes/v0.4-spec.md` — source and sink in different servers, the sink contract S1–S6, a replication-only role, timeouts, the verifier, the load generator, fault injection.
@@ -67,11 +67,12 @@ Cargo workspace (`crates/*`, `apps/*`); dependency versions live in the root `Ca
 
 ```
 cdc-core         shared types (Change, Relation, Lsn, Point), the Source/Sink/Connector/Probe/Encoder traits,
-                 Error, the numbering of schema versions (Versions), who may open a sink (Claim)
-cdc-engine       Receiver Actor, Sink Actor, Supervisor            -> cdc-core, tokio, tracing
+                 Error, the numbering of schema versions (Versions), who may open a sink (Claim),
+                 the Snapshot trait and the record of snapshots (Progress, Advance)
+cdc-engine       Receiver Actor, Sink Actor, Supervisor, the snapshot phase   -> cdc-core, tokio, tracing
 source-postgres  replication connection, pgoutput Decoder, slot and server queries   -> cdc-core
 cdc-testkit      in-memory Source/Sink with faults (a sink like PostgreSQL, a log, a sink like Kafka),
-                 invariant checker, simulation (tests/simulation.rs)
+                 an in-memory snapshot source, invariant checker, simulation (tests/simulation.rs)
 cdc-json         the event and a schema version as JSON; JsonEncoder for sinks that store records   -> cdc-core
 sink-postgres    multi-row INSERT + checkpoint, ownership of the sink    -> cdc-core, cdc-json
 sink-kafka       one Kafka transaction per commit, topic per table, position and schema topics,

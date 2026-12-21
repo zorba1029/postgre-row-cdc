@@ -103,6 +103,8 @@ pub async fn state(db: &Client) -> Result<SinkState, Error> {
             source: SourceId::new(system, database),
             timeline: u32::try_from(row.get::<_, i32>(2)).context("timeline")?,
             checkpoint: parse_lsn(text).with_context(|| format!("checkpoint: {text}"))?,
+            // Not stored yet (notes/v0.7-spec.md 9, Step 3).
+            snapshots: vec![],
         })
     };
     read.await.map_err(classify)

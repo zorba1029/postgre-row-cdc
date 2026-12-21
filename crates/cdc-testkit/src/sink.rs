@@ -1,6 +1,6 @@
 //! A sink in memory, in the modes of [`SinkMode`].
 use crate::{world::front, Record, Schema, SinkMode, World};
-use cdc_core::{lsn, Claim, Error, Lsn, Relation, RowEvent, Sink};
+use cdc_core::{lsn, Advance, Claim, Error, Lsn, Relation, RowEvent, Sink};
 use std::{collections::HashMap, sync::Arc};
 
 /// The newest version of each table's schema, and the rule that numbers the next one
@@ -58,6 +58,9 @@ pub struct MemorySink {
     floor: Lsn,
     /// The number this sink was opened with. It may commit while no later one exists.
     generation: u64,
+    /// The change of the source the last event belonged to: its transaction and the index
+    /// of its first event.
+    change: Option<(Lsn, u64)>,
 }
 
 impl MemorySink {
@@ -66,8 +69,9 @@ impl MemorySink {
     /// which was superseded and must not take the sink back.
     ///
     /// `start`: where the pipeline is about to start. A sink that cannot drop a repeated
-    /// event compares it with its position, now that nothing else can move it.
-    pub(crate) fn open(world: World, claim: &Claim, start: Lsn) -> Result<Self, Error> {
+    /// event compares it with its position, now that nothing else can move it. `None`
+    /// before the stream: the pipeline then works on what the sink holds once it is open.
+    pub(crate) fn open(world: World, claim: &Claim, start: Option<Lsn>) -> Result<Self, Error> {
         let (generation, stored, floor) = {
             let mut state = world.state();
             claim.check(&state.holder.to_string())?;
@@ -75,12 +79,15 @@ impl MemorySink {
             // after that.
             let generation = state.sink_opened();
             let position = state.checkpoint;
-            if state.mode == SinkMode::TransactionalLog && !state.careless && position != start {
-                return Err(Error::transient(format!(
-                    "memory sink: the position moved from {} to {} before this sink was opened",
-                    lsn(start),
-                    lsn(position)
-                )));
+            let moved = start.filter(|start| *start != position);
+            if let Some(start) = moved {
+                if state.mode == SinkMode::TransactionalLog && !state.careless {
+                    return Err(Error::transient(format!(
+                        "memory sink: the position moved from {} to {} before this sink was opened",
+                        lsn(start),
+                        lsn(position)
+                    )));
+                }
             }
             (generation, Numbering::of(&state.schemas), position)
         };
@@ -92,6 +99,7 @@ impl MemorySink {
             stored,
             floor,
             generation,
+            change: None,
         })
     }
 
@@ -149,8 +157,15 @@ impl Sink for MemorySink {
         self.world.stall().await;
         let hangs = {
             let mut state = self.world.state();
-            if !state.continued.contains(&(event.position, event.index)) {
-                state.in_flight = state.in_flight.saturating_sub(1);
+            // The first event of a change that gets here takes the change off the count.
+            // The events of a snapshot never were in the mailbox.
+            if event.tx.is_some() {
+                let key = (event.position, event.index);
+                let first = state.first_of.get(&key).copied().unwrap_or(event.index);
+                if self.change != Some((event.position, first)) {
+                    self.change = Some((event.position, first));
+                    state.in_flight = state.in_flight.saturating_sub(1);
+                }
             }
             let faults = state.faults;
             if state.rng.one_in(faults.write_fails) {
@@ -166,10 +181,12 @@ impl Sink for MemorySink {
         if hangs {
             return std::future::pending().await;
         }
-        // `position` is where the commit record starts and the floor where one ended.
+        // `position` is where the commit record starts and the floor where one ended. The
+        // events of a snapshot are no transaction of the stream: whether they are stored
+        // is in the record of snapshots, and their position can be before the floor.
         let leaves_out = {
             let state = self.world.state();
-            state.mode.atomic() && !state.careless
+            state.mode.atomic() && !state.careless && event.tx.is_some()
         };
         if leaves_out && event.position < self.floor {
             return Ok(());
@@ -210,9 +227,10 @@ impl Sink for MemorySink {
             Some(1) => {
                 let events = std::mem::take(&mut self.pending);
                 let made = std::mem::take(&mut self.made);
+                let late = (Some(position), None, self.generation);
                 self.world
                     .state()
-                    .hang_late(events, made, position, self.generation);
+                    .hang_late(events, made, late.0, late.1, late.2);
                 return std::future::pending().await;
             }
             _ => {}
@@ -244,6 +262,76 @@ impl Sink for MemorySink {
                 ));
             }
             state.committed(position, events);
+        }
+        // The process may die here: stored, but the pipeline never learns it.
+        self.world.step().await;
+        if hangs.is_some() {
+            return std::future::pending().await;
+        }
+        let mut state = self.world.state();
+        let faults = state.faults;
+        if state.rng.one_in(faults.commit_unconfirmed) {
+            state.record.push(Record::CommitFailed { stored: true });
+            return Err(Error::transient(
+                "memory sink: connection lost after commit",
+            ));
+        }
+        Ok(())
+    }
+
+    /// As `commit`, with a change of the record of snapshots in the place of the position.
+    async fn advance(&mut self, advance: Advance) -> Result<(), Error> {
+        self.world.pause().await;
+        {
+            let mut state = self.world.state();
+            // Rows that are read again need not get the numbers they had: what a log kept
+            // of a call that failed would stay beside them under the same keys.
+            if !state.mode.atomic() {
+                return Err(Error::fatal(
+                    "memory sink: a log cannot store events and the record of snapshots together",
+                ));
+            }
+            let faults = state.faults;
+            if state.rng.one_in(faults.commit_fails) {
+                state.record.push(Record::CommitFailed { stored: false });
+                return Err(Error::transient("memory sink: commit failed"));
+            }
+        }
+        if let Some(refused) = self.turned_down() {
+            return Err(refused);
+        }
+        // A change that does not follow from the record is refused, and nothing is stored:
+        // the pipeline worked on a record that is not the one this sink holds.
+        {
+            let mut record = self.world.state().snapshots.clone();
+            cdc_core::advance(&mut record, &advance)?;
+        }
+        let hangs = {
+            let mut state = self.world.state();
+            let faults = state.faults;
+            state.rng.one_in(faults.commit_hangs).then(|| {
+                state.record.push(Record::SinkHung { commit: true });
+                state.rng.below(3)
+            })
+        };
+        match hangs {
+            Some(0) => return std::future::pending().await,
+            Some(1) => {
+                let events = std::mem::take(&mut self.pending);
+                let made = std::mem::take(&mut self.made);
+                self.world
+                    .state()
+                    .hang_late(events, made, None, Some(advance), self.generation);
+                return std::future::pending().await;
+            }
+            _ => {}
+        }
+        {
+            let mut state = self.world.state();
+            let events = self.pending.len();
+            state.keep(self.pending.drain(..), self.made.drain(..));
+            self.stored = self.numbering.clone();
+            state.advanced(&advance, events);
         }
         // The process may die here: stored, but the pipeline never learns it.
         self.world.step().await;

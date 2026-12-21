@@ -3,7 +3,7 @@
 //! against the invariants; a failing seed repeats the same run.
 //!
 //! `make sim SEEDS=5000 START=1` runs many seeds; `SIM_SEED=n` runs one and prints its record.
-use cdc_engine::{supervisor, Settings};
+use cdc_engine::{supervisor, Settings, SnapshotMode};
 use cdc_testkit::{
     check, Disaster, FakeConnector, Faults, Plan, Record, Rng, Script, Shape, SinkMode, Violation,
     World,
@@ -39,6 +39,22 @@ struct Scenario {
     lives: Vec<Plan>,
     /// What strikes from outside, if anything. The pipeline must then refuse to go on.
     disaster: Option<Disaster>,
+    first: First,
+}
+
+/// What the pipeline finds when it starts for the first time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum First {
+    /// As after `cdc setup`: the slot, and the sink at its position.
+    Ready,
+    /// No slot and a sink without a position. The pipeline creates the slot,
+    SlotOnly,
+    /// and before that asks for a snapshot of every table the publication names, which
+    /// leaves out `unlisted`. Tables are read in chunks of `chunk_rows` rows.
+    Snapshot {
+        unlisted: Option<u32>,
+        chunk_rows: usize,
+    },
 }
 
 fn scenario(seed: u64, script: &Script) -> Scenario {
@@ -65,6 +81,8 @@ fn scenario(seed: u64, script: &Script) -> Scenario {
         source_silent: pick(&[0, 20_000, 60_000]),
         open_unconfirmed: pick(&[0, 3, 10]),
         connect_hangs: pick(&[0, 5, 20]),
+        // Drawn below, from a sequence of its own.
+        snapshot_lost: 0,
     };
     // About as many calls as one pass over the script takes.
     let calls = 3 * script.rows() as u64 + 6 * script.transactions.len() as u64 + 20;
@@ -98,12 +116,56 @@ fn scenario(seed: u64, script: &Script) -> Scenario {
     }
     // From a commit per source transaction to more rows than the mailbox holds.
     let batch_rows = [1, 3, 50, 1000, 4000][rng.below(5) as usize];
+
+    // What the first start finds has a sequence of its own, so that the rest of a seed's
+    // scenario is what it was before there were snapshots. A log cannot take a snapshot
+    // (`cdc_core::Sink::advance`), and a disaster is refused by a sink that was in use.
+    let mut rng = Rng::new(seed ^ 0x3C6E_F372_FE94_F82B);
+    let first = match rng.below(4) {
+        _ if disaster.is_some() => First::Ready,
+        0 | 1 if mode.atomic() => First::Snapshot {
+            unlisted: rng.one_in(3).then(|| {
+                let tables = &script.relations;
+                tables[rng.below(tables.len() as u64) as usize].oid
+            }),
+            chunk_rows: [1, 3, 8, 1000][rng.below(4) as usize],
+        },
+        2 => First::SlotOnly,
+        _ => First::Ready,
+    };
+    let mut faults = faults;
+    if first != First::Ready {
+        faults.snapshot_lost = [0, 2, 4][rng.below(3) as usize];
+        // The part before the stream is a few dozen calls of the thousands a pass takes:
+        // lives that are cut short there, before the others.
+        let mut early = vec![];
+        for _ in 0..rng.below(4) {
+            let at = Some(rng.between(1, 70));
+            early.push(match rng.below(6) {
+                0 | 1 => Plan {
+                    stop_at: at,
+                    ..Plan::default()
+                },
+                2 => Plan {
+                    rival_at: at,
+                    ..Plan::default()
+                },
+                _ => Plan {
+                    crash_at: at,
+                    ..Plan::default()
+                },
+            });
+        }
+        early.append(&mut lives);
+        lives = early;
+    }
     Scenario {
         mode,
         batch_rows,
         faults,
         lives,
         disaster,
+        first,
     }
 }
 
@@ -176,16 +238,25 @@ fn run_as(seed: u64, careless: Option<()>) -> (World, Result<(), String>) {
         // What makes the rule necessary: a commit the pipeline gave up is stored after the
         // pipeline has read where to start.
         scenario.faults.commit_hangs = 20;
+        scenario.first = First::Ready;
     }
     let world = World::new(script, scenario.mode, seed);
+    match scenario.first {
+        First::Ready => {}
+        First::SlotOnly => world.unstarted(None, 1),
+        First::Snapshot {
+            unlisted,
+            chunk_rows,
+        } => world.unstarted(unlisted, chunk_rows),
+    }
     if careless.is_some() {
         world.set_careless();
     }
     world.set_faults(scenario.faults);
     let result = play(&world, &scenario, seed).map_err(|what| {
         format!(
-            "seed {seed} ({:?}, batch of {} rows, {:?}): {what}",
-            scenario.mode, scenario.batch_rows, scenario.faults
+            "seed {seed} ({:?}, {:?}, batch of {} rows, {:?}): {what}",
+            scenario.mode, scenario.first, scenario.batch_rows, scenario.faults
         )
     });
     (world, result)
@@ -195,6 +266,14 @@ fn play(world: &World, scenario: &Scenario, seed: u64) -> Result<(), String> {
     let fail = |what: String| Err(what);
     let settings = Settings {
         batch_rows: scenario.batch_rows,
+        snapshot: match scenario.first {
+            First::SlotOnly => SnapshotMode::Never,
+            First::Ready | First::Snapshot { .. } => SnapshotMode::Initial,
+        },
+        // A server that does not answer is given up sooner than the five minutes a real
+        // one gets: a table of a thousand chunks is read in many runs here, and each of
+        // them may meet one.
+        snapshot_start: Duration::from_secs(20),
     };
 
     for (n, plan) in scenario.lives.iter().enumerate() {
@@ -260,7 +339,7 @@ fn summary(world: &World) -> String {
     let count = |wanted: fn(&Record) -> bool| state.record.iter().filter(|r| wanted(r)).count();
     format!(
         "{:?}: {} transactions, {} rows, {} stored; {} opens, {} crashes, {} stops, \
-         {} lost connections, {} failed commits",
+         {} lost connections, {} failed commits, {} snapshots",
         state.mode,
         state.script.transactions.len(),
         state.script.rows(),
@@ -270,6 +349,7 @@ fn summary(world: &World) -> String {
         count(|r| matches!(r, Record::StopRequested { .. })),
         count(|r| matches!(r, Record::SourceLost)),
         count(|r| matches!(r, Record::CommitFailed { .. })),
+        count(|r| matches!(r, Record::SnapshotTaken { .. })),
     )
 }
 
@@ -349,6 +429,73 @@ fn a_sink_that_does_not_compare_its_position_is_caught() {
     );
 }
 
+/// What the seeds do to the part before the stream. Without this test they could all pass
+/// with snapshots that were never cut short.
+#[test]
+fn snapshots_are_cut_short_and_taken_up_again() {
+    let (mut taken, mut again, mut held, mut lost, mut crashed) = (0, 0, 0, 0, 0);
+    let (mut slots, mut untold, mut at_commit, mut left_out, mut unlisted) = (0, 0, 0, 0, 0);
+    for seed in 1..=400 {
+        let world = simulate(seed).unwrap_or_else(|e| panic!("{e}"));
+        let state = world.state();
+        let count = |wanted: fn(&Record) -> bool| state.record.iter().filter(|r| wanted(r)).count();
+        let snapshots = count(|r| matches!(r, Record::SnapshotTaken { held: false, .. }));
+        slots += count(|r| matches!(r, Record::SlotCreated { .. })).min(1);
+        untold += count(|r| matches!(r, Record::SlotCreated { told: false, .. })).min(1);
+        if snapshots == 0 {
+            continue;
+        }
+        taken += 1;
+        again += usize::from(snapshots > 1);
+        held += count(|r| matches!(r, Record::SnapshotTaken { held: true, .. })).min(1);
+        lost += count(|r| matches!(r, Record::SnapshotLost)).min(1);
+        // The process died before the first table was done.
+        let done = |r: &Record| matches!(r, Record::Opened { .. });
+        let stream = state.record.iter().position(done).unwrap_or(usize::MAX);
+        let died = |r: &Record| matches!(r, Record::Crashed { .. });
+        crashed += usize::from(
+            state
+                .record
+                .iter()
+                .position(died)
+                .is_some_and(|at| at < stream),
+        );
+        // A snapshot made exactly where a transaction commits that changed the table, and
+        // one that showed changes the slot still sends.
+        let from = |oid: u32| {
+            let table = state.snapshots.iter().find(|t| t.table.oid == oid)?;
+            match table.progress {
+                cdc_core::Progress::Done { from, .. } => Some(from),
+                _ => None,
+            }
+        };
+        let events = state.script.events();
+        let stream = events.iter().filter(|e| e.position >= state.slot_origin);
+        let (mut exact, mut before, mut free) = (false, false, false);
+        for event in stream {
+            match from(event.relation.oid) {
+                Some(from) => {
+                    exact |= event.position == from;
+                    before |= event.position < from;
+                }
+                None => free = true,
+            }
+        }
+        at_commit += usize::from(exact);
+        left_out += usize::from(before);
+        unlisted += usize::from(free);
+    }
+    println!(
+        "snapshots: {taken} of 400 seeds; taken again in {again}, read on in {held}, lost in \
+         {lost}, process died in {crashed}; a commit at the snapshot's position in {at_commit}, \
+         changes left out in {left_out}, a table without a snapshot in {unlisted}; slot created \
+         in {slots}, without the answer in {untold}"
+    );
+    assert!(taken >= 80 && again >= 40 && held >= 30 && lost >= 15 && crashed >= 30);
+    assert!(at_commit >= 8 && left_out >= 50 && unlisted >= 10);
+    assert!(slots >= 150 && untold >= 10);
+}
+
 #[test]
 fn a_seed_repeats_exactly() {
     let mut eventful = 0;
@@ -382,6 +529,7 @@ fn scenarios_cover_every_sink_and_every_disruption() {
     let (mut modes, mut crashes, mut stops, mut rivals) = (vec![], 0, 0, 0);
     let mut batches = vec![];
     let mut disasters = vec![];
+    let (mut snapshots, mut slots) = (0, 0);
     for seed in 1..=200 {
         let script = Script::generate(seed, Shape::default());
         let scenario = scenario(seed, &script);
@@ -403,7 +551,13 @@ fn scenarios_cover_every_sink_and_every_disruption() {
             .filter(|p| p.rival_at.is_some())
             .count();
         disasters.extend(scenario.disaster);
+        match scenario.first {
+            First::Ready => {}
+            First::SlotOnly => slots += 1,
+            First::Snapshot { .. } => snapshots += 1,
+        }
     }
+    assert!(snapshots > 40 && slots > 25, "{snapshots} {slots}");
     assert!(SinkMode::ALL.iter().all(|mode| modes.contains(mode)));
     assert!(batches.contains(&1) && batches.contains(&1000) && batches.contains(&4000));
     assert!(
