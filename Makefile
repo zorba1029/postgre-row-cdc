@@ -1,4 +1,4 @@
-.PHONY: check sim build up smoke live verify verifier-check faults kafka-sink kafka-faults kafka-contract bench kafka-bench round-trips versions kafka-precheck down
+.PHONY: check sim build up smoke live verify verifier-check faults kafka-sink kafka-faults kafka-contract bench kafka-bench round-trips versions kafka-precheck snapshot-precheck down
 
 BIG_ROWS ?= 1000000
 ROUNDS ?= 12
@@ -101,6 +101,11 @@ versions:
 
 kafka-precheck:
 	sh experiments/kafka-precheck/run.sh
+
+# What PostgreSQL does with a slot's exported snapshot (notes/v0.7-spec.md 8). VERSIONS="15 19" for some.
+VERSIONS ?= 15 16 17 18 19
+snapshot-precheck:
+	for v in $(VERSIONS); do PG_VERSION=$$v sh experiments/snapshot-precheck/run.sh || exit 1; done
 
 down:
 	docker compose stop
