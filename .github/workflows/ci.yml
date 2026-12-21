@@ -73,3 +73,44 @@ jobs:
           name: faults-logs
           path: target/faults-logs
           retention-days: 7
+
+  # The Kafka sink against a real broker (Apache Kafka 4.4.0) and a real PostgreSQL 17: the
+  # sink contract, setup, events, crash points, one writer, then the verifier reading Kafka.
+  kafka-sink:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: The Kafka sink
+        run: make kafka-sink
+      - name: Keep the logs of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kafka-sink-logs
+          path: target/kafka-sink-logs
+          retention-days: 7
+
+  # The load generator under injected faults on the Kafka path, then the verifier on Kafka.
+  kafka-faults:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Faults on the Kafka path
+        run: make kafka-faults BIG_ROWS=100000
+      - name: Keep the logs of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kafka-faults-logs
+          path: target/kafka-faults-logs
+          retention-days: 7

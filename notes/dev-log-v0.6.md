@@ -294,3 +294,23 @@ Kafka 경로의 지연, 유휴 비용, 적재 처리량을 재고 개발용 Sink
 
 - 스크립트의 변수 이름 `tool`이 `scripts/broker.sh`의 함수 `kafka`가 쓰는 전역 변수와 같아, 브로커를 시작한 뒤 값이 `topics`로 바뀌었다. 측정 도구 대신 없는 명령이 실행됐고 오류 출력을 버리고 있어서, 첫 시험 실행은 음수의 시간을 결과로 냈다. 변수 이름을 바꾸고, 도구의 오류를 남기고, 도구가 시각을 내지 않으면 실패하게 했다.
 - `sed`의 `\t`를 탭으로 썼다(macOS의 `sed`에서는 탭이 아니다). Step 3에서 한 번 한 실수다. `awk`로 바꿨다.
+
+## Step 8: CI, README, `CLAUDE.md` (2026-12-21)
+
+CI가 Kafka 경로를 실행한다(조건 15). 문서를 Phase가 끝난 상태에 맞췄다.
+
+### 한 것
+
+- `.github/workflows/ci.yml`: 작업 둘을 더했다. `kafka-sink`는 `make kafka-sink`, `kafka-faults`는 `make kafka-faults BIG_ROWS=100000`이다. 실패하면 로그 디렉터리를 아티팩트로 남긴다. 작업은 여섯이 되었다.
+- `README.md`: 첫 문단, Kafka Sink의 처리 규칙과 한계, CI가 실행하는 것.
+- `CLAUDE.md`: Phase 6이 끝난 상태, CI의 작업 여섯.
+- `notes/v0.6-spec.md`의 상태, `notes/pg-row-dev-plan-spec.md`의 Phase 6 제목.
+
+### 정한 것
+
+- CI의 `kafka-faults`는 큰 트랜잭션을 10만 행으로 줄인다. `verify` 작업이 `BIG_ROWS=100000`을 쓰는 것과 같은 이유(러너의 시간)다. 100만 행은 로컬의 `make kafka-faults`가 확인한다.
+- `make kafka-bench`와 `make kafka-contract`는 CI에 넣지 않는다. 측정은 러너에서 의미가 없고, 실험은 이 Phase의 코드를 쓰지 않는다.
+
+### 확인한 것, 실행하지 않은 것
+
+이 커밋의 CI 결과와 Phase의 끝에 한 PostgreSQL 버전별 실행(`make versions`)의 결과는 다음 커밋에서 이 항목 아래와 `notes/results-v0.6.md`에 적는다.
