@@ -4,9 +4,9 @@
 use crate::source_url;
 use anyhow::{anyhow, bail, Result};
 use cdc_core::{lsn, Change, SLOT};
+use cdc_json as event;
 use pgwire_replication::{Lsn, ReplicationEvent};
 use postgres::Client;
-use sink_postgres::event;
 use source_postgres::{
     pgoutput::{from_postgres_time, Decoder},
     streaming::replication_config,

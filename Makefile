@@ -1,4 +1,4 @@
-.PHONY: check sim build up smoke live verify verifier-check faults kafka-contract bench round-trips versions down
+.PHONY: check sim build up smoke live verify verifier-check faults kafka-sink kafka-faults kafka-contract bench kafka-bench round-trips versions kafka-precheck down
 
 BIG_ROWS ?= 1000000
 ROUNDS ?= 12
@@ -58,6 +58,21 @@ verifier-check: build
 faults: build
 	sh scripts/faults.sh
 
+# The Kafka sink on a throw-away source and broker (ports 55439, 55449, 55497-55499): the sink
+# contract on the broker, setup and start check, events end to end, crash points, the batch
+# limit, one writer; then the verifier reading Kafka: typed values and TRUNCATE (multi), the
+# seeded workload on topics of 1 and of 3 partitions (load), a sink damaged on purpose (damage).
+# About 10 minutes. ONLY="setup one" runs some.
+kafka-sink:
+	sh scripts/kafka-sink.sh
+
+# Faults on the Kafka path (notes/v0.6-spec.md 3.10): the load runs while the pipeline is
+# killed, source and broker are restarted, the network is disturbed and a second pipeline
+# takes the sink; then one large transaction with the broker frozen. The verifier reads Kafka
+# afterwards. Ports 55461-55467, about 15 minutes. ONLY="crash two" runs some.
+kafka-faults:
+	sh scripts/kafka-faults.sh
+
 # The sink contract on Kafka (notes/kafka-contract-report.md): a throw-away broker on port
 # 55492, about 25 minutes. Builds experiments/kafka-contract, which is not in the workspace.
 kafka-contract:
@@ -70,12 +85,22 @@ bench:
 	cargo build --release --locked --workspace --bins
 	sh scripts/bench.sh
 
+# The same for the Kafka path, in throw-away containers on ports 55468, 55469 and 55481-55483.
+# BATCHES="1 1000 100000" measures the backlogs with these values of CDC_BATCH_ROWS.
+kafka-bench:
+	cargo build --release --locked --workspace --bins
+	cargo build --release --locked -p verifier --example kafka_bench
+	sh scripts/kafka-bench.sh
+
 round-trips:
 	cargo build --release --locked --workspace --bins
 	sh scripts/round-trips.sh
 
 versions:
 	sh scripts/versions.sh
+
+kafka-precheck:
+	sh experiments/kafka-precheck/run.sh
 
 down:
 	docker compose stop

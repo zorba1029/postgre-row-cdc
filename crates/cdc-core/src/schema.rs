@@ -1,11 +1,28 @@
-//! Numbering the versions of each table's schema (notes/v0.5-spec.md 3.4).
+//! Numbering the versions of each table's schema (notes/v0.5-spec.md 3.4), the same way
+//! in every sink (notes/v0.6-spec.md 3.6).
 //!
-//! The sink reads the newest version of every table when it opens and decides from then on
-//! in memory, without asking the server. A version made in a sink transaction belongs to
+//! A sink reads the newest version of every table when it opens and decides from then on
+//! in memory, without asking its store. A version made in a sink transaction belongs to
 //! that transaction: it is kept when the transaction commits and forgotten when it does not.
-use crate::event::same_schema;
-use cdc_core::{Lsn, Relation};
+use crate::{Lsn, Relation};
 use std::{collections::HashMap, sync::Arc};
+
+/// Whether two definitions are the same version of a table: what the server sent is equal.
+/// The names of types are not compared; for built-in types they come from a table in this
+/// program, and correcting that table must not make new versions.
+pub fn same_schema(a: &Relation, b: &Relation) -> bool {
+    a.oid == b.oid
+        && a.schema == b.schema
+        && a.name == b.name
+        && a.identity == b.identity
+        && a.columns.len() == b.columns.len()
+        && a.columns.iter().zip(&b.columns).all(|(x, y)| {
+            x.name == y.name
+                && x.type_oid == y.type_oid
+                && x.type_mod == y.type_mod
+                && x.is_key == y.is_key
+        })
+}
 
 #[derive(Clone)]
 struct Version {
@@ -112,7 +129,7 @@ impl Versions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cdc_core::Column;
+    use crate::Column;
 
     fn table(oid: u32, columns: &[&str]) -> Arc<Relation> {
         Arc::new(Relation {

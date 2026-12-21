@@ -3,6 +3,7 @@
 mod decoding;
 mod events;
 mod journal;
+mod kafka;
 mod schemas;
 mod state;
 
@@ -28,6 +29,14 @@ verifier schemas [FILE...]
     the columns of its version, the newest version equal to the source's catalog. With the
     journals of `producer load`: every DDL that changed a table made one version, with the
     schema the journal recorded
+verifier kafka
+    read the Kafka sink that VERIFIER_KAFKA_URL names (kafka://<host:port>/<prefix>) to its
+    end as a consumer of committed records; check that no event is read twice, that every
+    partition is in the order of the source, that every event is in the partition of its key
+    and nothing is committed beyond the sink's position; and store a copy in the database
+    VERIFIER_SINK_URL names, for the comparisons above. That database must hold nothing else
+verifier kafka position
+    print the position the Kafka sink recorded last (position lsn=… generation=… owner=…)
 
   VERIFIER_SOURCE_URL  where the published tables are; a role that may read them and replicate (cdc_verifier)
   VERIFIER_SINK_URL    where the stored events are
@@ -53,6 +62,12 @@ fn sink() -> Result<Client> {
     connect("VERIFIER_SINK_URL", LAB_SINK)
 }
 
+/// The Kafka sink to read.
+fn kafka_url() -> Result<String> {
+    env::var("VERIFIER_KAFKA_URL")
+        .context("VERIFIER_KAFKA_URL is not set: kafka://<host:port>/<prefix>")
+}
+
 fn work() -> Result<Client> {
     let mut work = connect("VERIFIER_WORK_URL", LAB_WORK)?;
     // "does not exist, skipping" for everything a first run drops.
@@ -68,12 +83,16 @@ enum Command {
     Events { wait: Duration, keep: bool },
     Journal(Vec<PathBuf>),
     Schemas(Vec<PathBuf>),
+    Kafka,
+    KafkaPosition,
 }
 
 fn parse(args: &[String]) -> Result<Command> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     Ok(match words.as_slice() {
         ["state"] => Command::State,
+        ["kafka"] => Command::Kafka,
+        ["kafka", "position"] => Command::KafkaPosition,
         ["schemas", files @ ..] => Command::Schemas(files.iter().map(PathBuf::from).collect()),
         ["reference", "start"] => Command::ReferenceStart,
         ["reference", "stop"] => Command::ReferenceStop,
@@ -127,6 +146,15 @@ fn run(command: Command) -> Result<bool> {
             print!("{outcome}");
             Ok(outcome.matches())
         }
+        Command::KafkaPosition => {
+            println!("{}", kafka::position_line(&kafka_url()?)?);
+            Ok(true)
+        }
+        Command::Kafka => {
+            let outcome = kafka::run(&kafka_url()?, &mut sink()?)?;
+            print!("{outcome}");
+            Ok(outcome.matches())
+        }
         Command::Journal(files) => {
             let outcome = journal::run(&files, &mut sink()?, &mut work()?)?;
             print!("{outcome}");
@@ -172,6 +200,8 @@ mod tests {
     #[test]
     fn commands() {
         assert_eq!(parsed("state").unwrap(), Command::State);
+        assert_eq!(parsed("kafka").unwrap(), Command::Kafka);
+        assert_eq!(parsed("kafka position").unwrap(), Command::KafkaPosition);
         assert_eq!(parsed("schemas").unwrap(), Command::Schemas(vec![]));
         assert_eq!(
             parsed("schemas a").unwrap(),
@@ -200,6 +230,7 @@ mod tests {
         for wrong in [
             "",
             "state x",
+            "kafka x",
             "reference",
             "events --wait",
             "events --wait x",

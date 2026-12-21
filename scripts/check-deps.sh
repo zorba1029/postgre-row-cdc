@@ -12,15 +12,28 @@ fi
 # cdc-engine knows the outside through cdc-core only: no database driver, no source or sink
 # implementation.
 drivers=$(cargo tree --locked -p cdc-engine -e normal --prefix none |
-  grep -E '^(postgres|tokio-postgres|pgwire-replication|source-postgres|sink-postgres|rdkafka) ' || :)
+  grep -E '^(postgres|tokio-postgres|pgwire-replication|source-postgres|sink-postgres|sink-kafka|rdkafka) ' || :)
 if [ -n "$drivers" ]; then
   echo "cdc-engine must not depend on:" >&2
   echo "$drivers" | sort -u >&2
   exit 1
 fi
+# A source or a sink knows the pipeline through cdc-core only, and no other source or sink.
+# The PostgreSQL sink also uses the JSON encoder; the Kafka sink is handed an encoder.
+for rule in 'source-postgres:cdc-engine|cdc-json|sink-postgres|sink-kafka|rdkafka' \
+  'sink-postgres:cdc-engine|source-postgres|sink-kafka|pgwire-replication|rdkafka' \
+  'sink-kafka:cdc-engine|cdc-json|source-postgres|sink-postgres|postgres|tokio-postgres|pgwire-replication'; do
+  crate=${rule%%:*}
+  others=$(cargo tree --locked -p "$crate" -e normal --prefix none | grep -E "^(${rule#*:}) " || :)
+  if [ -n "$others" ]; then
+    echo "$crate must not depend on:" >&2
+    echo "$others" | sort -u >&2
+    exit 1
+  fi
+done
 # The verifier shares no code with what it checks.
 shared=$(cargo tree --locked -p verifier -e normal --prefix none |
-  grep -E '^(cdc-core|cdc-engine|source-postgres|sink-postgres|pgwire-replication) ' || :)
+  grep -E '^(cdc-core|cdc-engine|cdc-json|source-postgres|sink-postgres|sink-kafka|pgwire-replication) ' || :)
 if [ -n "$shared" ]; then
   echo "verifier must not depend on:" >&2
   echo "$shared" | sort -u >&2

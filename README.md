@@ -1,7 +1,7 @@
 # postgre-row-cdc
 
 주문 앱은 일반 SQL만 실행한다. `cdc`가 PostgreSQL의 WAL에서 커밋된 행 변경을 읽어
-다른 PostgreSQL 서버에 이벤트로 저장한다. 앱의 이벤트 발행 코드나 DB 트리거는 필요 없고,
+다른 PostgreSQL 서버나 Kafka에 이벤트로 저장한다. 앱의 이벤트 발행 코드나 DB 트리거는 필요 없고,
 원본 DB에는 아무것도 쓰지 않는다. Publication에 든 테이블 전부가 대상이며, 테이블의 스키마가
 바뀌면 스키마 버전으로 기록하고 계속 진행한다. PostgreSQL 15–19에서 검증했다.
 
@@ -20,6 +20,10 @@ flowchart LR
 Rust stable과 Docker Compose v2가 필요하다. 같은 프로젝트 폴더에서 실행한다.
 실습 환경은 서버 둘이다: 원본 127.0.0.1:55432(`row_lab`), Sink 127.0.0.1:55436(`row_sink`).
 접속 대상은 환경 변수(`CDC_SOURCE_URL`, `CDC_SINK_URL`, `CDC_SOURCE_ADMIN_URL`)로 바꾼다. 주지 않으면 실습 환경을 쓴다.
+
+`CDC_BATCH_ROWS`(기본 1000)는 묶음 상한이다: 지난 커밋 뒤에 받은 행이 이 수에 이르면 받고 있는 소스 트랜잭션의 끝에서 Sink에 커밋한다.
+
+`CDC_SINK_URL=kafka://<호스트:포트>/<접두어>`를 주면 Kafka에 쓴다(v0.6). Kafka 4.4.0 브로커 1대에서 검증했다. `cdc setup sink`가 `<접두어>.checkpoint`와 `<접두어>.schemas` 토픽을 만들고, 이벤트는 테이블마다 `<접두어>.<스키마>.<테이블>` 토픽에 행의 식별자를 키로 하여 쓴다. 토픽을 읽는 쪽은 `isolation.level=read_committed`를 써야 한다. `verifier kafka`는 `VERIFIER_KAFKA_URL`의 Sink를 끝까지 읽어 Kafka에서만 생길 수 있는 문제(파티션 안의 중복과 순서, 키와 파티션, TRUNCATE의 사본, 위치보다 뒤의 이벤트)를 검사하고, `VERIFIER_SINK_URL`의 데이터베이스에 사본을 만들어 나머지 네 검사가 그것을 읽게 한다. 그 데이터베이스에는 다른 것이 없어야 한다. 설계는 [notes/v0.6-spec.md](notes/v0.6-spec.md)에 있다.
 
 ### 터미널 1 · 준비와 변경 감시
 
@@ -82,6 +86,74 @@ N번째 실행을 뜻하며 재연결할 때마다 1씩 늘어난다. 표시할 
 결과 조회는 ./target/debug/cdc inspect 로 할 수 있다.
 실습이 끝나면 docker compose stop 으로 DB를 정지한다.
 
+## 테이블의 종류와 위치
+
+테이블은 세 종류이고 두 서버에 나뉘어 있다. 원본에는 이 프로젝트가 만든 테이블이 없고, Sink에는 사용자 테이블이 없다.
+
+| 종류 | 원본(Source) 서버 | Sink 서버 |
+|---|---|---|
+| A. 사용자 테이블 (가상 업무 시나리오) | `orders`, `order_items`, `accounts`, `type_lab` | 없음 |
+| B. PostgreSQL이 원래 가진 것 (WAL과 복제용) | `pg_publication`, `pg_publication_rel`, `pg_replication_slots`, `pg_stat_replication` 등 | 있지만 `cdc`가 쓰지 않는다 |
+| C. 이 프로젝트가 CDC용으로 만든 테이블 | 없음 | `row_events`, `row_schemas`, `row_checkpoint` |
+
+~~~
+원본 서버                                         Sink 서버
+─────────────────────────────                   ────────────────────────────
+A. orders 등에 INSERT/UPDATE/DELETE
+        │ (PostgreSQL이 기록)
+        ▼
+   WAL 파일 ──(B. 슬롯·publication이 범위 결정)--> cdc --> C. row_events
+                                                          C. row_schemas
+                                                          C. row_checkpoint
+~~~
+
+### A. 사용자 테이블 (원본)
+
+업무 애플리케이션의 테이블을 흉내 낸 것이며 `sql/source.sql`이 만든다. `cdc`는 이 테이블을 읽거나 쓰지 않고, 이 테이블의 변경이 기록된 WAL만 읽는다. Publication `row_lab_pub`에 든 테이블만 수집한다.
+
+| 테이블 | 가상 시나리오 | 이 테이블로 확인하는 것 |
+|---|---|---|
+| `orders` | 주문의 생성, 상태 변경, 삭제 | 식별자 설정 `FULL` |
+| `order_items` | 주문의 품목 | 두 컬럼 기본 키, 긴 값(TOAST) |
+| `accounts` | 계좌 잔액 | 기본 키 없이 유일 인덱스로 식별(`USING INDEX`) |
+| `type_lab` | 업무 의미 없음 | 타입별 값의 변환 |
+
+부하 생성기(`producer load`)가 만드는 `load_r<실행>_s<세션>`, `load_r<실행>_s<세션>_log`도 원본의 사용자 테이블이며 Publication에 추가된다. `load_other`는 Publication 밖에 두어, 수집되지 않는지 확인하는 데 쓴다.
+
+### B. PostgreSQL이 원래 가진 것
+
+모든 PostgreSQL 서버에 처음부터 있으며 이 프로젝트는 읽기만 한다. 이름이 `pg_` 또는 `information_schema.`로 시작한다.
+
+| 이름 | 실체 | 내용 |
+|---|---|---|
+| `pg_publication`, `pg_publication_rel` | 카탈로그 테이블 | Publication과 거기에 든 테이블 |
+| `pg_publication_tables` | 뷰 | 위 둘을 합쳐 보여 준다 |
+| `pg_replication_slots` | 뷰 | 슬롯의 목록과 위치 |
+| `pg_stat_replication` | 뷰 | 접속해 있는 복제 연결의 상태 |
+| `pg_class`, `pg_attribute`, `pg_type`, `pg_index` | 카탈로그 테이블 | 테이블, 컬럼, 타입, 인덱스의 정의 |
+
+다음은 테이블이 아니다.
+
+- WAL은 서버 데이터 디렉터리의 `pg_wal/` 아래 파일이다. SQL로 조회하지 않고 복제 연결로 받는다.
+- 슬롯은 서버가 `pg_replslot/`에 저장하는 상태이고, `pg_replication_slots`는 그것을 보여 주는 뷰다.
+- `pg_lsn`은 WAL 위치를 나타내는 타입이고, `pg_current_wal_lsn()` 등은 함수다.
+
+`cdc setup source`가 원본에 만드는 것은 테이블이 아닌 객체다: Publication `row_lab_pub`, 슬롯 `row_lab_slot`, 계정 `cdc_replicator`와 `cdc_verifier`. 이들은 위 카탈로그에 기록된다.
+
+### C. 이 프로젝트가 만든 테이블 (Sink)
+
+`cdc setup sink`가 `sql/sink.sql`로 만든다. `cdc`가 실행 중에 쓰는 테이블은 이 셋뿐이다.
+
+| 테이블 | 내용 | 행의 단위 |
+|---|---|---|
+| `row_events` | 변경 이벤트(JSON). 키는 `(commit_lsn, event_index)` | 변경 한 건 |
+| `row_schemas` | 원본 테이블의 스키마 버전 | 테이블의 버전 하나 |
+| `row_checkpoint` | 어느 원본의 어디까지 저장했는지, 어느 실행이 Sink를 쓰는지 | 슬롯 하나 |
+
+### 그 밖: 검증 도구의 작업 테이블
+
+`verifier`는 스키마 `verifier_work`와 `verifier_ref`에 작업 테이블을 만들고 실행할 때마다 다시 만든다. 원본이나 Sink의 데이터베이스가 아닌 별도의 데이터베이스 `row_verify`에 두며(`sql/sink-instance.sql`), 실습 환경에서는 이 데이터베이스가 Sink와 같은 서버에 있다. `verifier reference start`는 원본에 `test_decoding` 슬롯을 하나 더 만들고 비교가 끝나면 지운다. 검증 스크립트가 임시 컨테이너에 만드는 테이블(`other`, `keep`, `evolve` 등)도 여기에 속한다. 이들은 `cdc`의 동작에 필요하지 않다.
+
 ## 저장소 구조
 
 Cargo 워크스페이스다. 실행 파일은 `cdc`(v0.2까지의 이름은 `consumer`)와 `producer`다.
@@ -92,11 +164,13 @@ Cargo 워크스페이스다. 실행 파일은 `cdc`(v0.2까지의 이름은 `con
 | `crates/cdc-engine` | Receiver Actor, Sink Actor, Supervisor. DB 드라이버에 의존하지 않는다 |
 | `crates/source-postgres` | 복제 스트림(`PgSource`), pgoutput 디코더, 슬롯 상태 조회 |
 | `crates/sink-postgres` | 결과 저장(`PgSink`), JSON 이벤트(형식 2), 스키마 버전의 번호 매기기 |
+| `crates/cdc-json` | 이벤트와 스키마 버전을 JSON으로 바꾼다(형식 2). 레코드를 저장하는 Sink에 주는 `JsonEncoder` |
+| `crates/sink-kafka` | Kafka Sink(`KafkaSink`): 커밋 하나가 Kafka 트랜잭션 하나, 테이블마다 토픽, 위치 토픽과 스키마 토픽 |
 | `crates/cdc-telemetry` | 로그 초기화 |
 | `crates/cdc-testkit` | 시험용: 가짜 소스, 메모리 Sink, 고장 주입, 불변식 검사기. DB 없이 엔진을 실행한다 |
 | `apps/cdc` | CLI, 소스와 Sink의 조합(`PgConnector`), `setup`, `tap` |
 | `apps/producer` | 주문 생성기. `load`는 시드로 정해지는 부하를 만들고 트랜잭션마다 결과를 기록한다 |
-| `apps/verifier` | Sink를 원본과 대조한다: 최종 상태, 건별(`test_decoding` 기준 슬롯), 부하 기록, 스키마 기록. 엔진의 코드를 쓰지 않는다 |
+| `apps/verifier` | Sink를 원본과 대조한다: 최종 상태, 건별(`test_decoding` 기준 슬롯), 부하 기록, 스키마 기록. Kafka Sink는 직접 읽어 사본을 만든 뒤 대조한다. 엔진의 코드를 쓰지 않는다 |
 | `experiments/kafka-contract` | Sink 계약을 Kafka에서 확인한 실험. 워크스페이스 밖이다 |
 | `sql/` | `source.sql`(실습 테이블 넷과 Publication), `sink.sql`(이벤트, 스키마 버전, 체크포인트), `sink-instance.sql` |
 
@@ -127,7 +201,12 @@ DB 없이 실행하는 고장 시뮬레이션은 `make sim SEEDS=5000`이다. �
 | `make bench` | 릴리스 빌드로 지연, 유휴 비용, 적재 처리량을 측정한다. `RTT_MS=20`은 엔진과 각 서버 사이에 왕복 지연을 준다. 결과는 [notes/measurement.md](notes/measurement.md) |
 | `make round-trips` | 왕복 지연을 준 실행과 주지 않은 실행의 지연을 비교해 Sink 트랜잭션이 왕복 2회인지 본다 |
 | `make versions` | PostgreSQL 15–19 각각에서 `verifier-check`, 줄인 `verify`, `faults`를 실행한다. 버전 하나에 약 19분. `PG_VERSION=16 make verify`처럼 한 버전만 줄 수도 있다 |
-| `make kafka-contract` | Sink 계약을 임시 Kafka 브로커에서 확인한다. 약 25분. 결과는 [notes/kafka-contract-report.md](notes/kafka-contract-report.md) |
+| `make kafka-sink` | Kafka Sink를 임시 소스와 브로커(포트 55439, 55449, 55497–55499)에서 확인한다: 브로커에서의 Sink 계약, 초기화와 시작 검사, 키와 파티션과 TRUNCATE와 스키마 버전, 네 중단 지점, 묶음 상한, 다른 파이프라인의 인수, 그리고 `verifier`가 Kafka를 읽어 하는 검사(`multi`, 파티션 1개와 3개에서의 `load`, 손상 검출 `damage`). 약 10분 |
+| `make kafka-faults` | Kafka 경로의 고장 주입(포트 55461–55467): 부하가 계속되는 동안 파이프라인 강제 종료, 원본과 브로커의 재시작, 네트워크 단절과 지연, 다른 파이프라인의 인수를 일으키고, 브로커를 멈춘 채 100만 행 트랜잭션을 넣는다. 끝에 `verifier`가 Kafka를 읽어 검사한다. 약 20분 |
+| `make kafka-bench` | Kafka 경로의 지연, 유휴 비용, 적재 처리량을 릴리스 빌드로 측정한다(포트 55468, 55469, 55481–55483). `BATCHES="1 1000"`은 묶음 상한별로 잰다. 결과는 [notes/measurement.md](notes/measurement.md) |
+| `make kafka-contract` | (Phase 4의 실험) Sink 계약을 임시 Kafka 브로커에서 확인한다. 약 25분. 결과는 [notes/kafka-contract-report.md](notes/kafka-contract-report.md) |
+
+CI(`.github/workflows/ci.yml`)는 push와 PR마다 여섯 작업을 실행한다: `check`, `sim`(실행마다 다른 20,000 시드), `verify`(`verifier-check`와 줄인 `verify`), `faults`, `kafka-sink`, `kafka-faults`(큰 트랜잭션은 10만 행).
 
 위 명령은 모두 전용 임시 컨테이너를 쓰며 실습 환경을 건드리지 않는다. 긴 실행 중에 장비가 절전에 들어가면 컨테이너 런타임이 멈출 수 있으므로 macOS에서는 `caffeinate -i make faults`처럼 실행한다. 실행 중에 컨테이너 런타임을 다시 시작하면 검사가 실패한다.
 
@@ -153,4 +232,5 @@ smoke.sh는 직접 SQL 변경, 롤백, 결과 저장 직후 강제 종료 및 �
 - Sink 트랜잭션 하나는 서버와의 왕복 2회다(묶음이 500행을 넘으면 500행마다 1회 추가).
 - 저장 형식이 Phase 4의 것(형식 1)인 Sink는 그대로 쓸 수 없다. `cdc setup sink`가 알려 주며, Sink를 비우고 슬롯을 다시 만들어야 한다.
 - `cdc`가 오래 멈춰 있으면 슬롯이 WAL을 붙잡는다. 접속은 로컬 실습용이며 TLS를 사용하지 않는다.
+- Kafka Sink: 엔진의 커밋 하나가 Kafka 트랜잭션 하나이며 이벤트, 새 스키마 버전, 위치 레코드를 함께 쓴다. 테이블마다 토픽 하나, 키는 행의 식별자다. 식별자가 `FULL`이나 `NOTHING`인 테이블은 키가 없어 파티션 0만 쓴다. TRUNCATE는 모든 파티션에 하나씩 쓴다. 소비자는 `isolation.level=read_committed`로 읽어야 하며, 그렇게 읽으면 중복이 없다. 원본 트랜잭션 하나는 Kafka 트랜잭션의 제한 시간(기본 15분) 안에 끝나야 한다. 삭제 표식(tombstone)은 쓰지 않는다. 브로커 한 대, 복제 없음, 암호화와 인증 없음에서만 검증했다. 남은 것은 [notes/v0.6-spec.md](notes/v0.6-spec.md) 6장에 있다.
 - 상용 수준과의 차이는 [notes/v0.5-spec.md](notes/v0.5-spec.md) 6장과 [notes/v0.4-spec.md](notes/v0.4-spec.md) 6장에 단계별로 적혀 있다.

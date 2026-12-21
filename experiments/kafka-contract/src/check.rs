@@ -105,7 +105,7 @@ pub fn view(
             return;
         };
         let ordinal = shape.ordinal(transaction, row);
-        let expected = sink_postgres::event::to_json(
+        let expected = cdc_json::to_json(
             &relation,
             Op::Insert,
             &Old::None,

@@ -1,0 +1,846 @@
+//! The sink: one commit of the pipeline is one Kafka transaction.
+//!
+//! - The events of the commit, the schema versions they use for the first time and the
+//!   position record become visible together or not at all (S1, S3). A consumer that reads
+//!   committed records only never sees an event twice.
+//! - One writer (S6) has two parts. The broker turns down every producer that was opened
+//!   before the newest one with the same `transactional.id`, so two sinks never both
+//!   commit. What the turned-down producer is told depends on the moment, though, and a
+//!   transaction the broker aborted for being open too long is reported in the same words
+//!   (notes/kafka-contract-report.md). So every opening also writes who holds the sink into
+//!   the position record, and a sink that fails looks there before it calls the failure a
+//!   passing one.
+//! - The position is read again after this sink became the only writer, and compared with
+//!   the one the pipeline starts from: nothing here drops an event that arrives twice, so
+//!   the pipeline must not start before what is already committed.
+use crate::{
+    config::Config,
+    names,
+    partition::partition_of,
+    position::Position,
+    reader::{schema_records, stored},
+};
+use cdc_core::{
+    lsn, superseded, Claim, Encoder, Error, Lsn, Op, Point, Probe, Relation, RowEvent, Sink,
+    SourceId, Versions, SLOT,
+};
+use rdkafka::{
+    admin::{AdminClient, AdminOptions, NewTopic, TopicReplication},
+    client::DefaultClientContext,
+    error::{KafkaError, KafkaResult, RDKafkaErrorCode as Code},
+    message::{Header, OwnedHeaders},
+    producer::{BaseRecord, DeliveryResult, Producer, ProducerContext, ThreadedProducer},
+    ClientConfig, ClientContext,
+};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+use tokio::{sync::Notify, task::spawn_blocking};
+use tracing::{debug, info, trace, warn};
+
+/// One call of the client while the sink is opened. The pipeline gives the whole opening
+/// 10 s, and the client waits for as long as it is told when the broker cannot be reached.
+const OPEN_STEP: Duration = Duration::from_secs(6);
+/// The pipeline gives one call of the sink 30 s. Shorter, so that a commit that failed for
+/// taking too long can still find out who holds the sink.
+const COMMIT_LIMIT: Duration = Duration::from_secs(20);
+const ABORT_LIMIT: Duration = Duration::from_secs(10);
+/// One question to the broker about topics.
+const STEP: Duration = Duration::from_secs(5);
+
+/// Text of an error with what the client says about it.
+fn describe(e: &KafkaError) -> String {
+    match e {
+        KafkaError::Transaction(r) => format!(
+            "{} [{} fatal={} retriable={} requires_abort={}]",
+            r.string(),
+            r.name(),
+            r.is_fatal(),
+            r.is_retriable(),
+            r.txn_requires_abort()
+        ),
+        other => format!("{other} [{:?}]", other.rdkafka_error_code()),
+    }
+}
+
+fn code(e: &KafkaError) -> Option<Code> {
+    match e {
+        KafkaError::Transaction(r) => Some(r.code()),
+        other => other.rdkafka_error_code(),
+    }
+}
+
+/// The same request fails the same way every time.
+fn permanent(code: Code) -> bool {
+    matches!(
+        code,
+        Code::MessageSizeTooLarge
+            | Code::InvalidMessageSize
+            | Code::UnknownTopic
+            | Code::UnknownTopicOrPartition
+            | Code::UnknownPartition
+            | Code::TopicAuthorizationFailed
+            | Code::TransactionalIdAuthorizationFailed
+            | Code::ClusterAuthorizationFailed
+            | Code::InvalidTransactionTimeout
+            | Code::UnsupportedVersion
+            | Code::InvalidTopic
+            | Code::InvalidPartitions
+            | Code::InvalidReplicationFactor
+            | Code::InvalidConfig
+            | Code::PolicyViolation
+    )
+}
+
+/// Whether starting again can help, as far as the error alone can say.
+///
+/// - The client's own "fatal" only says that this producer cannot be used any more; a new
+///   one is opened on every start, so that alone is no reason to end the pipeline.
+/// - "Fenced" does not mean that another pipeline took over: the broker reports a
+///   transaction it aborted after `transaction.timeout.ms` the same way. Who holds the sink
+///   is decided by [`KafkaSink::failure`], not here.
+pub(crate) fn failed(what: &str, e: KafkaError) -> Error {
+    let text = format!("{what}: {}", describe(&e));
+    match code(&e) {
+        Some(code) if permanent(code) => Error::fatal(text),
+        _ => Error::transient(text),
+    }
+}
+
+/// As [`failed`], for a question about a partition the broker itself listed a moment ago.
+///
+/// "Unknown partition" is then not a verdict on the request: the client says it of a
+/// partition whose leader it has not learnt yet, as it does right after a broker that was
+/// away answers again. Seen in CI: the pipeline started again while the broker was frozen,
+/// was told the topic's partitions when the broker woke up, and ended for good on this
+/// answer half a second later.
+pub(crate) fn failed_for_listed(what: &str, e: KafkaError) -> Error {
+    match code(&e) {
+        Some(Code::UnknownPartition | Code::UnknownTopic | Code::UnknownTopicOrPartition) => {
+            Error::transient(format!("{what}: {}", describe(&e)))
+        }
+        _ => failed(what, e),
+    }
+}
+
+async fn blocking<T: Send + 'static>(
+    what: &str,
+    call: impl FnOnce() -> KafkaResult<T> + Send + 'static,
+) -> Result<T, Error> {
+    match spawn_blocking(call).await {
+        Ok(result) => result.map_err(|e| failed(what, e)),
+        Err(e) => Err(Error::transient(format!("{what}: {e}"))),
+    }
+}
+
+/// Receives the result of every record. Only the first failure is kept: it is the cause,
+/// what follows it in the same transaction fails because of it.
+#[derive(Default)]
+struct Deliveries {
+    failed: Mutex<Option<KafkaError>>,
+    /// Records handed to the client, and records whose result has come back.
+    sent: AtomicU64,
+    done: AtomicU64,
+    progress: Notify,
+}
+
+impl ClientContext for Deliveries {}
+
+impl ProducerContext for Deliveries {
+    type DeliveryOpaque = ();
+
+    fn delivery(&self, result: &DeliveryResult<'_>, _: ()) {
+        self.done.fetch_add(1, Ordering::Release);
+        self.progress.notify_one();
+        let Err((e, _)) = result else { return };
+        // What an abort takes out of the queue was not refused by anyone.
+        if matches!(
+            e.rdkafka_error_code(),
+            Some(Code::PurgeQueue | Code::PurgeInflight)
+        ) {
+            return;
+        }
+        let mut failed = self.failed.lock().unwrap();
+        if failed.is_none() {
+            *failed = Some(e.clone());
+        }
+    }
+}
+
+/// The producing client and the transaction that is open on it.
+struct Writer {
+    producer: ThreadedProducer<Deliveries>,
+    open: bool,
+}
+
+impl Writer {
+    /// A producer that no other producer of this sink outlives: when this returns, what an
+    /// earlier one left open is aborted, and nothing it sends is committed any more.
+    async fn connect(config: &Config, limit: Duration) -> Result<Self, Error> {
+        let mut client = ClientConfig::new();
+        client
+            .set("bootstrap.servers", &config.brokers)
+            .set("client.id", "pg-row-cdc-sink")
+            .set("transactional.id", config.transactional_id())
+            .set(
+                "transaction.timeout.ms",
+                config.transaction_timeout_ms.to_string(),
+            )
+            .set(
+                "queue.buffering.max.kbytes",
+                config.queue_kbytes.to_string(),
+            )
+            // A commit waits for every record anyway; holding records back to fill a
+            // request only delays a small transaction.
+            .set("linger.ms", "0")
+            // How long the client waits for a topic it does not know before it says so
+            // (default 30 s). Shorter than the pipeline's limit for one call of the sink,
+            // or the pipeline gives the call up first and never learns that the failure
+            // cannot be mended by starting again.
+            .set("topic.metadata.propagation.max.ms", "10000");
+        for (name, value) in &config.client {
+            client.set(name, value);
+        }
+        let producer: ThreadedProducer<Deliveries> = client
+            .create_with_context(Deliveries::default())
+            .map_err(|e| failed("creating the producer", e))?;
+        let opening = producer.clone();
+        blocking("opening the sink", move || opening.init_transactions(limit)).await?;
+        Ok(Self {
+            producer,
+            open: false,
+        })
+    }
+
+    fn deliveries(&self) -> &Deliveries {
+        self.producer.context()
+    }
+
+    fn begin(&mut self) -> Result<(), KafkaError> {
+        if !self.open {
+            self.producer.begin_transaction()?;
+            self.open = true;
+        }
+        Ok(())
+    }
+
+    /// Hands one record to the client. Waits while the client's queue is full: that is what
+    /// keeps the memory bounded when the broker is slow.
+    async fn send(
+        &mut self,
+        topic: &str,
+        partition: i32,
+        key: Option<&[u8]>,
+        value: &[u8],
+        headers: &[(&str, &str)],
+    ) -> Result<(), KafkaError> {
+        let mut record = BaseRecord::<[u8], [u8]>::to(topic)
+            .partition(partition)
+            .payload(value);
+        if let Some(key) = key {
+            record = record.key(key);
+        }
+        if !headers.is_empty() {
+            let mut owned = OwnedHeaders::new_with_capacity(headers.len());
+            for (name, text) in headers {
+                owned = owned.insert(Header {
+                    key: name,
+                    value: Some(*text),
+                });
+            }
+            record = record.headers(owned);
+        }
+        loop {
+            match self.producer.send(record) {
+                Ok(()) => {
+                    self.deliveries().sent.fetch_add(1, Ordering::Release);
+                    return Ok(());
+                }
+                Err((KafkaError::MessageProduction(Code::QueueFull), back)) => record = back,
+                Err((e, _)) => return Err(e),
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// Waits until the result of every record has come back, or one has failed.
+    ///
+    /// The client's commit would wait for them as well, but in steps of 100 ms: with one
+    /// record outstanding a commit took 100 ms, and after this wait 6 ms
+    /// (notes/v0.6-spec.md 3.4).
+    async fn delivered(&self) {
+        let deliveries = self.deliveries();
+        loop {
+            let progress = deliveries.progress.notified();
+            if deliveries.done.load(Ordering::Acquire) >= deliveries.sent.load(Ordering::Acquire)
+                || deliveries.failed.lock().unwrap().is_some()
+            {
+                break;
+            }
+            progress.await;
+        }
+        // The client still counts a result while its callback returns.
+        for _ in 0..200 {
+            if self.producer.in_flight_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_micros(50)).await;
+        }
+    }
+
+    /// Commits the open transaction, unless a record of it was not delivered: that record's
+    /// error is the cause, and it is the one that is returned.
+    async fn commit(&mut self, limit: Duration) -> Result<(), Error> {
+        self.delivered().await;
+        if let Some(first) = self.deliveries().failed.lock().unwrap().take() {
+            return Err(failed("a record was not delivered", first));
+        }
+        let producer = self.producer.clone();
+        blocking("committing", move || producer.commit_transaction(limit)).await?;
+        self.open = false;
+        Ok(())
+    }
+
+    async fn abort(&mut self, limit: Duration) -> Result<(), Error> {
+        if self.open {
+            let producer = self.producer.clone();
+            blocking("aborting the transaction", move || {
+                producer.abort_transaction(limit)
+            })
+            .await?;
+            self.open = false;
+        }
+        // Whatever failed belonged to the transaction that is gone.
+        self.deliveries().failed.lock().unwrap().take();
+        Ok(())
+    }
+}
+
+fn admin(config: &Config) -> Result<AdminClient<DefaultClientContext>, Error> {
+    ClientConfig::new()
+        .set("bootstrap.servers", &config.brokers)
+        .set("client.id", "pg-row-cdc-sink-admin")
+        .create()
+        .map_err(|e| failed("creating the admin client", e))
+}
+
+/// Creates a topic unless it exists. `true`: it was created.
+async fn create(
+    admin: &AdminClient<DefaultClientContext>,
+    topic: &str,
+    partitions: i32,
+    replication: i32,
+    settings: &[(&str, &str)],
+) -> Result<bool, Error> {
+    let mut new = NewTopic::new(topic, partitions, TopicReplication::Fixed(replication));
+    for (name, value) in settings {
+        new = new.set(name, value);
+    }
+    let options = AdminOptions::new()
+        .request_timeout(Some(STEP))
+        .operation_timeout(Some(STEP));
+    let what = "creating a topic";
+    let results = admin
+        .create_topics([&new], &options)
+        .await
+        .map_err(|e| failed(what, e))?;
+    match results.into_iter().next() {
+        Some(Ok(_)) => Ok(true),
+        Some(Err((_, Code::TopicAlreadyExists))) => Ok(false),
+        Some(Err((_, code))) => {
+            let text = format!("{what}: {topic}: {code}");
+            Err(match permanent(code) {
+                true => Error::fatal(text),
+                false => Error::transient(text),
+            })
+        }
+        None => Err(Error::transient(format!("{what}: {topic}: no answer"))),
+    }
+}
+
+/// One source transaction inside the open Kafka transaction.
+struct Source {
+    /// `None`: the events did not come from a transaction of the stream.
+    xid: Option<u32>,
+    commit_lsn: Lsn,
+    events: usize,
+    /// Of `events`, those that were not committed before this sink was opened.
+    written: usize,
+}
+
+fn op_name(op: Op) -> &'static str {
+    match op {
+        Op::Insert => "INSERT",
+        Op::Update => "UPDATE",
+        Op::Delete => "DELETE",
+        Op::Truncate { .. } => "TRUNCATE",
+    }
+}
+
+pub struct KafkaSink {
+    config: Arc<Config>,
+    writer: Writer,
+    admin: AdminClient<DefaultClientContext>,
+    encoder: Box<dyn Encoder>,
+    probe: Arc<dyn Probe>,
+    /// What this sink writes as the position record: the source the sink belongs to, this
+    /// sink's owner and number, and the position of its last commit.
+    record: Position,
+    /// The position when this sink was opened. A transaction that committed before it is in
+    /// the topics already. The source does not send one again, and nothing here would drop
+    /// it by its key, so it is left out, as the PostgreSQL sink leaves it out.
+    floor: Lsn,
+    versions: Versions,
+    /// The partitions of every topic this sink has made sure of.
+    topics: HashMap<String, i32>,
+    /// The table each topic belongs to.
+    tables: HashMap<String, (String, String)>,
+    /// The table of the event before, with its topic: most events follow one of their table.
+    last: Option<(Arc<Relation>, Arc<str>, i32)>,
+    /// Source transactions in the open Kafka transaction, in arrival order.
+    sources: Vec<Source>,
+}
+
+impl KafkaSink {
+    /// Opens the sink and makes it the only one that may commit. If the sink has an owner
+    /// the claim does not allow, a different pipeline has opened it since this one did;
+    /// this one is superseded and leaves the position record as it is, so the other
+    /// pipeline finds itself still named and goes on with a new producer.
+    ///
+    /// `start`: the position the pipeline is about to start from. It was read while another
+    /// writer could still move it. It is compared with the position read here, after no
+    /// other writer can; if they differ the opening fails as a passing failure, and the
+    /// next run starts from the position that is true.
+    pub async fn open(
+        config: Arc<Config>,
+        encoder: Box<dyn Encoder>,
+        probe: Arc<dyn Probe>,
+        claim: &Claim,
+        start: Lsn,
+    ) -> Result<Self, Error> {
+        let mut writer = Writer::connect(&config, OPEN_STEP).await?;
+        let (found, versions) =
+            tokio::join!(stored(config.clone()), schema_records(config.clone()));
+        let Some(found) = found? else {
+            return Err(Error::fatal("the sink is not initialised; run `cdc setup`"));
+        };
+        claim.check(&found.owner)?;
+        if found.lsn != start {
+            return Err(Error::transient(format!(
+                "the sink's position moved from {} to {} before this sink was opened",
+                lsn(start),
+                lsn(found.lsn)
+            )));
+        }
+        // The newest version of each table, and every name a table ever had: its topic
+        // belongs to it.
+        let mut newest: HashMap<u32, (Relation, i32)> = HashMap::new();
+        let mut tables = HashMap::new();
+        for value in versions? {
+            let (relation, number) = encoder.schema_from(&value)?;
+            let topic = names::table_topic(&config.prefix, &relation.schema, &relation.name)
+                .map_err(Error::fatal)?;
+            tables.insert(topic, (relation.schema.clone(), relation.name.clone()));
+            if newest.get(&relation.oid).is_none_or(|(_, n)| *n < number) {
+                newest.insert(relation.oid, (relation, number));
+            }
+        }
+        let versions = Versions::new(newest.into_values());
+        let record = Position {
+            owner: claim.owner().to_owned(),
+            generation: found.generation + 1,
+            ..found
+        };
+        // The position stays; the record says who holds the sink from now on.
+        let what = "recording who holds the sink";
+        writer.begin().map_err(|e| failed(what, e))?;
+        writer
+            .send(
+                &config.checkpoint_topic(),
+                0,
+                Some(SLOT.as_bytes()),
+                &record.to_bytes(),
+                &[],
+            )
+            .await
+            .map_err(|e| failed(what, e))?;
+        // Not `failure`: until this is committed the record names the holder before.
+        writer.commit(OPEN_STEP).await?;
+        debug!(
+            generation = record.generation,
+            floor = %lsn(record.lsn),
+            tables = versions.tables(),
+            "sink opened"
+        );
+        Ok(Self {
+            admin: admin(&config)?,
+            config,
+            writer,
+            encoder,
+            probe,
+            floor: record.lsn,
+            record,
+            versions,
+            topics: HashMap::new(),
+            tables,
+            last: None,
+            sources: vec![],
+        })
+    }
+
+    /// The error to report for a failed call.
+    ///
+    /// A record that was not delivered is the cause of what the call says afterwards, so
+    /// its error is the one that is classified.
+    ///
+    /// Whether this sink was superseded (S6) is not taken from the error. When a newer
+    /// producer took over, the client was seen to report, depending on the moment: a fatal
+    /// `_FENCED`, a record that failed with `InvalidProducerEpoch`, or a commit that failed
+    /// with "Unknown broker error". And a fatal `_FENCED` is also what it reports when the
+    /// broker aborted a transaction that was open for too long, with no other producer
+    /// anywhere. So the position record is read: if it names another owner, this sink was
+    /// superseded; if it still names this one, a new producer can go on.
+    async fn failure(&self, what: &str, e: KafkaError) -> Error {
+        let error = match self.writer.deliveries().failed.lock().unwrap().take() {
+            Some(first) => {
+                warn!(then = %describe(&e), "a record was not delivered");
+                failed("a record was not delivered", first)
+            }
+            None => failed(what, e),
+        };
+        self.held(error).await
+    }
+
+    /// `error`, or that this sink was superseded if the position record says so.
+    async fn held(&self, error: Error) -> Error {
+        if !error.is_transient() {
+            return error;
+        }
+        match stored(self.config.clone()).await {
+            Ok(Some(now)) if now.owner != self.record.owner => Error::fatal(format!(
+                "{}: {error}",
+                superseded(&now.owner, &self.record.owner)
+            )),
+            _ => error,
+        }
+    }
+
+    fn begin(&mut self) -> Result<(), Error> {
+        self.writer
+            .begin()
+            .map_err(|e| failed("beginning a transaction", e))
+    }
+
+    async fn send(
+        &mut self,
+        topic: &str,
+        partition: i32,
+        key: Option<&[u8]>,
+        value: &[u8],
+        headers: &[(&str, &str)],
+    ) -> Result<(), Error> {
+        match self
+            .writer
+            .send(topic, partition, key, value, headers)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(e) => Err(self.failure("handing a record to the client", e).await),
+        }
+    }
+
+    /// The partitions of a topic, which is created if it does not exist.
+    async fn ensure(&self, topic: &str) -> Result<i32, Error> {
+        let wanted = self.config.partitions;
+        if create(&self.admin, topic, wanted, self.config.replication, &[]).await? {
+            info!(%topic, partitions = wanted, "topic created");
+        }
+        // A topic that was there is used as it is. One that was just created may not be
+        // known to the client yet.
+        let producer = self.writer.producer.clone();
+        let name = topic.to_owned();
+        let partitions = blocking("asking for a topic", move || {
+            let deadline = Instant::now() + STEP;
+            loop {
+                let metadata = producer.client().fetch_metadata(Some(&name), STEP)?;
+                let known = metadata
+                    .topics()
+                    .iter()
+                    .find(|t| t.name() == name && t.error().is_none())
+                    .map_or(0, |t| t.partitions().len() as i32);
+                if known > 0 || Instant::now() > deadline {
+                    return Ok(known);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        })
+        .await?;
+        if partitions == 0 {
+            return Err(Error::transient(format!(
+                "the topic {topic} is not known to the broker yet"
+            )));
+        }
+        if partitions != wanted {
+            debug!(%topic, partitions, wanted, "the topic existed; used with the partitions it has");
+        }
+        Ok(partitions)
+    }
+
+    /// The topic of a table and its partitions.
+    async fn table(&mut self, relation: &Arc<Relation>) -> Result<(Arc<str>, i32), Error> {
+        if let Some((seen, topic, partitions)) = &self.last {
+            if Arc::ptr_eq(seen, relation) {
+                return Ok((topic.clone(), *partitions));
+            }
+        }
+        let topic = names::table_topic(&self.config.prefix, &relation.schema, &relation.name)
+            .map_err(Error::fatal)?;
+        // Two tables in one topic could not be told apart by a consumer of that topic.
+        let name = (relation.schema.clone(), relation.name.clone());
+        match self.tables.get(&topic) {
+            Some(other) if *other != name => {
+                return Err(Error::fatal(format!(
+                    "the tables {}.{} and {}.{} would both be written to the topic {topic}; \
+                     rename one of them or take it out of the publication",
+                    other.0, other.1, name.0, name.1
+                )));
+            }
+            Some(_) => {}
+            None => {
+                self.tables.insert(topic.clone(), name);
+            }
+        }
+        let partitions = match self.topics.get(&topic) {
+            Some(partitions) => *partitions,
+            None => {
+                let partitions = self.ensure(&topic).await?;
+                self.topics.insert(topic.clone(), partitions);
+                partitions
+            }
+        };
+        let topic: Arc<str> = topic.into();
+        self.last = Some((relation.clone(), topic.clone(), partitions));
+        Ok((topic, partitions))
+    }
+
+    async fn take(&mut self, row: RowEvent) -> Result<(), Error> {
+        self.probe.reached(Point::BeforeSink);
+        if self
+            .sources
+            .last()
+            .is_none_or(|s| s.commit_lsn != row.position)
+        {
+            self.sources.push(Source {
+                xid: row.tx.map(|tx| tx.xid),
+                commit_lsn: row.position,
+                events: 0,
+                written: 0,
+            });
+        }
+        if let Some(source) = self.sources.last_mut() {
+            source.events += 1;
+        }
+        // `position` is where the commit record starts and `floor` where one ended: a
+        // transaction that committed before the floor starts before it.
+        if row.position < self.floor {
+            trace!(commit = %lsn(row.position), index = row.index, "committed before this sink was opened");
+            return Ok(());
+        }
+        self.begin()?;
+        let version = self.versions.number(&row.relation, row.position);
+        // In the transaction of the first event that uses it: when the event can be read,
+        // so can its schema.
+        for new in self.versions.take_unsent() {
+            let record = self.encoder.schema(&new)?;
+            let topic = self.config.schemas_topic();
+            self.send(&topic, 0, record.key.as_deref(), &record.value, &[])
+                .await?;
+            let r = &new.relation;
+            info!(
+                table = %format_args!("{}.{}", r.schema, r.name),
+                relation = r.oid,
+                version = new.number,
+                first = %lsn(new.first),
+                "schema version"
+            );
+        }
+        let (topic, partitions) = self.table(&row.relation).await?;
+        let record = self.encoder.encode(&row, version)?;
+        // The key of the event, by which a consumer recognises one it has seen (S4), for
+        // those that do not read the value.
+        let (position, index) = (lsn(row.position), row.index.to_string());
+        let headers = [("lsn", position.as_str()), ("index", index.as_str())];
+        let partition = match (row.op, record.key.as_deref()) {
+            // Every partition gets one: whichever a consumer reads, the table was emptied
+            // between the changes before and the changes after.
+            (Op::Truncate { .. }, _) => {
+                for partition in 0..partitions {
+                    self.send(&topic, partition, None, &record.value, &headers)
+                        .await?;
+                }
+                -1
+            }
+            (_, Some(key)) => {
+                let partition = partition_of(key, partitions);
+                self.send(&topic, partition, Some(key), &record.value, &headers)
+                    .await?;
+                partition
+            }
+            // Nothing names the row, so nothing keeps its changes together but one partition.
+            (_, None) => {
+                self.send(&topic, 0, None, &record.value, &headers).await?;
+                0
+            }
+        };
+        if let Some(source) = self.sources.last_mut() {
+            source.written += 1;
+        }
+        // One line per row: for following single rows by eye, not for normal runs.
+        debug!(
+            op = %op_name(row.op),
+            table = %format_args!("{}.{}", row.relation.schema, row.relation.name),
+            commit = %position,
+            index = row.index,
+            %topic,
+            partition,
+            "event"
+        );
+        Ok(())
+    }
+
+    /// Writes the position and commits the Kafka transaction.
+    async fn store(&mut self, position: Lsn) -> Result<(), Error> {
+        let with_events = !self.sources.is_empty();
+        self.begin()?;
+        // It never moves back (S3).
+        let record = Position {
+            lsn: position.max(self.record.lsn),
+            ..self.record.clone()
+        };
+        let topic = self.config.checkpoint_topic();
+        self.send(&topic, 0, Some(SLOT.as_bytes()), &record.to_bytes(), &[])
+            .await?;
+        self.writer.delivered().await;
+        if with_events {
+            self.probe.reached(Point::MidSink);
+        }
+        if let Err(error) = self.writer.commit(COMMIT_LIMIT).await {
+            return Err(self.held(error).await);
+        }
+        self.record = record;
+        self.versions.committed();
+        for source in self.sources.drain(..) {
+            info!(
+                commit = %lsn(source.commit_lsn),
+                xid = source.xid.map_or(0, i64::from),
+                events = source.events,
+                written = source.written,
+                "stored"
+            );
+        }
+        if with_events {
+            self.probe.reached(Point::AfterSink);
+        }
+        Ok(())
+    }
+
+    async fn roll_back(&mut self) -> Result<(), Error> {
+        self.sources.clear();
+        self.versions.rolled_back();
+        self.writer.abort(ABORT_LIMIT).await
+    }
+}
+
+impl Sink for KafkaSink {
+    async fn write(&mut self, event: RowEvent) -> Result<(), Error> {
+        self.take(event).await
+    }
+
+    async fn commit(&mut self, position: Lsn) -> Result<(), Error> {
+        self.store(position).await
+    }
+
+    async fn discard(&mut self) -> Result<(), Error> {
+        self.roll_back().await
+    }
+
+    async fn close(mut self) -> Result<(), Error> {
+        self.roll_back().await
+    }
+}
+
+/// What `cdc setup sink` does: creates the two topics the sink keeps for itself and
+/// records which source it belongs to and where it starts. A sink that is initialised is
+/// left as it is, whatever it says: only the start check decides whether it fits the
+/// source. `true`: it was initialised now.
+///
+/// Both topics are compacted. The position record always has the same key, so the topic
+/// keeps the newest one; a schema version has a key of its own and is kept for good. With
+/// the broker's default, records older than a week would be deleted: a pipeline that was
+/// stopped for longer would find its sink not initialised, and events would point to
+/// schema versions that are gone.
+pub async fn initialise(
+    config: Arc<Config>,
+    source: &SourceId,
+    timeline: u32,
+    position: Lsn,
+) -> Result<bool, Error> {
+    let admin = admin(&config)?;
+    let (checkpoint, schemas) = (config.checkpoint_topic(), config.schemas_topic());
+    // The newest segment of a topic is never compacted, so the position topic gets small
+    // ones: it grows by a record with every commit.
+    let small = [("cleanup.policy", "compact"), ("segment.bytes", "16777216")];
+    for (topic, settings) in [(&checkpoint, &small[..]), (&schemas, &small[..1])] {
+        if create(&admin, topic, 1, config.replication, settings).await? {
+            info!(%topic, "topic created");
+        }
+    }
+    // Before a producer is opened: that would turn down a pipeline that is running.
+    if stored(config.clone()).await?.is_some() {
+        return Ok(false);
+    }
+    let mut writer = Writer::connect(&config, Duration::from_secs(30)).await?;
+    // And once more now that nobody else can write.
+    if stored(config.clone()).await?.is_some() {
+        return Ok(false);
+    }
+    let what = "writing the first position record";
+    let record = Position::first(source, timeline, position);
+    writer.begin().map_err(|e| failed(what, e))?;
+    writer
+        .send(
+            &checkpoint,
+            0,
+            Some(SLOT.as_bytes()),
+            &record.to_bytes(),
+            &[],
+        )
+        .await
+        .map_err(|e| failed(what, e))?;
+    writer.commit(Duration::from_secs(30)).await?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unknown_partition_of_a_listed_topic_is_worth_another_try() {
+        let unknown = || KafkaError::MetadataFetch(Code::UnknownPartition);
+        // By itself the error says that the request can never succeed,
+        assert!(!failed("asking", unknown()).is_transient());
+        // but not about a partition the broker listed a moment ago.
+        assert!(failed_for_listed("asking", unknown()).is_transient());
+        // What is permanent for other reasons stays so.
+        let refused = KafkaError::MetadataFetch(Code::TopicAuthorizationFailed);
+        assert!(!failed_for_listed("asking", refused).is_transient());
+        let slow = KafkaError::MetadataFetch(Code::OperationTimedOut);
+        assert!(failed_for_listed("asking", slow).is_transient());
+    }
+}

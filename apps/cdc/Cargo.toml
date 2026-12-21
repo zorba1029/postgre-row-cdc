@@ -8,9 +8,11 @@ publish.workspace = true
 [dependencies]
 cdc-core.workspace = true
 cdc-engine.workspace = true
+cdc-json.workspace = true
 cdc-telemetry.workspace = true
 source-postgres.workspace = true
 sink-postgres.workspace = true
+sink-kafka.workspace = true
 anyhow.workspace = true
 pgwire-replication.workspace = true
 postgres.workspace = true

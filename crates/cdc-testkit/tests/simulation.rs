@@ -3,7 +3,7 @@
 //! against the invariants; a failing seed repeats the same run.
 //!
 //! `make sim SEEDS=5000 START=1` runs many seeds; `SIM_SEED=n` runs one and prints its record.
-use cdc_engine::supervisor;
+use cdc_engine::{supervisor, Settings};
 use cdc_testkit::{
     check, Disaster, FakeConnector, Faults, Plan, Record, Rng, Script, Shape, SinkMode, Violation,
     World,
@@ -32,6 +32,8 @@ enum End {
 /// Everything a seed decides, besides the script.
 struct Scenario {
     mode: SinkMode,
+    /// Rows after which the Sink Actor commits at the next transaction boundary.
+    batch_rows: usize,
     faults: Faults,
     /// One entry per life that is cut short, then a last life without faults.
     lives: Vec<Plan>,
@@ -41,11 +43,7 @@ struct Scenario {
 
 fn scenario(seed: u64, script: &Script) -> Scenario {
     let mut rng = Rng::new(seed ^ 0xA076_1D64_78BD_642F);
-    let mode = if rng.one_in(2) {
-        SinkMode::Transactional
-    } else {
-        SinkMode::Append
-    };
+    let mode = SinkMode::ALL[rng.below(3) as usize];
     let mut pick = |rates: &[u32]| rates[rng.below(rates.len() as u64) as usize];
     // A transaction must arrive whole on one connection, so a fault per call has to be rare
     // enough for the largest transaction to get through.
@@ -98,8 +96,11 @@ fn scenario(seed: u64, script: &Script) -> Scenario {
             ..Plan::default()
         });
     }
+    // From a commit per source transaction to more rows than the mailbox holds.
+    let batch_rows = [1, 3, 50, 1000, 4000][rng.below(5) as usize];
     Scenario {
         mode,
+        batch_rows,
         faults,
         lives,
         disaster,
@@ -108,13 +109,13 @@ fn scenario(seed: u64, script: &Script) -> Scenario {
 
 /// One life of the process, in its own runtime with a paused clock. Dropping the runtime
 /// drops the actors where they stand, as a killed process would.
-fn life(world: &World, plan: Plan, seed: u64) -> End {
-    live(world, plan, seed, true)
+fn life(world: &World, settings: Settings, plan: Plan, seed: u64) -> End {
+    live(world, settings, plan, seed, true)
 }
 
 /// As `life`. With `finish` unset the run is not stopped when it has caught up, so only a
 /// stop request, a crash or the pipeline itself ends it.
-fn live(world: &World, plan: Plan, seed: u64, finish: bool) -> End {
+fn live(world: &World, settings: Settings, plan: Plan, seed: u64, finish: bool) -> End {
     world.arm(plan);
     let runtime = Builder::new_current_thread()
         .enable_time()
@@ -137,7 +138,7 @@ fn live(world: &World, plan: Plan, seed: u64, finish: bool) -> End {
         tokio::select! {
             biased;
             _ = world.crashed() => End::Crashed,
-            result = supervisor::run(&mut connector, false, seed, stop) => match result {
+            result = supervisor::run(&mut connector, settings, false, seed, stop) => match result {
                 Err(e) => End::Fatal(format!("{e:#}")),
                 Ok(()) if world.caught_up() => End::CaughtUp,
                 Ok(()) => End::Stopped,
@@ -155,6 +156,12 @@ fn simulate(seed: u64) -> Result<World, String> {
 
 /// Runs one seed to the end and also returns the world, whatever the result.
 fn run(seed: u64) -> (World, Result<(), String>) {
+    run_as(seed, None)
+}
+
+/// As `run`. With `careless`, the sink is one that stores a repeated event again and does
+/// not do what such a sink must do when it opens.
+fn run_as(seed: u64, careless: Option<()>) -> (World, Result<(), String>) {
     let mut shape_rng = Rng::new(seed ^ 0x51AF_D7ED_558C_CD27);
     let shape = Shape {
         transactions: shape_rng.between(1, 60) as usize,
@@ -163,13 +170,22 @@ fn run(seed: u64) -> (World, Result<(), String>) {
         big_rows: 1500,
     };
     let script = Script::generate(seed, shape);
-    let scenario = scenario(seed, &script);
+    let mut scenario = scenario(seed, &script);
+    if careless.is_some() {
+        scenario.mode = SinkMode::TransactionalLog;
+        // What makes the rule necessary: a commit the pipeline gave up is stored after the
+        // pipeline has read where to start.
+        scenario.faults.commit_hangs = 20;
+    }
     let world = World::new(script, scenario.mode, seed);
+    if careless.is_some() {
+        world.set_careless();
+    }
     world.set_faults(scenario.faults);
     let result = play(&world, &scenario, seed).map_err(|what| {
         format!(
-            "seed {seed} ({:?}, {:?}): {what}",
-            scenario.mode, scenario.faults
+            "seed {seed} ({:?}, batch of {} rows, {:?}): {what}",
+            scenario.mode, scenario.batch_rows, scenario.faults
         )
     });
     (world, result)
@@ -177,9 +193,12 @@ fn run(seed: u64) -> (World, Result<(), String>) {
 
 fn play(world: &World, scenario: &Scenario, seed: u64) -> Result<(), String> {
     let fail = |what: String| Err(what);
+    let settings = Settings {
+        batch_rows: scenario.batch_rows,
+    };
 
     for (n, plan) in scenario.lives.iter().enumerate() {
-        let end = life(world, *plan, seed.wrapping_add(n as u64));
+        let end = life(world, settings, *plan, seed.wrapping_add(n as u64));
         let struck = world.state().struck;
         match end {
             End::CaughtUp | End::Crashed | End::Stopped => {}
@@ -196,7 +215,7 @@ fn play(world: &World, scenario: &Scenario, seed: u64) -> Result<(), String> {
         // It happens at the latest now, if the life it was planned for ended before.
         world.strike(disaster);
         // The pipeline must refuse to go on, and what it stored must still be right.
-        match live(world, Plan::default(), seed, false) {
+        match live(world, settings, Plan::default(), seed, false) {
             End::Fatal(e) if e.contains(disaster.refusal()) => {}
             other => return fail(format!("ran on after {disaster:?}: {other:?}")),
         }
@@ -206,7 +225,7 @@ fn play(world: &World, scenario: &Scenario, seed: u64) -> Result<(), String> {
     } else {
         // No more faults: the pipeline has to finish the script.
         world.set_faults(Faults::default());
-        match life(world, Plan::default(), seed) {
+        match life(world, settings, Plan::default(), seed) {
             End::CaughtUp => {}
             other => return fail(format!("did not catch up: {other:?}")),
         }
@@ -311,6 +330,25 @@ fn seeds_hold_the_invariants() {
     assert!(failures.is_empty(), "rerun one with SIM_SEED=<seed>");
 }
 
+/// The rule for a sink that cannot drop a repeated event (`Connector::open`): the checker
+/// must notice a sink that does not follow it. Without this test the seeds above would
+/// pass just as well if the rule were never needed.
+#[test]
+fn a_sink_that_does_not_compare_its_position_is_caught() {
+    let caught = (1..=300)
+        .filter(|seed| {
+            run_as(*seed, Some(()))
+                .1
+                .is_err_and(|e| e.contains("Twice"))
+        })
+        .count();
+    println!("careless sink: an event stored twice in {caught} of 300 seeds");
+    assert!(
+        caught >= 3,
+        "an event was stored twice in only {caught} of 300 seeds"
+    );
+}
+
 #[test]
 fn a_seed_repeats_exactly() {
     let mut eventful = 0;
@@ -340,13 +378,15 @@ fn a_seed_repeats_exactly() {
 }
 
 #[test]
-fn scenarios_cover_both_sinks_and_every_disruption() {
+fn scenarios_cover_every_sink_and_every_disruption() {
     let (mut modes, mut crashes, mut stops, mut rivals) = (vec![], 0, 0, 0);
+    let mut batches = vec![];
     let mut disasters = vec![];
     for seed in 1..=200 {
         let script = Script::generate(seed, Shape::default());
         let scenario = scenario(seed, &script);
         modes.push(scenario.mode);
+        batches.push(scenario.batch_rows);
         crashes += scenario
             .lives
             .iter()
@@ -364,7 +404,8 @@ fn scenarios_cover_both_sinks_and_every_disruption() {
             .count();
         disasters.extend(scenario.disaster);
     }
-    assert!(modes.contains(&SinkMode::Transactional) && modes.contains(&SinkMode::Append));
+    assert!(SinkMode::ALL.iter().all(|mode| modes.contains(mode)));
+    assert!(batches.contains(&1) && batches.contains(&1000) && batches.contains(&4000));
     assert!(
         crashes > 100 && stops > 50 && rivals > 30,
         "{crashes} {stops} {rivals}"

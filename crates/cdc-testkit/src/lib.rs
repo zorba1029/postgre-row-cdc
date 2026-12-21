@@ -1,5 +1,5 @@
 //! The pipeline's outside, in memory: a source that follows the replication contract, a sink
-//! in two flavours that both follow the sink contract (S1-S6, `cdc_core::Sink`), faults drawn
+//! in three flavours that all follow the sink contract (S1-S6, `cdc_core::Sink`), faults drawn
 //! from a seed, and a checker for the invariants of notes/pg-row-dev-plan-spec.md (I1-I6).
 //!
 //! Everything a run decides comes from the seed, and time is the runtime's, so a run under

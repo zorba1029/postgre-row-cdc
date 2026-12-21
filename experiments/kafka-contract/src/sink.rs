@@ -402,7 +402,7 @@ impl Sink for KafkaSink {
             warn!(written, "injected crash");
             std::process::exit(86);
         }
-        let value = sink_postgres::event::to_json(
+        let value = cdc_json::to_json(
             &event.relation,
             event.op,
             &event.old,
