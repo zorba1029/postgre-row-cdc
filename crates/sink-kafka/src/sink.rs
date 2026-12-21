@@ -112,6 +112,22 @@ pub(crate) fn failed(what: &str, e: KafkaError) -> Error {
     }
 }
 
+/// As [`failed`], for a question about a partition the broker itself listed a moment ago.
+///
+/// "Unknown partition" is then not a verdict on the request: the client says it of a
+/// partition whose leader it has not learnt yet, as it does right after a broker that was
+/// away answers again. Seen in CI: the pipeline started again while the broker was frozen,
+/// was told the topic's partitions when the broker woke up, and ended for good on this
+/// answer half a second later.
+pub(crate) fn failed_for_listed(what: &str, e: KafkaError) -> Error {
+    match code(&e) {
+        Some(Code::UnknownPartition | Code::UnknownTopic | Code::UnknownTopicOrPartition) => {
+            Error::transient(format!("{what}: {}", describe(&e)))
+        }
+        _ => failed(what, e),
+    }
+}
+
 async fn blocking<T: Send + 'static>(
     what: &str,
     call: impl FnOnce() -> KafkaResult<T> + Send + 'static,
@@ -808,4 +824,23 @@ pub async fn initialise(
         .map_err(|e| failed(what, e))?;
     writer.commit(Duration::from_secs(30)).await?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unknown_partition_of_a_listed_topic_is_worth_another_try() {
+        let unknown = || KafkaError::MetadataFetch(Code::UnknownPartition);
+        // By itself the error says that the request can never succeed,
+        assert!(!failed("asking", unknown()).is_transient());
+        // but not about a partition the broker listed a moment ago.
+        assert!(failed_for_listed("asking", unknown()).is_transient());
+        // What is permanent for other reasons stays so.
+        let refused = KafkaError::MetadataFetch(Code::TopicAuthorizationFailed);
+        assert!(!failed_for_listed("asking", refused).is_transient());
+        let slow = KafkaError::MetadataFetch(Code::OperationTimedOut);
+        assert!(failed_for_listed("asking", slow).is_transient());
+    }
 }

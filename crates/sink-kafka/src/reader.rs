@@ -5,7 +5,11 @@
 //! belongs to no consumer group. The calls block; the `async` functions run them on a
 //! thread of their own and end by themselves within a time limit, also when the pipeline
 //! has stopped waiting for them.
-use crate::{config::Config, position::Position, sink::failed};
+use crate::{
+    config::Config,
+    position::Position,
+    sink::{failed, failed_for_listed},
+};
 use cdc_core::{Error, SLOT};
 use rdkafka::{
     consumer::{BaseConsumer, Consumer, ConsumerContext},
@@ -69,7 +73,7 @@ fn ends(consumer: &BaseConsumer<Reading>, topic: &str) -> Result<Option<Vec<(i64
         .map(|partition| {
             consumer
                 .fetch_watermarks(topic, partition, STEP)
-                .map_err(|e| failed("asking for the end of a partition", e))
+                .map_err(|e| failed_for_listed("asking for the end of a partition", e))
         })
         .collect::<Result<_, _>>()
         .map(Some)

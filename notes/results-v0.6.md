@@ -17,6 +17,8 @@ Phase 6의 각 Step에서 실행한 검증과 측정의 결과 줄을 원문 그
 | `e282609` | Step 6의 Kafka 경로 고장 주입 | 50686818323 | 네 작업 통과 |
 | `416c651` | Step 7의 측정 | 50704014149 | 네 작업 통과 |
 | `de6fd81` | Step 8의 CI 작업 | 50706118130 | 여섯 작업 통과(`kafka-sink` 14분, `kafka-faults` 18분) |
+| `070e296` | Phase 끝의 결과 기록 | 50720370082 (push) | **`kafka-faults` 실패**(`big`). 나머지 다섯 통과 |
+| `070e296` | 같은 커밋, PR #8 | 50720395697 (pull_request) | 여섯 작업 통과 |
 
 ## Step 1: 선행 확인 (2026-12-20)
 
@@ -1180,4 +1182,48 @@ PASS  PostgreSQL 18 faults (529 s): ALL PASS: crash servers down net
 PASS  PostgreSQL 19 verifier-check (20 s): ALL PASS
 PASS  PostgreSQL 19 verify (616 s): ALL PASS: 4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi ddl load i7
 PASS  PostgreSQL 19 faults (539 s): ALL PASS: crash servers down net
+```
+
+**CI 실행 50720370082의 `kafka-faults`** (실패. 결과 줄과 파이프라인의 마지막 두 줄)
+
+```text
+PASS  crash: the pipeline died at four points and by a signal, and went on each time
+PASS  servers: walsender ended, source restarted with 3 transactions open, broker restarted (0 restarts of the pipeline) and killed (0); 2 restarts so far
+PASS  down: broker unreachable for 60 s, the pipeline stayed and went on afterwards (5 restarts meanwhile)
+PASS  net source: silent both ways, one way each, 300 ms late, 20 kB/s, reset; 11 restarts so far
+PASS  net sink: silent both ways, one way each, 300 ms late, 20 kB/s, reset; 14 restarts so far
+PASS  two: a second pipeline opened the sink of a pipeline that was frozen; when that one woke up it ended as superseded (exit code 1), and the second went on
+FAIL  big: the pipeline ended
+2026-12-21 03:30:57.879  WARN stream{run=1}: cdc_engine::supervisor: restarting in 0.8s error=sink stopped: the sink did not answer `commit` within 30 s attempt=1
+2026-12-21 03:31:03.377 ERROR cdc: asking for the end of a partition: Meta data fetch error: UnknownPartition (Local: Unknown partition) [Some(UnknownPartition)]
+```
+
+**고친 뒤**: `make check`(종료 코드 0), `make kafka-sink`, `ONLY=big BIG_ROWS=100000 make kafka-faults` 3회
+
+```text
+ALL PASS: contract setup events crash batch one multi load damage
+PASS  big: 100000 rows in one transaction while the broker was frozen for 40 s; stored 46 s after the transaction, 2 restarts; peak RSS 85 MB while frozen, 85 MB in all
+PASS  load: 1 runs, 0 reconnects of its sessions, 0 transactions with unknown outcome; the pipeline restarted 2 times
+PASS  kafka topics=14 partitions=38 records=103506 events=103476 schemas=28 position=0/2CE5468 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  state tables=12 source_rows=102633 events=103476 rebuilt_rows=102633 missing=0 extra=0 different=0
+PASS  events from=0/1999530 upto=0/2CE5468 reference_transactions=495 reference_events=103476 sink_transactions=495 sink_events=103476 missing=0 extra=0 different=0 misordered=0
+PASS  journal transactions=563 committed=494 rolled_back=69 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0
+PASS  schemas tables=12 versions=28 events=103476 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+ALL PASS: big
+PASS  big: 100000 rows in one transaction while the broker was frozen for 40 s; stored 47 s after the transaction, 2 restarts; peak RSS 85 MB while frozen, 85 MB in all
+PASS  load: 1 runs, 0 reconnects of its sessions, 0 transactions with unknown outcome; the pipeline restarted 2 times
+PASS  kafka topics=14 partitions=38 records=103507 events=103477 schemas=28 position=0/2CBB358 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  state tables=12 source_rows=102634 events=103477 rebuilt_rows=102634 missing=0 extra=0 different=0
+PASS  events from=0/1999530 upto=0/2CBB358 reference_transactions=495 reference_events=103477 sink_transactions=495 sink_events=103477 missing=0 extra=0 different=0 misordered=0
+PASS  journal transactions=563 committed=494 rolled_back=69 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0
+PASS  schemas tables=12 versions=28 events=103477 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+ALL PASS: big
+PASS  big: 100000 rows in one transaction while the broker was frozen for 40 s; stored 46 s after the transaction, 2 restarts; peak RSS 84 MB while frozen, 85 MB in all
+PASS  load: 1 runs, 0 reconnects of its sessions, 0 transactions with unknown outcome; the pipeline restarted 2 times
+PASS  kafka topics=14 partitions=38 records=103509 events=103479 schemas=28 position=0/2CDA020 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  state tables=12 source_rows=102633 events=103479 rebuilt_rows=102633 missing=0 extra=0 different=0
+PASS  events from=0/1999530 upto=0/2CDA020 reference_transactions=495 reference_events=103479 sink_transactions=495 sink_events=103479 missing=0 extra=0 different=0 misordered=0
+PASS  journal transactions=563 committed=494 rolled_back=69 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0
+PASS  schemas tables=12 versions=28 events=103479 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+ALL PASS: big
 ```

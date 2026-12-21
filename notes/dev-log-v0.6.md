@@ -338,3 +338,14 @@ CI가 Kafka 경로를 실행한다(조건 15). 문서를 Phase가 끝난 상태�
 | 13 | `verifier`가 손상을 검출 | Step 5의 `damage` |
 | 14 | 측정 | Step 7. `measurement.md` |
 | 15 | CI가 Kafka 경로를 실행 | Step 8 |
+
+## CI의 `kafka-faults` 실패와 Kafka Sink의 결함 (2026-12-21)
+
+PR #8을 만든 커밋 `070e296`의 두 CI 실행 가운데 하나에서 `kafka-faults`의 `big`이 실패했다("the pipeline ended"). 검사 스크립트가 아니라 `sink-kafka`의 결함이었다.
+
+- **본 것**: 브로커가 멈춘 동안 파이프라인이 "the sink did not answer `commit` within 30 s"로 다시 시작했고, 5초 뒤 `asking for the end of a partition: … UnknownPartition (Local: Unknown partition)`로 프로세스가 끝났다. 브로커가 풀린 시각과 겹친다.
+- **원인**: 다시 시작한 파이프라인은 위치 토픽의 파티션 목록을 브로커에서 받은 뒤 각 파티션의 끝을 묻는다. 브로커가 막 응답을 시작한 때에는 클라이언트가 그 파티션의 리더를 아직 모를 수 있고, 그때 클라이언트는 지역 오류 "Unknown partition"을 낸다. `sink-kafka`는 이 코드를 "같은 요청은 늘 같은 식으로 실패한다"로 분류해 재시도 없이 끝났다.
+- **고친 것**: 브로커가 방금 알려 준 파티션에 대한 질문에서는 이 오류를 일시 오류로 본다(`failed_for_listed`, `crates/sink-kafka/src/reader.rs`의 끝을 묻는 자리). 다른 자리의 분류는 그대로다. 단위 테스트 하나를 더했다.
+- **확인한 것**: `make check`, `make kafka-sink`, `ONLY=big BIG_ROWS=100000 make kafka-faults` 3회 통과. CI의 결과는 `notes/results-v0.6.md`.
+- **확인하지 못한 것**: 이 실패를 로컬에서 재현하지 못했다. Step 6과 7의 로컬 실행 여섯 번과 CI의 다른 두 실행은 고치기 전의 코드로 통과했다. 다시 시작한 시각이 브로커가 풀리는 시각과 겹쳐야 하기 때문으로 본다. 원인은 로그의 두 줄에서 추론한 것이고, 고친 뒤 없어졌는지는 실행이 쌓여야 안다.
+- **의미**: 브로커가 잠시 답하지 않다가 돌아오는 것은 운영에서 흔한 일이다. 그때 파이프라인이 끝나 버리는 것은 조건 12가 막으려던 결함이며, 로컬의 두 번의 전체 실행은 이것을 드러내지 못했다. 영구 오류로 분류한 다른 코드들(`permanent`)이 지역 오류일 때도 옳은지는 점검하지 않았다. Phase 9(브로커 여러 대, 리더 교체)에서 다시 본다.
