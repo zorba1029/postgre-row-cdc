@@ -16,6 +16,7 @@ Phase 6의 각 Step에서 실행한 검증과 측정의 결과 줄을 원문 그
 | `8c4259c` | Step 5의 `verifier`가 Kafka에서 읽는다 | 50638756969 | 네 작업 통과 |
 | `e282609` | Step 6의 Kafka 경로 고장 주입 | 50686818323 | 네 작업 통과 |
 | `416c651` | Step 7의 측정 | 50704014149 | 네 작업 통과 |
+| `de6fd81` | Step 8의 CI 작업 | 50706118130 | 여섯 작업 통과(`kafka-sink` 14분, `kafka-faults` 18분) |
 
 ## Step 1: 선행 확인 (2026-12-20)
 
@@ -1151,4 +1152,32 @@ RESULT	one transaction of 50000 rows: rows/s	29940
 RESULT	one transaction of 50000 rows: peak RSS MB	14
 RESULT	events stored	55201
 DONE
+```
+
+## Step 8: Phase의 끝 (2026-12-21)
+
+**`make versions`** (PostgreSQL 15–19. 15 뒤에 이미지 받기가 실패했다. 이미지는 로컬에 있었다)
+
+```text
+PASS  PostgreSQL 15 verifier-check (24 s): ALL PASS
+PASS  PostgreSQL 15 verify (624 s): ALL PASS: 4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi ddl load i7
+PASS  PostgreSQL 15 faults (1147 s): ALL PASS: crash servers down net
+FAIL  PostgreSQL 16: no image
+FAIL  PostgreSQL 17: no image
+FAIL  PostgreSQL 18: no image
+FAIL  PostgreSQL 19: no image
+```
+
+**`make versions VERSIONS="16 18 19"`** (`scripts/versions.sh`가 로컬의 이미지를 쓰도록 고친 뒤. 17은 다시 실행하지 않았다)
+
+```text
+PASS  PostgreSQL 16 verifier-check (24 s): ALL PASS
+PASS  PostgreSQL 16 verify (622 s): ALL PASS: 4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi ddl load i7
+PASS  PostgreSQL 16 faults (521 s): ALL PASS: crash servers down net
+PASS  PostgreSQL 18 verifier-check (21 s): ALL PASS
+PASS  PostgreSQL 18 verify (623 s): ALL PASS: 4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi ddl load i7
+PASS  PostgreSQL 18 faults (529 s): ALL PASS: crash servers down net
+PASS  PostgreSQL 19 verifier-check (20 s): ALL PASS
+PASS  PostgreSQL 19 verify (616 s): ALL PASS: 4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi ddl load i7
+PASS  PostgreSQL 19 faults (539 s): ALL PASS: crash servers down net
 ```

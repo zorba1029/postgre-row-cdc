@@ -313,4 +313,28 @@ CI가 Kafka 경로를 실행한다(조건 15). 문서를 Phase가 끝난 상태�
 
 ### 확인한 것, 실행하지 않은 것
 
-이 커밋의 CI 결과와 Phase의 끝에 한 PostgreSQL 버전별 실행(`make versions`)의 결과는 다음 커밋에서 이 항목 아래와 `notes/results-v0.6.md`에 적는다.
+- **조건 15**: 커밋 `de6fd81`의 CI 실행 50706118130에서 여섯 작업이 모두 통과했다. `kafka-sink`는 14분, `kafka-faults`는 18분이 걸렸다.
+- **PostgreSQL 버전별 실행**: 15, 16, 18, 19에서 `verifier-check`, 줄인 `verify`, `faults`가 통과했다. 이 실행은 PostgreSQL Sink의 경로다.
+- 실행하지 않은 것: 17의 버전별 실행(이 Phase의 모든 로컬 실행과 CI가 17이다). Kafka 경로(`make kafka-sink`, `make kafka-faults`)는 17에서만 실행했다. `make smoke`, `make live`, 전체 설정의 `make verify`, `make kafka-contract`.
+
+### 실수
+
+- `make versions`의 첫 실행이 15 뒤에 "no image"로 끝났다. 레지스트리에서 이미지를 받지 못하면 로컬에 이미지가 있어도 실패하는 스크립트였다. 로컬의 이미지를 쓰도록 고치고 16, 18, 19를 다시 실행했다.
+
+## Phase 6의 완료 조건
+
+| # | 조건 | 확인 |
+|---:|---|---|
+| 1 | 개발용 Sink의 동작이 그대로다 | Step 2. 각 Step의 `make verify`, `make faults`, CI |
+| 2 | 시뮬레이션 통과 | Step 4. `make sim`, CI의 `sim` |
+| 3 | S1–S6이 실제 브로커에서 성립 | Step 3. `make kafka-sink`의 `contract` |
+| 4, 5, 6 | Kafka 경로의 I1–I4 | Step 5의 `load`(파티션 1개와 3개), Step 6의 고장 주입 뒤 |
+| 7 | I5 | Step 6의 `crash` |
+| 8 | I6 | Step 6의 `big`: 100만 행, 최대 RSS 87 MB |
+| 9 | 스키마 변경 | Step 5의 `load`, Step 6 |
+| 10 | 식별자와 TRUNCATE | Step 5의 `multi` |
+| 11 | 한 명 보장 | Step 3의 `one`, Step 6의 `two` |
+| 12 | 고장 주입 | Step 6. `make kafka-faults` |
+| 13 | `verifier`가 손상을 검출 | Step 5의 `damage` |
+| 14 | 측정 | Step 7. `measurement.md` |
+| 15 | CI가 Kafka 경로를 실행 | Step 8 |

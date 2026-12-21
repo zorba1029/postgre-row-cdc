@@ -12,7 +12,9 @@ logs=target/versions-logs
 mkdir -p "$logs"
 failed=0
 for version in $VERSIONS; do
-  docker pull -q "postgres:$version-alpine" >/dev/null 2>&1 || {
+  # The registry not answering is no reason to stop if the image is here already.
+  docker pull -q "postgres:$version-alpine" >/dev/null 2>&1 ||
+    docker image inspect "postgres:$version-alpine" >/dev/null 2>&1 || {
     echo "FAIL  PostgreSQL $version: no image"
     failed=1
     continue
