@@ -1,4 +1,4 @@
-.PHONY: check sim build up smoke live verify verifier-check faults kafka-sink kafka-faults kafka-contract bench round-trips versions kafka-precheck down
+.PHONY: check sim build up smoke live verify verifier-check faults kafka-sink kafka-faults kafka-contract bench kafka-bench round-trips versions kafka-precheck down
 
 BIG_ROWS ?= 1000000
 ROUNDS ?= 12
@@ -84,6 +84,13 @@ kafka-contract:
 bench:
 	cargo build --release --locked --workspace --bins
 	sh scripts/bench.sh
+
+# The same for the Kafka path, in throw-away containers on ports 55468, 55469 and 55481-55483.
+# BATCHES="1 1000 100000" measures the backlogs with these values of CDC_BATCH_ROWS.
+kafka-bench:
+	cargo build --release --locked --workspace --bins
+	cargo build --release --locked -p verifier --example kafka_bench
+	sh scripts/kafka-bench.sh
 
 round-trips:
 	cargo build --release --locked --workspace --bins

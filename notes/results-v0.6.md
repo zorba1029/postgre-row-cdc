@@ -14,6 +14,7 @@ Phase 6의 각 Step에서 실행한 검증과 측정의 결과 줄을 원문 그
 | `0c8ba6e` | Step 3의 Kafka Sink | 50615670770 | 네 작업 통과(`rdkafka`의 첫 CI 빌드) |
 | `84825e9` | Step 4의 Sink 인터페이스 점검 | 50624666213 | 네 작업 통과 |
 | `8c4259c` | Step 5의 `verifier`가 Kafka에서 읽는다 | 50638756969 | 네 작업 통과 |
+| `e282609` | Step 6의 Kafka 경로 고장 주입 | 50686818323 | 네 작업 통과 |
 
 ## Step 1: 선행 확인 (2026-12-20)
 
@@ -998,4 +999,155 @@ PASS  a statement with fewer rows in the sink than it wrote is reported
 PASS  a transaction of the load that the journal does not know is reported as unrecorded
 PASS  cdc setup names a reference slot that was left; verifier reference stop drops it
 ALL PASS
+```
+
+## Step 7: Kafka 경로의 측정 (2026-12-21)
+
+PostgreSQL 17, Kafka 4.4.0, 릴리스 빌드.
+
+**`make kafka-bench BATCHES="1000 1 100 10000 100000"`**
+
+```text
+RESULT	CDC_BATCH_ROWS	1000
+RESULT	partitions / queue kbytes	1 / 32768
+RESULT	start and one row: seconds	1.61
+RESULT	start and one row: peak RSS MB	11
+RESULT	pause between transactions ms	50
+RESULT	latency ms p50 / p95 / max, from the answer to COMMIT	11.5 / 16.8 / 28.1
+RESULT	latency ms p50 / p95 / max, from sending the INSERT	15.6 / 23.2 / 61.3
+RESULT	idle 30s source CPU ms	0
+RESULT	idle 30s broker CPU ms	1190
+RESULT	idle 30s pipeline CPU ms	30
+RESULT	idle 30s source WAL bytes	313880
+RESULT	idle 30s broker CPU ms without the pipeline	1030
+RESULT	100000 single-row transactions: seconds	2.59
+RESULT	100000 single-row transactions: rows/s	38610
+RESULT	100000 single-row transactions: rows/s after the start	102040
+RESULT	100000 single-row transactions: peak RSS MB	14
+RESULT	one transaction of 1000000 rows: seconds	5.55
+RESULT	one transaction of 1000000 rows: rows/s	180180
+RESULT	one transaction of 1000000 rows: rows/s after the start	253807
+RESULT	one transaction of 1000000 rows: peak RSS MB	20
+RESULT	events stored	1100201
+RESULT	CDC_BATCH_ROWS	1
+RESULT	partitions / queue kbytes	1 / 32768
+RESULT	start and one row: seconds	2.06
+RESULT	start and one row: peak RSS MB	11
+RESULT	100000 single-row transactions: seconds	327.72
+RESULT	100000 single-row transactions: rows/s	305
+RESULT	100000 single-row transactions: rows/s after the start	307
+RESULT	100000 single-row transactions: peak RSS MB	12
+RESULT	one transaction of 1000000 rows: seconds	5.66
+RESULT	one transaction of 1000000 rows: rows/s	176678
+RESULT	one transaction of 1000000 rows: rows/s after the start	277777
+RESULT	one transaction of 1000000 rows: peak RSS MB	18
+RESULT	events stored	1100001
+RESULT	CDC_BATCH_ROWS	100
+RESULT	partitions / queue kbytes	1 / 32768
+RESULT	start and one row: seconds	1.58
+RESULT	start and one row: peak RSS MB	11
+RESULT	100000 single-row transactions: seconds	6.49
+RESULT	100000 single-row transactions: rows/s	15408
+RESULT	100000 single-row transactions: rows/s after the start	20366
+RESULT	100000 single-row transactions: peak RSS MB	12
+RESULT	one transaction of 1000000 rows: seconds	5.60
+RESULT	one transaction of 1000000 rows: rows/s	178571
+RESULT	one transaction of 1000000 rows: rows/s after the start	248756
+RESULT	one transaction of 1000000 rows: peak RSS MB	18
+RESULT	events stored	1100001
+RESULT	CDC_BATCH_ROWS	10000
+RESULT	partitions / queue kbytes	1 / 32768
+RESULT	start and one row: seconds	1.52
+RESULT	start and one row: peak RSS MB	11
+RESULT	100000 single-row transactions: seconds	2.48
+RESULT	100000 single-row transactions: rows/s	40322
+RESULT	100000 single-row transactions: rows/s after the start	104166
+RESULT	100000 single-row transactions: peak RSS MB	14
+RESULT	one transaction of 1000000 rows: seconds	5.78
+RESULT	one transaction of 1000000 rows: rows/s	173010
+RESULT	one transaction of 1000000 rows: rows/s after the start	234741
+RESULT	one transaction of 1000000 rows: peak RSS MB	18
+RESULT	events stored	1100001
+RESULT	CDC_BATCH_ROWS	100000
+RESULT	partitions / queue kbytes	1 / 32768
+RESULT	start and one row: seconds	1.56
+RESULT	start and one row: peak RSS MB	11
+RESULT	100000 single-row transactions: seconds	2.36
+RESULT	100000 single-row transactions: rows/s	42372
+RESULT	100000 single-row transactions: rows/s after the start	125000
+RESULT	100000 single-row transactions: peak RSS MB	14
+RESULT	one transaction of 1000000 rows: seconds	5.70
+RESULT	one transaction of 1000000 rows: rows/s	175438
+RESULT	one transaction of 1000000 rows: rows/s after the start	241545
+RESULT	one transaction of 1000000 rows: peak RSS MB	17
+RESULT	events stored	1100001
+DONE
+```
+
+**`make bench SMALL_TX=100000 BIG_ROWS=1000000`** (PostgreSQL Sink, 비교용)
+
+```text
+RESULT	added round trip ms	0
+RESULT	pause between transactions ms	50
+RESULT	latency ms p50 / p95 / max	5.0 / 8.6 / 19.7
+RESULT	idle 30s server CPU ms (source + sink)	0
+RESULT	idle 30s consumer CPU ms	0
+RESULT	idle 30s source WAL bytes	19080
+RESULT	100000 single-row transactions: seconds	1.68
+RESULT	100000 single-row transactions: rows/s	59524
+RESULT	100000 single-row transactions: peak RSS MB	12
+RESULT	one transaction of 1000000 rows: seconds	13.21
+RESULT	one transaction of 1000000 rows: rows/s	75700
+RESULT	one transaction of 1000000 rows: peak RSS MB	10
+DONE
+```
+
+**`CDC_KAFKA_QUEUE_KBYTES=4096 ONLY=big make kafka-faults`** (디버그 빌드. 기본값 32768의 같은 항목은 Step 6에 있다)
+
+```text
+PASS  big: 1000000 rows in one transaction while the broker was frozen for 40 s; stored 71 s after the transaction, 2 restarts; peak RSS 26 MB while frozen, 27 MB in all
+PASS  load: 1 runs, 0 reconnects of its sessions, 0 transactions with unknown outcome; the pipeline restarted 2 times
+PASS  kafka topics=14 partitions=38 records=1003504 events=1003474 schemas=28 position=0/C0BDD90 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  state tables=12 source_rows=1002634 events=1003474 rebuilt_rows=1002634 missing=0 extra=0 different=0
+PASS  events from=0/1999530 upto=0/C0BDD90 reference_transactions=495 reference_events=1003474 sink_transactions=495 sink_events=1003474 missing=0 extra=0 different=0 misordered=0
+PASS  journal transactions=563 committed=494 rolled_back=69 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0
+PASS  schemas tables=12 versions=28 events=1003474 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+ALL PASS: big
+```
+
+**`SMALL_TX=5000 BIG_ROWS=50000 IDLE_SECS=5 make kafka-bench`** (시험 실행 셋. 앞의 둘은 실패: 측정 도구가 실행되지 않았다. 원인은 dev-log의 "실수")
+
+```text
+RESULT	CDC_BATCH_ROWS	1000
+RESULT	partitions / queue kbytes	1 / 32768
+RESULT	start and one row: seconds	-1797813030.52
+RESULT	start and one row: rows/s	0
+RESULT	start and one row: peak RSS MB	8
+FAIL  latency: the sample failed
+--
+RESULT	CDC_BATCH_ROWS	1000
+RESULT	partitions / queue kbytes	1 / 32768
+FAIL  start and one row:: scripts/kafka-bench.sh: line 78: topics: command not found
+--
+RESULT	CDC_BATCH_ROWS	1000
+RESULT	partitions / queue kbytes	1 / 32768
+RESULT	start and one row: seconds	1.68
+RESULT	start and one row: rows/s	0
+RESULT	start and one row: peak RSS MB	11
+RESULT	pause between transactions ms	50
+RESULT	latency ms p50 / p95 / max, from the answer to COMMIT	7.9 / 16.3 / 22.6
+RESULT	latency ms p50 / p95 / max, from sending the INSERT	11.8 / 21.8 / 27.2
+RESULT	idle 5s source CPU ms	20
+RESULT	idle 5s broker CPU ms	180
+RESULT	idle 5s pipeline CPU ms	10
+RESULT	idle 5s source WAL bytes	19936
+RESULT	idle 5s broker CPU ms without the pipeline	140
+RESULT	5000 single-row transactions: seconds	1.54
+RESULT	5000 single-row transactions: rows/s	3246
+RESULT	5000 single-row transactions: peak RSS MB	13
+RESULT	one transaction of 50000 rows: seconds	1.67
+RESULT	one transaction of 50000 rows: rows/s	29940
+RESULT	one transaction of 50000 rows: peak RSS MB	14
+RESULT	events stored	55201
+DONE
 ```
