@@ -1,9 +1,9 @@
 //! Puts the PostgreSQL source and the PostgreSQL sink together. They are different
 //! databases: nothing is written to the source (notes/v0.4-spec.md).
 use anyhow::anyhow;
-use cdc_core::{Claim, Connector, Error, Lsn, Probe, StartState};
+use cdc_core::{Claim, Connector, Error, Lsn, Opened, Probe, StartState};
 use sink_postgres::PgSink;
-use source_postgres::PgSource;
+use source_postgres::{PgSnapshot, PgSource};
 use std::sync::Arc;
 use tokio_postgres::Client;
 use tracing::{debug, info, warn};
@@ -62,11 +62,21 @@ pub struct PgConnector {
     claim: Claim,
     /// What the publication publishes and how many tables it has, as the start check saw it.
     publication: Option<(String, i64)>,
+    /// Blocks of a table that a snapshot reads as one chunk.
+    chunk_blocks: u32,
+    /// For tests: see `PgSnapshot::pause_before_lock`.
+    snapshot_pause: std::time::Duration,
 }
 
 impl PgConnector {
     /// `owner` must differ from the name of every other process.
-    pub fn new(source_url: String, sink_url: String, probe: Arc<dyn Probe>, owner: String) -> Self {
+    pub fn new(
+        source_url: String,
+        sink_url: String,
+        probe: Arc<dyn Probe>,
+        owner: String,
+        chunk_blocks: u32,
+    ) -> Self {
         Self {
             source_url,
             sink_url,
@@ -75,15 +85,41 @@ impl PgConnector {
             sink: None,
             claim: Claim::new(owner),
             publication: None,
+            chunk_blocks,
+            snapshot_pause: std::time::Duration::ZERO,
         }
+    }
+
+    /// For tests: see `PgSnapshot::pause_before_lock`.
+    pub fn snapshot_pause(mut self, pause: std::time::Duration) -> Self {
+        self.snapshot_pause = pause;
+        self
+    }
+}
+
+impl PgConnector {
+    /// Opens the sink for this process. From then on nobody else may have it.
+    async fn open_sink(&mut self) -> Result<PgSink, Error> {
+        let Some(sink) = &self.sink else {
+            return Err(Error::transient(anyhow!("`open` before `inspect`")));
+        };
+        if self.claim.from().is_none() {
+            // Before the sink is opened: the opening may succeed without this process
+            // learning it, and must then not be taken for another pipeline's.
+            let found = sink_postgres::owner(sink).await?.unwrap_or_default();
+            self.claim.attempting(&found);
+        }
+        let sink = PgSink::connect(&self.sink_url, self.probe.clone(), &self.claim).await?;
+        // The sink is opened even if what is opened after it fails.
+        self.claim.opened();
+        Ok(sink)
     }
 }
 
 impl Connector for PgConnector {
     type Source = PgSource;
     type Sink = PgSink;
-    // Not built yet (notes/v0.7-spec.md 9, Step 3).
-    type Snapshot = cdc_core::NoSnapshot;
+    type Snapshot = PgSnapshot;
 
     async fn inspect(&mut self) -> Result<StartState, Error> {
         if self.source.as_ref().is_none_or(Client::is_closed) {
@@ -128,22 +164,27 @@ impl Connector for PgConnector {
     }
 
     async fn open(&mut self, start: Lsn) -> Result<(PgSource, PgSink), Error> {
-        let (Some(source), Some(sink)) = (&self.source, &self.sink) else {
+        let Some(source) = &self.source else {
             return Err(Error::transient(anyhow!("`open` before `inspect`")));
         };
         let server_timeout = source_postgres::wal_sender_timeout(source).await?;
-        if self.claim.from().is_none() {
-            // Before the sink is opened: the opening may succeed without this process
-            // learning it, and must then not be taken for another pipeline's.
-            let found = sink_postgres::owner(sink).await?.unwrap_or_default();
-            self.claim.attempting(&found);
-        }
         say_publication(self.publication.as_ref());
-        let sink = PgSink::connect(&self.sink_url, self.probe.clone(), &self.claim).await?;
-        // From here on nobody else may have it. The sink is opened even if the source fails.
-        self.claim.opened();
+        let sink = self.open_sink().await?;
         let source =
             PgSource::connect(&self.source_url, start, self.probe.clone(), server_timeout).await?;
         Ok((source, sink))
+    }
+
+    async fn open_snapshot(&mut self) -> Result<Opened<PgSnapshot, PgSink>, Error> {
+        say_publication(self.publication.as_ref());
+        let sink = self.open_sink().await?;
+        // As the sink holds it now that no other pipeline can commit.
+        let tables = sink.snapshots().to_vec();
+        Ok(Opened {
+            snapshot: PgSnapshot::new(&self.source_url, self.chunk_blocks)
+                .pause_before_lock(self.snapshot_pause),
+            sink,
+            tables,
+        })
     }
 }

@@ -1,4 +1,4 @@
-.PHONY: check sim build up smoke live verify verifier-check faults kafka-sink kafka-faults kafka-contract bench kafka-bench round-trips versions kafka-precheck snapshot-precheck down
+.PHONY: check sim build up smoke live verify verifier-check snapshot faults kafka-sink kafka-faults kafka-contract bench kafka-bench round-trips versions kafka-precheck snapshot-precheck down
 
 BIG_ROWS ?= 1000000
 ROUNDS ?= 12
@@ -57,6 +57,14 @@ verifier-check: build
 # 55455-55457; about 12 minutes.
 faults: build
 	sh scripts/faults.sh
+
+# The initial snapshot (notes/v0.7-spec.md, conditions 3, 5, 9, 12): a first start without a
+# slot reads the tables (every replica identity, every type), then the stream; the seeded
+# workload before, during and after the snapshot; what the first start writes to the source.
+# Throw-away containers on ports 55451 and 55452, about 5 minutes. ONLY="rows load" runs some
+# (rows never ddl load i7).
+snapshot: build
+	sh scripts/snapshot.sh
 
 # The Kafka sink on a throw-away source and broker (ports 55439, 55449, 55497-55499): the sink
 # contract on the broker, setup and start check, events end to end, crash points, the batch

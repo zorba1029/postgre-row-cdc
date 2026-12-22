@@ -254,6 +254,9 @@ pub struct State {
     /// A table of the script the publication does not name when the pipeline asks: it is
     /// delivered without a snapshot.
     pub unlisted: Option<u32>,
+    /// The table `unlisted` is published by the time the slot exists: whoever lists the
+    /// tables only before that does not see it.
+    pub published_late: bool,
     /// Rows of a table that are read as one chunk; more for a table that would have more
     /// than `MAX_CHUNKS` chunks otherwise.
     pub chunk_rows: usize,
@@ -573,6 +576,7 @@ impl World {
                 slot_lost: false,
                 made_at: confirmed,
                 unlisted: None,
+                published_late: false,
                 chunk_rows: 4,
                 slot_busy: Duration::ZERO,
                 slot_busy_from: None,
@@ -626,6 +630,11 @@ impl World {
         state.durable = 0;
         state.unlisted = unlisted;
         state.chunk_rows = chunk_rows.max(1);
+    }
+
+    /// See `State::published_late`.
+    pub fn publish_late(&self) {
+        self.state().published_late = true;
     }
 
     /// See `State::careless`.

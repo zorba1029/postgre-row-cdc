@@ -187,6 +187,16 @@ impl<K: Sink> Writer<K> {
     }
 }
 
+async fn published<P: Snapshot>(snapshot: &mut P) -> Result<Vec<TableId>> {
+    let tables = snapshot.tables();
+    let tables = within(
+        CALL_TIMEOUT,
+        "reading the tables of the publication",
+        tables,
+    );
+    Ok(tables.await?)
+}
+
 /// Runs until the slot exists and every table the sink asks for is read, or a stop is
 /// requested.
 pub(crate) async fn run<P: Snapshot, K: Sink>(
@@ -198,18 +208,13 @@ pub(crate) async fn run<P: Snapshot, K: Sink>(
     let mut snapshot = opened.snapshot;
     let mut me = Writer::new(opened.sink, opened.tables);
     let limit = settings.snapshot_start;
+    let mut position = task.record;
     if task.create_slot {
         // The tables are asked for before the slot exists. The other way round, a run that
         // ends in between leaves a slot and a sink without a request: the same as a sink
         // that was started without snapshots.
         if me.tables.is_empty() && settings.snapshot == SnapshotMode::Initial {
-            let tables = snapshot.tables();
-            let tables = within(
-                CALL_TIMEOUT,
-                "reading the tables of the publication",
-                tables,
-            );
-            let tables = tables.await?;
+            let tables = published(&mut snapshot).await?;
             info!(
                 tables = tables.len(),
                 "first start: a snapshot of every table is asked for"
@@ -228,10 +233,35 @@ pub(crate) async fn run<P: Snapshot, K: Sink>(
             _ = stop.requested() => return Ok(()),
             created = created => created?,
         };
-        info!(slot = SLOT, at = %lsn(at), "replication slot created");
-        bounded("commit", me.sink.commit(at)).await?;
+        info!(slot = %SLOT, at = %lsn(at), "replication slot created");
+        position = Some(at);
     } else if let Some(at) = task.record {
-        info!(slot = SLOT, at = %lsn(at), "the sink starts at the position of the slot");
+        info!(slot = %SLOT, at = %lsn(at), "the sink starts at the position of the slot");
+    }
+    if let Some(at) = position {
+        // A table that was published after the tables were asked for and before the slot
+        // existed is in neither: the stream does not have what it held by then, and nobody
+        // asked for a snapshot of it. Now that the slot exists, whatever is published later
+        // is in the stream from its beginning. The sink gets its position only afterwards,
+        // so that a run that ends in between looks again.
+        let untouched = me
+            .tables
+            .iter()
+            .all(|table| matches!(table.progress, Progress::Pending));
+        if settings.snapshot == SnapshotMode::Initial && untouched {
+            let late: Vec<_> = published(&mut snapshot)
+                .await?
+                .into_iter()
+                .filter(|table| !me.tables.iter().any(|known| known.table.oid == table.oid))
+                .collect();
+            if !late.is_empty() {
+                info!(
+                    tables = late.len(),
+                    "tables published while the slot was created: a snapshot is asked for"
+                );
+                me.save(Advance::Requested { tables: late }).await?;
+            }
+        }
         bounded("commit", me.sink.commit(at)).await?;
     }
 

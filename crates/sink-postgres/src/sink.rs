@@ -13,8 +13,8 @@
 //! so a transaction that is sent again after a restart finds the version it made, or none.
 use anyhow::{bail, Context, Result};
 use cdc_core::{
-    lsn, parse_lsn, Claim, Error, Lsn, Point, Probe, Relation, RowEvent, Sink, SinkState, SourceId,
-    Versions, SLOT,
+    lsn, parse_lsn, Advance, Chunks, Claim, Error, Lsn, Point, Probe, Progress, Relation, RowEvent,
+    Sink, SinkState, SourceId, TableId, TableProgress, Versions, SLOT,
 };
 use cdc_json as event;
 use serde_json::Value;
@@ -103,11 +103,83 @@ pub async fn state(db: &Client) -> Result<SinkState, Error> {
             source: SourceId::new(system, database),
             timeline: u32::try_from(row.get::<_, i32>(2)).context("timeline")?,
             checkpoint: parse_lsn(text).with_context(|| format!("checkpoint: {text}"))?,
-            // Not stored yet (notes/v0.7-spec.md 9, Step 3).
-            snapshots: vec![],
+            snapshots: snapshots(db).await?,
         })
     };
     read.await.map_err(classify)
+}
+
+/// The record of snapshots. A sink that was set up before there were snapshots has no such
+/// table and no snapshot.
+async fn snapshots(db: &Client) -> Result<Vec<TableProgress>> {
+    let rows = db
+        .query(
+            "SELECT relation_oid, schema_name, table_name, state, snapshot_lsn::text, chunks, next_index
+             FROM public.row_snapshots ORDER BY relation_oid",
+            &[],
+        )
+        .await;
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(e) if e.code() == Some(&SqlState::UNDEFINED_TABLE) => return Ok(vec![]),
+        Err(e) => return Err(e.into()),
+    };
+    let mut tables = vec![];
+    for row in rows {
+        let table = TableId {
+            oid: row.get(0),
+            schema: row.get(1),
+            name: row.get(2),
+        };
+        let state: &str = row.get(3);
+        let at = row
+            .get::<_, Option<&str>>(4)
+            .map(|text| parse_lsn(text).with_context(|| format!("snapshot_lsn: {text}")))
+            .transpose()?;
+        let next_index = row
+            .get::<_, Option<i64>>(6)
+            .map(u64::try_from)
+            .transpose()
+            .context("next_index")?;
+        let progress = match (state, at, next_index) {
+            ("pending", None, None) => Progress::Pending,
+            ("copying", Some(at), Some(next_index)) => Progress::Copying {
+                at,
+                chunks: chunks_from(&row.get::<_, Value>(5))
+                    .with_context(|| format!("the chunks recorded for {table}"))?,
+                next_index,
+            },
+            ("done", Some(from), Some(next_index)) => Progress::Done { from, next_index },
+            _ => bail!("the record of the snapshot of {table} cannot be read (state {state})"),
+        };
+        tables.push(TableProgress { table, progress });
+    }
+    Ok(tables)
+}
+
+fn chunks_from(json: &Value) -> Result<Chunks> {
+    let mut ranges = vec![];
+    for range in json.as_array().context("not a list")? {
+        let end = |i: usize| -> Result<u32> {
+            let number = range
+                .get(i)
+                .and_then(Value::as_u64)
+                .context("not a range")?;
+            Ok(u32::try_from(number)?)
+        };
+        ranges.push((end(0)?, end(1)?));
+    }
+    Chunks::from_ranges(ranges).context("ranges that overlap or are out of order")
+}
+
+fn chunks_json(chunks: &Chunks) -> Value {
+    Value::from(
+        chunks
+            .ranges()
+            .iter()
+            .map(|(first, last)| Value::from(vec![*first, *last]))
+            .collect::<Vec<_>>(),
+    )
 }
 
 /// One source transaction inside the open sink transaction.
@@ -123,7 +195,7 @@ struct Source {
 #[derive(Default)]
 struct Buffer {
     commit_lsn: Vec<String>,
-    index: Vec<i32>,
+    index: Vec<i64>,
     xid: Vec<Option<i64>>,
     relation_oid: Vec<u32>,
     schema_version: Vec<i32>,
@@ -140,6 +212,7 @@ pub struct PgSink {
     insert: Statement,
     insert_schema: Statement,
     checkpoint: Statement,
+    record: Statement,
     probe: Arc<dyn Probe>,
     /// The number this sink was opened with. It may commit while it is the newest.
     generation: i64,
@@ -154,6 +227,8 @@ pub struct PgSink {
     /// being stored twice, but nothing keeps a version from being numbered twice.
     floor: Lsn,
     versions: Versions,
+    /// The record of snapshots as it is stored.
+    snapshots: Vec<TableProgress>,
 }
 
 impl PgSink {
@@ -175,7 +250,7 @@ impl PgSink {
                 "WITH stored AS (
  INSERT INTO public.row_events(commit_lsn,event_index,xid,relation_oid,schema_version,commit_time,event)
  SELECT l, i, x, r, v, 'epoch'::timestamptz + t * interval '1 microsecond', e
- FROM unnest($1::text[]::pg_lsn[],$2::int4[],$3::int8[],$4::oid[],$5::int4[],$6::int8[],$7::jsonb[])
+ FROM unnest($1::text[]::pg_lsn[],$2::int8[],$3::int8[],$4::oid[],$5::int4[],$6::int8[],$7::jsonb[])
       AS u(l,i,x,r,v,t,e)
  ON CONFLICT (commit_lsn,event_index) DO NOTHING RETURNING commit_lsn)
  SELECT (commit_lsn - '0/0')::int8, count(*) FROM stored GROUP BY 1",
@@ -202,6 +277,19 @@ impl PgSink {
  WHERE slot_name=$1 AND generation=$3",
             )
             .await?;
+        let record = db
+            .prepare(
+                "INSERT INTO public.row_snapshots
+ (relation_oid,schema_name,table_name,state,snapshot_lsn,chunks,next_index)
+ SELECT o, s, t, st, l::pg_lsn, c, n
+ FROM unnest($1::oid[],$2::text[],$3::text[],$4::text[],$5::text[],$6::jsonb[],$7::int8[])
+      AS u(o,s,t,st,l,c,n)
+ ON CONFLICT (relation_oid) DO UPDATE SET schema_name=excluded.schema_name,
+  table_name=excluded.table_name, state=excluded.state, snapshot_lsn=excluded.snapshot_lsn,
+  chunks=excluded.chunks, next_index=excluded.next_index",
+            )
+            .await
+            .context("the sink has no record of snapshots; `cdc setup sink` creates it")?;
         // In one statement, so that no other pipeline can open the sink between the
         // comparison and the change.
         let opened = db
@@ -245,6 +333,8 @@ impl PgSink {
             newest.push((relation, row.get(1)));
         }
         let versions = Versions::new(newest);
+        // Also read after the generation was raised, for the same reason.
+        let snapshots = snapshots(&db).await?;
         // From here on this connection writes only inside a transaction it has begun
         // itself (`BEGIN READ WRITE`). The statements of a sink transaction are sent
         // without waiting for the answer to the one before; should the transaction not
@@ -259,6 +349,7 @@ impl PgSink {
             insert,
             insert_schema,
             checkpoint,
+            record,
             probe,
             generation,
             sources: vec![],
@@ -266,6 +357,7 @@ impl PgSink {
             buffer: Buffer::default(),
             floor,
             versions,
+            snapshots,
         })
     }
 
@@ -438,14 +530,16 @@ impl PgSink {
             source.events += 1;
         }
         // `position` is where the commit record starts and `floor` where one ended: a
-        // transaction that committed before the floor starts before it.
-        if row.position < self.floor {
+        // transaction that committed before the floor starts before it. Not so the rows of
+        // a snapshot: their position is where the snapshot was made, and nothing says that
+        // the checkpoint was behind it.
+        if row.tx.is_some() && row.position < self.floor {
             trace!(commit = %lsn(row.position), index = row.index, "stored before this sink was opened");
             return Ok(());
         }
         let version = self.versions.number(&row.relation, row.position);
         self.buffer.commit_lsn.push(lsn(row.position));
-        self.buffer.index.push(i32::try_from(row.index)?);
+        self.buffer.index.push(i64::try_from(row.index)?);
         self.buffer.xid.push(row.tx.map(|tx| i64::from(tx.xid)));
         self.buffer.relation_oid.push(row.relation.oid);
         self.buffer.schema_version.push(version);
@@ -499,6 +593,115 @@ impl PgSink {
         Ok(())
     }
 
+    /// Stores what was written and the change of the record of snapshots, and commits. The
+    /// checkpoint stays where it is, but the transaction goes through only for the sink
+    /// that was opened last, as a commit does (S6).
+    async fn record(&mut self, advance: Advance) -> Result<()> {
+        let mut after = self.snapshots.clone();
+        cdc_core::advance(&mut after, &advance)?;
+        let changed: Vec<&TableProgress> = after
+            .iter()
+            .filter(|table| !self.snapshots.contains(table))
+            .collect();
+        let with_events = !self.sources.is_empty();
+        // Position 0 moves nothing; the statement says whether this sink may still commit.
+        let moved = self.send(Some(0)).await?;
+        if moved == 0 {
+            self.db.batch_execute("ROLLBACK").await?;
+            self.begun = false;
+            self.sources.clear();
+            self.versions.rolled_back();
+            bail!(
+                "superseded: another pipeline opened this sink after this one (generation {}), \
+                 or the sink was initialised again. Only one pipeline may write to a sink",
+                self.generation
+            );
+        }
+        if !changed.is_empty() {
+            let state = |p: &Progress| match p {
+                Progress::Pending => "pending",
+                Progress::Copying { .. } => "copying",
+                Progress::Done { .. } => "done",
+            };
+            let at = |p: &Progress| match p {
+                Progress::Pending => None,
+                Progress::Copying { at, .. } | Progress::Done { from: at, .. } => Some(lsn(*at)),
+            };
+            let chunks = |p: &Progress| match p {
+                Progress::Copying { chunks, .. } => chunks_json(chunks),
+                _ => Value::from(Vec::<Value>::new()),
+            };
+            let next = |p: &Progress| -> Result<Option<i64>> {
+                Ok(match p {
+                    Progress::Pending => None,
+                    Progress::Copying { next_index, .. } | Progress::Done { next_index, .. } => {
+                        Some(i64::try_from(*next_index)?)
+                    }
+                })
+            };
+            let columns = (
+                changed.iter().map(|t| t.table.oid).collect::<Vec<_>>(),
+                changed
+                    .iter()
+                    .map(|t| t.table.schema.as_str())
+                    .collect::<Vec<_>>(),
+                changed
+                    .iter()
+                    .map(|t| t.table.name.as_str())
+                    .collect::<Vec<_>>(),
+                changed
+                    .iter()
+                    .map(|t| state(&t.progress))
+                    .collect::<Vec<_>>(),
+                changed.iter().map(|t| at(&t.progress)).collect::<Vec<_>>(),
+                changed
+                    .iter()
+                    .map(|t| chunks(&t.progress))
+                    .collect::<Vec<_>>(),
+                changed
+                    .iter()
+                    .map(|t| next(&t.progress))
+                    .collect::<Result<Vec<_>>>()?,
+            );
+            self.db
+                .execute(
+                    &self.record,
+                    &[
+                        &columns.0, &columns.1, &columns.2, &columns.3, &columns.4, &columns.5,
+                        &columns.6,
+                    ],
+                )
+                .await
+                .context("storing the record of snapshots")?;
+        }
+        if with_events {
+            self.probe.reached(Point::MidSink);
+        }
+        self.db.batch_execute("COMMIT").await?;
+        self.begun = false;
+        self.versions.committed();
+        self.snapshots = after;
+        for source in self.sources.drain(..) {
+            info!(
+                commit = %lsn(source.commit_lsn),
+                xid = source.xid.map_or(0, i64::from),
+                events = source.events,
+                inserted = source.inserted,
+                "stored"
+            );
+        }
+        if with_events {
+            self.probe.reached(Point::AfterSink);
+        }
+        Ok(())
+    }
+
+    /// The record of snapshots as this sink found it when it was opened, and as it has
+    /// stored it since.
+    pub fn snapshots(&self) -> &[TableProgress] {
+        &self.snapshots
+    }
+
     async fn roll_back(&mut self) -> Result<()> {
         self.buffer = Buffer::default();
         self.sources.clear();
@@ -518,6 +721,10 @@ impl Sink for PgSink {
 
     async fn commit(&mut self, position: Lsn) -> Result<(), Error> {
         self.store(position).await.map_err(classify)
+    }
+
+    async fn advance(&mut self, advance: Advance) -> Result<(), Error> {
+        self.record(advance).await.map_err(classify)
     }
 
     async fn discard(&mut self) -> Result<(), Error> {

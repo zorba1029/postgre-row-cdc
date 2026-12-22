@@ -63,7 +63,8 @@ impl Snapshot for FakeSnapshot {
         self.call().await?;
         let state = self.world.state();
         let listed = state.script.relations.iter();
-        let listed = listed.filter(|r| Some(r.oid) != state.unlisted);
+        let listed = listed
+            .filter(|r| Some(r.oid) != state.unlisted || (state.published_late && state.slot));
         Ok(listed.map(|r| TableId::of(r)).collect())
     }
 

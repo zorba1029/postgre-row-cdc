@@ -5,6 +5,7 @@ mod events;
 mod journal;
 mod kafka;
 mod schemas;
+mod snapshot;
 mod state;
 
 use anyhow::{bail, Context, Result};
@@ -22,13 +23,19 @@ verifier events [--wait SECONDS] [--keep]
     compare every change the reference slot decoded with the stored events, once the sink is
     complete up to the end of the source's WAL (waits 60 s for that; with --wait 0 it compares
     up to where the sink is). Drops the reference slot afterwards unless --keep is given
-verifier journal FILE...
-    compare the journals of `producer load` with the stored events
+verifier journal [--before-snapshot] FILE...
+    compare the journals of `producer load` with the stored events. With --before-snapshot
+    the load ran before or while a snapshot was made: a transaction that committed before it
+    is in the sink as the rows it left, if at all
 verifier schemas [FILE...]
     check the recorded versions of the tables' schemas: no version repeated, every event with
     the columns of its version, the newest version equal to the source's catalog. With the
     journals of `producer load`: every DDL that changed a table made one version, with the
     schema the journal recorded
+verifier snapshot
+    check the snapshots of the tables in the sink: the markers of each in pairs, every READ
+    between them, no row twice in a snapshot, no change of a table from before its snapshot,
+    the record of snapshots saying what the events say, no number of an event missing
 verifier kafka
     read the Kafka sink that VERIFIER_KAFKA_URL names (kafka://<host:port>/<prefix>) to its
     end as a consumer of committed records; check that no event is read twice, that every
@@ -81,8 +88,9 @@ enum Command {
     ReferenceStart,
     ReferenceStop,
     Events { wait: Duration, keep: bool },
-    Journal(Vec<PathBuf>),
+    Journal { files: Vec<PathBuf>, before: bool },
     Schemas(Vec<PathBuf>),
+    Snapshot,
     Kafka,
     KafkaPosition,
 }
@@ -91,6 +99,7 @@ fn parse(args: &[String]) -> Result<Command> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     Ok(match words.as_slice() {
         ["state"] => Command::State,
+        ["snapshot"] => Command::Snapshot,
         ["kafka"] => Command::Kafka,
         ["kafka", "position"] => Command::KafkaPosition,
         ["schemas", files @ ..] => Command::Schemas(files.iter().map(PathBuf::from).collect()),
@@ -111,8 +120,15 @@ fn parse(args: &[String]) -> Result<Command> {
             }
             Command::Events { wait, keep }
         }
-        ["journal", files @ ..] if !files.is_empty() => {
-            Command::Journal(files.iter().map(PathBuf::from).collect())
+        ["journal", "--before-snapshot", files @ ..] if !files.is_empty() => Command::Journal {
+            files: files.iter().map(PathBuf::from).collect(),
+            before: true,
+        },
+        ["journal", files @ ..] if !files.is_empty() && !files[0].starts_with("--") => {
+            Command::Journal {
+                files: files.iter().map(PathBuf::from).collect(),
+                before: false,
+            }
         }
         _ => bail!(USAGE),
     })
@@ -146,6 +162,11 @@ fn run(command: Command) -> Result<bool> {
             print!("{outcome}");
             Ok(outcome.matches())
         }
+        Command::Snapshot => {
+            let outcome = snapshot::run(&mut sink()?)?;
+            print!("{outcome}");
+            Ok(outcome.matches())
+        }
         Command::KafkaPosition => {
             println!("{}", kafka::position_line(&kafka_url()?)?);
             Ok(true)
@@ -155,8 +176,8 @@ fn run(command: Command) -> Result<bool> {
             print!("{outcome}");
             Ok(outcome.matches())
         }
-        Command::Journal(files) => {
-            let outcome = journal::run(&files, &mut sink()?, &mut work()?)?;
+        Command::Journal { files, before } => {
+            let outcome = journal::run(&files, before, &mut sink()?, &mut work()?)?;
             print!("{outcome}");
             Ok(outcome.matches())
         }
@@ -225,8 +246,19 @@ mod tests {
         );
         assert_eq!(
             parsed("journal a b").unwrap(),
-            Command::Journal(vec!["a".into(), "b".into()])
+            Command::Journal {
+                files: vec!["a".into(), "b".into()],
+                before: false
+            }
         );
+        assert_eq!(
+            parsed("journal --before-snapshot a").unwrap(),
+            Command::Journal {
+                files: vec!["a".into()],
+                before: true
+            }
+        );
+        assert_eq!(parsed("snapshot").unwrap(), Command::Snapshot);
         for wrong in [
             "",
             "state x",
@@ -235,6 +267,8 @@ mod tests {
             "events --wait",
             "events --wait x",
             "journal",
+            "journal --before-snapshot",
+            "snapshot x",
             "tap",
         ] {
             assert!(parsed(wrong).is_err(), "{wrong}");

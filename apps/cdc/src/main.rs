@@ -4,7 +4,7 @@ mod tap;
 
 use anyhow::{bail, ensure, Context, Result};
 use cdc_core::{NoProbe, Point, Probe, SLOT};
-use cdc_engine::{supervisor, Settings};
+use cdc_engine::{supervisor, Settings, SnapshotMode};
 use cdc_telemetry as logging;
 use postgres::{config::Host, Client, NoTls};
 use std::sync::Arc;
@@ -18,6 +18,10 @@ use tracing::{error, info, warn};
 const USAGE: &str = "cdc setup             both of the following
 cdc setup source      create the table, publication, slot and the two roles on the source
 cdc setup sink        create the tables on the sink and initialise it for the source
+cdc setup [source] --no-slot
+                      without the slot: the pipeline creates it at its first start and
+                      delivers the rows that are in the tables then (a snapshot) before
+                      the changes
 cdc inspect           print the events stored in the sink
 cdc inspect --last N  a Kafka sink: the newest N records of each partition (default 20; 0: all)
 cdc tap [--once]      print the replication stream, store nothing
@@ -30,6 +34,12 @@ cdc [--once] [--crash-at before-sink|mid-sink|after-sink|after-feedback]
   CDC_BATCH_ROWS        rows after which the pipeline commits at the end of the source
                         transaction it is in (default 1000); it also commits when nothing
                         is waiting, so this matters only while the source is faster
+  CDC_SNAPSHOT          initial (default): a first start without a slot delivers the rows the
+                        tables have; never: it creates the slot and delivers changes only
+  CDC_SNAPSHOT_CHUNK_BLOCKS
+                        blocks of a table a snapshot reads and stores at a time (default 512)
+  CDC_SNAPSHOT_TEST_PAUSE_MS
+                        for tests: wait this long between making a snapshot and locking the tables
   CDC_KAFKA_PARTITIONS, CDC_KAFKA_REPLICATION
                         a Kafka sink: of the topics it creates for tables (default 1, 1)
   CDC_KAFKA_TXN_TIMEOUT_MS
@@ -125,7 +135,22 @@ fn settings() -> Result<Settings> {
         ensure!(rows > 0, "CDC_BATCH_ROWS must be at least 1");
         settings.batch_rows = rows;
     }
+    settings.snapshot = match env::var("CDC_SNAPSHOT").ok().as_deref() {
+        None | Some("initial") => SnapshotMode::Initial,
+        Some("never") => SnapshotMode::Never,
+        Some(other) => bail!("CDC_SNAPSHOT={other}: initial or never"),
+    };
     Ok(settings)
+}
+
+/// Blocks of a table that a snapshot reads as one chunk.
+fn chunk_blocks() -> Result<u32> {
+    let blocks = kafka::var::<u32>("CDC_SNAPSHOT_CHUNK_BLOCKS")?;
+    ensure!(
+        blocks != Some(0),
+        "CDC_SNAPSHOT_CHUNK_BLOCKS must be at least 1"
+    );
+    Ok(blocks.unwrap_or(source_postgres::CHUNK_BLOCKS))
 }
 
 fn stream(once: bool, crash_at: Option<Point>) -> Result<()> {
@@ -156,7 +181,9 @@ fn stream(once: bool, crash_at: Option<Point>) -> Result<()> {
         ));
     }
     ensure_separate(&source, &sink)?;
-    let mut connector = connector::PgConnector::new(source, sink, probe, owner);
+    let pause = kafka::var::<u64>("CDC_SNAPSHOT_TEST_PAUSE_MS")?.unwrap_or(0);
+    let mut connector = connector::PgConnector::new(source, sink, probe, owner, chunk_blocks()?)
+        .snapshot_pause(std::time::Duration::from_millis(pause));
     runtime.block_on(supervisor::run(
         &mut connector,
         settings,
@@ -189,18 +216,19 @@ fn role(db: &mut Client, (name, variable): (&str, &str)) -> Result<()> {
 }
 
 /// Everything that is created on the source, with the administrator's connection. The
-/// pipeline itself never creates or changes anything there.
-fn setup_source() -> Result<()> {
+/// pipeline itself creates nothing there but its slot, and only when it is started without
+/// one (`slot` unset here).
+fn setup_source(slot: bool) -> Result<()> {
     let mut db = connect(&source_admin_url(), "source")?;
     db.batch_execute(include_str!("../../../sql/source.sql"))?;
     role(&mut db, REPLICATOR)?;
     role(&mut db, VERIFIER)?;
-    // The verifier compares the table with what the sink holds; the pipeline reads no table.
-    // Whoever makes a published table lets the verifier read it: here the tables of the
-    // lab, in `producer load` the tables of its sessions.
+    // The verifier compares the tables with what the sink holds, and the pipeline reads a
+    // table when it takes a snapshot of it. Whoever makes a published table lets both read
+    // it: here the tables of the lab, in `producer load` the tables of its sessions.
     db.batch_execute(&format!(
-        "GRANT SELECT ON public.orders, public.type_lab, public.order_items, public.accounts TO {}",
-        VERIFIER.0
+        "GRANT SELECT ON public.orders, public.type_lab, public.order_items, public.accounts TO {}, {}",
+        VERIFIER.0, REPLICATOR.0
     ))?;
     let existed = db
         .query_opt(
@@ -211,6 +239,8 @@ fn setup_source() -> Result<()> {
     if existed {
         // Whatever an earlier sink held of this slot is not in a sink initialised now.
         warn!(slot = %SLOT, "the slot exists; left unchanged");
+    } else if !slot {
+        info!(slot = %SLOT, "no slot created: the pipeline creates it at its first start");
     } else {
         db.query_one(
             "SELECT slot_name FROM pg_create_logical_replication_slot($1,'pgoutput')",
@@ -247,19 +277,27 @@ fn setup_sink() -> Result<()> {
     }
     let mut db = connect(&source, "source")?;
     // What the sink is initialised with: the source it belongs to and the slot's position.
-    let home = db.query_opt(
+    // Without a slot the position is 0/0, which says that none is recorded: the pipeline
+    // creates the slot at its first start and records where it begins.
+    let home = db.query_one(
         "SELECT (SELECT system_identifier::text FROM pg_control_system()),
                 current_database()::text,
                 (SELECT timeline_id FROM pg_control_checkpoint()),
-                confirmed_flush_lsn::text
-         FROM pg_replication_slots WHERE slot_name=$1",
+                (SELECT count(*) FROM pg_replication_slots WHERE slot_name=$1),
+                (SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name=$1)",
         &[&SLOT],
     )?;
-    let home = home.context("the slot does not exist on the source; run `cdc setup source`")?;
     let (system, database, timeline): (String, String, i32) =
         (home.get(0), home.get(1), home.get(2));
-    let position: Option<String> = home.get(3);
-    let position = position.context("the slot has no confirmed position")?;
+    let position = match home.get::<_, i64>(3) {
+        0 => {
+            info!(slot = %SLOT, "the source has no slot: the sink starts without a position");
+            "0/0".to_owned()
+        }
+        _ => home
+            .get::<_, Option<String>>(4)
+            .context("the slot has no confirmed position")?,
+    };
     if let Some(config) = kafka {
         let timeline = u32::try_from(timeline).context("timeline")?;
         return kafka::setup(config, &system, &database, timeline, &position);
@@ -313,7 +351,7 @@ fn inspect(db: &mut Client) -> Result<()> {
         println!(
             "{} #{} {} v{} {}",
             row.get::<_, String>(0),
-            row.get::<_, i32>(1),
+            row.get::<_, i64>(1),
             row.get::<_, String>(2),
             row.get::<_, i32>(3),
             row.get::<_, String>(4)
@@ -359,7 +397,11 @@ enum Part {
 }
 
 enum Command {
-    Setup(Part),
+    /// `slot`: the source gets its slot now.
+    Setup {
+        part: Part,
+        slot: bool,
+    },
     /// `last`: of a Kafka sink, how many records of each partition; `None`: not given.
     Inspect {
         last: Option<usize>,
@@ -372,12 +414,18 @@ enum Command {
 
 fn command(args: &[String]) -> Result<Command> {
     Ok(match args {
-        [cmd] if cmd == "setup" => Command::Setup(Part::Both),
-        [cmd, part] if cmd == "setup" => Command::Setup(match part.as_str() {
-            "source" => Part::Source,
-            "sink" => Part::Sink,
-            _ => bail!(USAGE),
-        }),
+        [cmd, rest @ ..] if cmd == "setup" => {
+            let words: Vec<&str> = rest.iter().map(String::as_str).collect();
+            let (part, slot) = match words.as_slice() {
+                [] => (Part::Both, true),
+                ["--no-slot"] => (Part::Both, false),
+                ["source"] => (Part::Source, true),
+                ["source", "--no-slot"] => (Part::Source, false),
+                ["sink"] => (Part::Sink, true),
+                _ => bail!(USAGE),
+            };
+            Command::Setup { part, slot }
+        }
         [cmd] if cmd == "inspect" => Command::Inspect { last: None },
         [cmd, flag, n] if cmd == "inspect" && flag == "--last" => Command::Inspect {
             last: Some(n.parse().ok().context(USAGE)?),
@@ -395,10 +443,13 @@ fn command(args: &[String]) -> Result<Command> {
 
 fn execute(command: Command) -> Result<()> {
     match command {
-        Command::Setup(part) => {
+        Command::Setup { part, slot } => {
             if part != Part::Sink {
-                setup_source()?;
-                info!("setup done on the source: table, publication, slot, roles");
+                setup_source(slot)?;
+                match slot {
+                    true => info!("setup done on the source: table, publication, slot, roles"),
+                    false => info!("setup done on the source: table, publication, roles"),
+                }
             }
             if part != Part::Source {
                 setup_sink()?;
@@ -450,12 +501,16 @@ mod tests {
     #[test]
     fn setup_takes_one_side_or_both() {
         let part = |s: &str| match command(&args(s)) {
-            Ok(Command::Setup(part)) => Some(part),
+            Ok(Command::Setup { part, slot }) => Some((part, slot)),
             _ => None,
         };
-        assert_eq!(part("setup"), Some(Part::Both));
-        assert_eq!(part("setup source"), Some(Part::Source));
-        assert_eq!(part("setup sink"), Some(Part::Sink));
+        assert_eq!(part("setup"), Some((Part::Both, true)));
+        assert_eq!(part("setup source"), Some((Part::Source, true)));
+        assert_eq!(part("setup sink"), Some((Part::Sink, true)));
+        assert_eq!(part("setup --no-slot"), Some((Part::Both, false)));
+        assert_eq!(part("setup source --no-slot"), Some((Part::Source, false)));
+        // The sink has no slot to leave out.
+        assert_eq!(part("setup sink --no-slot"), None);
         assert_eq!(part("setup both"), None);
         assert_eq!(part("setup source sink"), None);
     }

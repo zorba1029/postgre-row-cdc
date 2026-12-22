@@ -66,6 +66,8 @@ struct Totals {
 /// The publication the pipeline collects, and the role the verifier reads the source with.
 const PUBLICATION: &str = "row_lab_pub";
 const VERIFIER: &str = "cdc_verifier";
+/// The role of the pipeline, which reads a table when it takes a snapshot of it.
+const REPLICATOR: &str = "cdc_replicator";
 
 /// How long a session keeps trying to reach the server again.
 const RECONNECT_FOR: Duration = Duration::from_secs(180);
@@ -481,8 +483,9 @@ fn prepare_once(url: &str, settings: &Settings) -> Result<()> {
         let (table, log) = own_tables(run, session);
         names.extend([table, log]);
     }
-    // Who makes a published table lets the verifier read it. Without the publication or
-    // the role (a database `cdc setup source` has not seen) the load still runs.
+    // Who makes a published table lets the verifier and the pipeline read it. Without the
+    // publication or the roles (a database `cdc setup source` has not seen) the load still
+    // runs.
     let unpublished: Vec<String> = tx
         .query(
             "SELECT name FROM unnest($1::text[]) AS name
@@ -500,14 +503,13 @@ fn prepare_once(url: &str, settings: &Settings) -> Result<()> {
             unpublished.join(", ")
         ))?;
     }
-    if tx
-        .query_opt("SELECT 1 FROM pg_roles WHERE rolname = $1", &[&VERIFIER])?
-        .is_some()
-    {
-        tx.batch_execute(&format!(
-            "GRANT SELECT ON {} TO {VERIFIER}",
-            names.join(", ")
-        ))?;
+    for role in [VERIFIER, REPLICATOR] {
+        if tx
+            .query_opt("SELECT 1 FROM pg_roles WHERE rolname = $1", &[&role])?
+            .is_some()
+        {
+            tx.batch_execute(&format!("GRANT SELECT ON {} TO {role}", names.join(", ")))?;
+        }
     }
     tx.commit()?;
     let left = db.query(

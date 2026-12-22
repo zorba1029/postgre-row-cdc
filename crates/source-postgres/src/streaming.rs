@@ -14,10 +14,10 @@ pub const SESSION_OPTIONS: &str = "-c datestyle=ISO -c intervalstyle=postgres \
      -c extra_float_digits=3 -c timezone=UTC -c bytea_output=hex";
 /// What the session must answer when it is asked for these settings, in this order; of the
 /// date style only the output format matters.
-const SESSION_CHECK: &str = "SELECT split_part(current_setting('datestyle'), ',', 1), \
+pub(crate) const SESSION_CHECK: &str = "SELECT split_part(current_setting('datestyle'), ',', 1), \
      current_setting('intervalstyle'), current_setting('extra_float_digits'), \
      current_setting('timezone'), current_setting('bytea_output')";
-const SESSION_EXPECTED: [(&str, &str); 5] = [
+pub(crate) const SESSION_EXPECTED: [(&str, &str); 5] = [
     ("datestyle", "ISO"),
     ("intervalstyle", "postgres"),
     ("extra_float_digits", "3"),

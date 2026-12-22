@@ -272,6 +272,27 @@ async fn a_table_without_a_snapshot_is_delivered_from_the_slot_on() {
     }
 }
 
+/// A table that is published after the tables were listed and before the slot exists: the
+/// stream does not have the rows it held by then, so it must get a snapshot like the others.
+#[tokio::test(start_paused = true)]
+async fn a_table_published_while_the_slot_is_created_gets_a_snapshot() {
+    for seed in 1..=10 {
+        let world = world(seed, SinkMode::Transactional);
+        let late = world.state().script.relations[seed as usize % 5].oid;
+        world.unstarted(Some(late), 1000);
+        world.publish_late();
+        assert_eq!(run_until_caught_up(&world, seed).await, vec![]);
+        let state = world.state();
+        assert_eq!(state.snapshots.len(), state.script.relations.len());
+        let done =
+            |t: &cdc_core::TableProgress| matches!(t.progress, cdc_core::Progress::Done { .. });
+        assert!(state.snapshots.iter().all(done), "seed {seed}");
+        let begun =
+            |e: &&cdc_core::RowEvent| e.relation.oid == late && e.op == cdc_core::Op::SnapshotBegin;
+        assert_eq!(state.store.iter().filter(begun).count(), 1, "seed {seed}");
+    }
+}
+
 /// `SnapshotMode::Never`: the slot is created and nothing is read. Any sink can do that.
 #[tokio::test(start_paused = true)]
 async fn a_first_start_without_a_snapshot_creates_the_slot() {

@@ -117,3 +117,74 @@
 - 실패한 실행이 브로커가 가진 것을 남기게 했다(`scripts/broker.sh`의 `broker_evidence`, `kafka-faults.sh`의 `fail`): 브로커의 출력, 코디네이터가 기록한 트랜잭션(트랜잭션마다 그 파티션 목록), 이벤트가 다른 테이블의 토픽의 배치(프로듀서 번호, 트랜잭션 표식, 레코드). `target/kafka-faults-logs`의 `broker.out`, `broker.dump.gz`이고 CI의 artifact에 들어간다.
 - 확인한 것: 임시 브로커에 트랜잭션으로 쓴 뒤 이 함수가 트랜잭션 기록과 배치를 남겼다. **실패한 `kafka-faults` 실행에서 실제로 동작한 적은 없다.**
 
+
+## Step 3: PostgreSQL에서의 처음 시작 — 슬롯, 임시 슬롯, 읽기, 개발용 Sink, `verifier` (2026-12-22)
+
+슬롯이 없는 원본에서 `cdc`를 처음 시작하면 Publication의 테이블을 읽어 `READ`로 전달한 뒤 스트림을 잇는다. PostgreSQL Sink에서, 워커 하나로 한다. 슬롯을 먼저 만든 경우(`cdc setup`)의 동작은 그대로다.
+
+### 한 것
+
+- `source-postgres`의 `PgSnapshot`(`snapshot.rs`): 주 슬롯을 복제 명령으로 만든다(스냅샷을 내보내지 않는다). 임시 슬롯의 스냅샷을 받아 읽기 트랜잭션에 넣고, 테이블을 페이지 범위의 청크(`ctid`, 기본 512페이지, `CDC_SNAPSHOT_CHUNK_BLOCKS`)로 `COPY … TO STDOUT`으로 읽는다. Relation은 카탈로그에서 만든다(도메인은 바탕 타입으로, 삭제된 컬럼과 생성 컬럼은 뺀다). Publication에 일반 테이블이 아닌 것, 상속의 부모, 행 필터, 컬럼 목록, 생성 컬럼을 내보내는 설정이 있으면 시작하지 않는다.
+- `sink-postgres`: 진행 상태의 테이블 `row_snapshots`, `Sink::advance`(세대 검사, 이벤트와 진행 상태를 한 트랜잭션으로). `row_events.event_index`를 `bigint`로(있던 테이블은 `cdc setup sink`가 바꾼다).
+- `apps/cdc`: `PgConnector`가 `PgSnapshot`을 쓴다. `cdc setup source --no-slot`, 설정 `CDC_SNAPSHOT=initial|never`, `CDC_SNAPSHOT_CHUNK_BLOCKS`. `setup source`와 `producer load`가 `cdc_replicator`에게 Publication의 테이블에 대한 `SELECT`를 준다(결정 3).
+- `verifier`: 새 검사 `snapshot`. `state`가 마지막 `SNAPSHOT_BEGIN` 뒤의 `READ`에서 시작한다. `journal`이 `READ`의 표식 행을 세고, `split`과 `--before-snapshot`을 가진다. `state`와 `schemas`가 생성 컬럼을 비교에서 뺀다.
+- `scripts/snapshot.sh`와 `make snapshot`: `rows`(식별자 네 가지와 타입 전부, 18,600행), `never`, `ddl`(스냅샷과 잠금 사이의 테이블 다시 쓰기), `load`(슬롯 전·스냅샷 중·그 뒤의 부하), `i7`(처음 시작이 원본에 쓰는 것).
+- KafkaConnector는 그대로 `NoSnapshot`이다(Step 7).
+
+### 명세와 달라진 것, 명세에 없던 것
+
+명세의 해당 자리에 "(확정 뒤 변경, Step 3)"으로 적었다. **1은 확정한 결정 16을 바꾼 것이다.**
+
+1. **잠금의 순서(결정 16).** 확정한 순서는 "잠금 연결이 `ACCESS SHARE`를 잡고, 그 뒤에 스냅샷"이었다. 부하 중의 처음 시작에서 이 순서가 멈췄다: 임시 슬롯의 생성은 진행 중인 트랜잭션이 끝나기를 기다리는데(pid 105가 pid 97의 트랜잭션을), 그 트랜잭션은 부하의 TRUNCATE로 `ACCESS EXCLUSIVE`를 기다렸고, 그 잠금은 아무것도 하지 않는 잠금 연결(pid 104)이 잡고 있었다. 슬롯의 대기는 잠금 대기가 아니어서 서버의 교착 검출이 잡지 못했고, 스냅샷 시작의 제한 시간(300초)까지 멈췄다가 같은 일이 되풀이됐다. 바꾼 순서: 스냅샷을 먼저 만들고, 읽기 트랜잭션이 잠금을 잡고, 테이블의 정의를 스냅샷이 보는 것과 지금의 것으로 비교해 다르면 다시 찍는다(다섯 번까지). 잠금 연결은 없앴다. 결정 16이 물리친 방법(읽은 뒤의 파일 번호 비교)과 달리 잠금을 잡은 뒤에 비교하므로 비교와 읽기 사이에 틈이 없다.
+2. **슬롯을 만든 뒤 Publication의 목록을 다시 읽는다.** 목록을 읽은 뒤 슬롯이 생기기 전에 Publication에 들어온 테이블은 스냅샷도 스트림도 받지 못한다. 부하의 세션이 자기 테이블을 만드는 동안 시작했을 때 드러났다. 엔진을 고쳤고 메모리 구현의 시험(`a_table_published_while_the_slot_is_created_gets_a_snapshot`)을 더했다. 고치기 전의 코드에서 이 시험은 실패한다(기록 4개, 기대 5개).
+3. **`journal`의 규칙.** 슬롯보다 먼저 끝난 실행의 표식은 스트림에 있으면 안 되고 남은 행은 `READ`에 있어야 한다(`--before-snapshot`). 한 트랜잭션이 `READ`와 스트림에 나뉘면 `split`이다.
+4. **생성 컬럼.** 스트림의 Relation에 없으므로 읽지 않는다. PostgreSQL 18의 "생성 컬럼을 내보내는 Publication"은 거부한다.
+5. **시험용 설정 `CDC_SNAPSHOT_TEST_PAUSE_MS`.** 스냅샷과 잠금 사이에서 기다린다. `ddl` 검사가 그 사이에 테이블을 다시 쓴다. 막는 연결로 그 창을 만들려던 시도는 되지 않았다: 파이프라인의 Publication 질의가 기다리는 `ALTER TABLE` 뒤에서 함께 기다렸다.
+6. `make verify`의 계정 검사: 복제 계정은 Publication의 테이블을 읽을 수 있고, Publication에 없는 테이블은 읽지 못한다(전에는 "아무 테이블도 읽지 못한다").
+
+### 원본 서버가 슬롯의 WAL을 디코딩하지 못한 경우가 있다 (원인 모름)
+
+- 사실: 부하(DDL, TRUNCATE, 2단계 커밋, `logical_decoding_work_mem=64kB`)가 도는 동안 만든 주 슬롯을 읽기 시작한 직후, 서버의 디코딩 프로세스가 끝났다. PostgreSQL 17.12, `postgres:17-alpine`(aarch64, musl)에서는 `terminated by signal 7: Bus error`였고, 서버가 복구된 뒤 같은 자리에서 다시 끝났다(한 실행에서 21번). `postgres:17`(Debian, glibc, 같은 17.12)에서는 한 번, 죽지 않고 `could not map filenumber "base/16384/16943" to relation OID` 오류였다. 이 오류는 일시 오류가 아니어서 파이프라인이 끝났다.
+- 파이프라인의 스냅샷 코드와 관계가 없다: `CDC_SNAPSHOT=never`(테이블을 읽지 않는다)에서도 났다. 파이프라인과도 관계가 없다: 실패한 서버를 남겨 두고 슬롯을 복사해 SQL로 읽었을 때(`pg_logical_slot_peek_changes`, `test_decoding`과 `pgoutput` 둘 다) 같은 프로세스 종료가 났다.
+- 좁힌 것(남겨 둔 서버 하나): 디코딩은 xid 2382의 COMMIT 레코드(0/2357430)에서 끝난다. 그 트랜잭션은 `orders`, `accounts`와 파일 번호 16892인 릴레이션에 썼고, 16892는 끝난 시점의 `pg_class`에 없다(그 뒤에 다시 쓰였거나 비워졌다). 슬롯의 일관 지점은 0/22740C8이고 그때 하위 트랜잭션 31개를 가진 트랜잭션 하나가 진행 중이었다.
+- 빈도: `never`로 한 실험에서 17-alpine은 차례로 53번 중 2번, 네 묶음을 동시에 돌린 30번 중 0번. Debian은 차례로 16번 중 0번, 동시에 10번 중 1번(위의 오류). 16-alpine과 18-alpine은 각 4번 중 0번. `make snapshot`의 `load`는 이 Step의 앞쪽 실행들에서 여러 번 이것으로 실패했고, 마지막 10번에서는 나오지 않았다. 문장 로그를 켠 16번에서도 나오지 않았다.
+- **원인은 모른다.** 서버가 일관 지점을 정할 때 카탈로그를 바꾼 트랜잭션의 일부를 놓친 것으로 보이나 확인하지 못했다. PostgreSQL의 결함인지, 이 부하의 어떤 문장이 필요한지(하위 트랜잭션, 2단계 커밋, 다시 쓰는 DDL), 17.12에만 있는지 가리지 못했다.
+- 파이프라인이 할 수 있는 것이 없다. 그런 슬롯은 누구도 읽지 못한다. 운영에서는 슬롯을 버리고 처음부터(스냅샷부터) 다시 해야 한다. Phase 6까지는 슬롯을 부하 전에 만들었으므로 이 조건에 닿지 않았다.
+- `make snapshot`의 처리: `load`에서 파이프라인이 따라잡지 못했고 원본 서버의 로그에 위의 두 문구 가운데 하나가 있으면, `NOTE` 줄로 알리고 새 원본에서 그 부분을 다시 한다(세 번까지). 숨기지 않는다. **이 경로는 넣은 뒤의 실행에서 한 번도 지나가지 않았다**(그 뒤 10번의 `load`에서 서버가 실패하지 않았다).
+- 남는 일: 재현 조건을 좁혀 PostgreSQL에 알릴 수 있는 형태로 만드는 것. Step 5(스냅샷 중의 부하)에서 다시 만나게 된다.
+
+### Step 2 뒤 커밋의 CI가 실패했다 (`kafka-sink`, 이벤트 1건 누락, 두 번째)
+
+`554a53f`의 CI 실행 50936436462에서 `kafka-sink`가 실패했다(`load (3)`: 원본의 186,860건 중 1건이 Kafka에 없다). 다른 다섯 작업은 통과했다.
+
+- 없는 것은 xid 928의 여섯 번째 이벤트(`public.load_r1_s1`의 INSERT)이고, **그 테이블의 토픽이 만들어진 뒤 처음 쓰인 레코드다.** 파이프라인은 그 트랜잭션을 `events=19 written=19`로 저장했다고 적었다. Step 1 커밋의 CI(`kafka-faults`)에서 없던 1건도 새 토픽의 첫 레코드였다. 이번에는 고장 주입이 없는 실행이다.
+- 두 번이 같은 모양이므로 우연이 아니다. "토픽을 만든 직후 그 트랜잭션에서 쓴 첫 레코드가, 클라이언트는 전달됐다고 하고 트랜잭션도 커밋됐는데, 커밋된 레코드로 읽히지 않는다"가 지금 아는 전부다. 브로커에 쓰이지 않았는지, 쓰였지만 트랜잭션 밖인지, `verifier kafka`가 읽지 못했는지는 여전히 가리지 못한다: `kafka-sink.sh`는 실패할 때 브로커의 증거를 남기지 않는다(`kafka-faults.sh`만 남긴다).
+- 이 Step에서 고치지 않았다. 로컬의 `make kafka-sink`는 이번에도 통과했다. **at-least-once가 깨진 것이므로 Phase 7이 끝나기 전에 다뤄야 한다.** 다음에 할 것: 새 토픽을 많이 만드는 재현(테이블 수백 개에 첫 행을 쓰고 토픽마다 세기), `kafka-sink.sh`의 실패 경로에 `broker_evidence`.
+
+### 확인한 것
+
+`results-v0.7.md`에 결과 줄이 있다.
+
+- `make check` 통과. `make sim`(5,000개 시드) 실패 0(엔진을 고친 뒤).
+- `make snapshot` 전체: 다섯 부분 통과. 조건 3(`rows`: 일곱 테이블 18,600행, `state`·`snapshot` 통과, 스트림이 다시 보낸 1,836행이 그 `READ`와 값마다 같다), 조건 5(`snapshot`의 `early=0`, 한 행의 `READ UPDATE DELETE` 순서), 조건 9(`i7`: 원본의 테이블과 카탈로그가 전후에 같고 트랜잭션 ID를 쓰지 않았으며 WAL 112바이트), 조건 12(일곱 테이블에 스키마 버전 일곱, `schemas` 통과).
+- `load`: 슬롯 전의 실행 636개 트랜잭션, 스냅샷 중의 실행(636개 중 446개가 스트림에), 그 뒤의 실행 642개. `state`, `snapshot`, `journal`(`split=0`), `events`, `schemas` 통과. 이어서 8번과 1번 더 통과.
+- `ddl`: 스냅샷과 잠금 사이에 테이블을 다시 썼을 때 스냅샷을 다시 찍고 1,000행을 새 타입으로 읽었다. 변이(정의의 비교를 끈 코드): 실패했다("the snapshot was taken again 0 times").
+- PostgreSQL 18과 15에서 `rows never ddl i7` 통과(18의 생성 컬럼 설정 질의 포함).
+- 회귀: `make verifier-check`(42줄), 축약한 `make verify`(26줄), `make faults`(10줄), `make kafka-sink`(34줄) 통과.
+
+### 실행하지 않은 것
+
+- `make kafka-faults`, `make versions`, `make bench`: 이 Step이 바꾼 것 가운데 Kafka 경로에 닿는 것은 `cdc setup source`의 권한과 `Connector`의 생성자뿐이다. CI가 `kafka-faults`를 돌린다.
+- PostgreSQL 16, 19에서의 `make snapshot`, 15와 18에서의 `load`.
+- `i7`과 `never`의 변이. `rows`의 검사들의 변이(`verifier snapshot`의 판정 함수는 단위 시험이 있다).
+- `make snapshot`의 CI 작업은 없다(Step 8). 그때까지 이 검사는 로컬에서만 돈다.
+- 스냅샷 도중의 강제 종료와 재개는 실제 서버에서 하지 않았다(Step 5). `PgSnapshot`은 다시 시작하면 항상 새 스냅샷을 찍는다.
+- 삭제된 테이블의 기록이 남은 Sink: 스냅샷 시작이 치명적 오류로 끝난다("does not exist on the source any more"). Step 5나 6에서 정한다.
+
+### 실수
+
+- 결정 16의 순서를 선행 확인(P8)에서 "잠금이 있으면 DDL이 기다린다"까지만 보고 정했다. 슬롯의 생성이 진행 중인 트랜잭션을 기다린다는 것(같은 선행 확인에서 본 사실)과 합쳐 보지 않았다. 두 대기가 서로를 무는 경우는 부하를 돌리고서야 드러났다.
+- 서버의 프로세스 종료를 처음에 이미지(musl)의 문제로 보고 "Debian에서는 나지 않는다"고 적으려 했다. Debian의 한 번은 "timeout"으로 분류돼 있었고 로그를 열어 보고서야 같은 자리의 오류임을 알았다. 실험의 분류가 "따라잡음, 다시 시작, 시간 초과" 셋뿐이어서 가려졌다.
+- 실험 스크립트의 컨테이너 이름과 포트를 고치는 명령이 거부된 것을 모른 채 네 묶음을 동시에 돌려, 네 묶음이 같은 컨테이너를 두고 30분 동안 서로를 방해했다. 그 결과는 버렸다. 처음 고른 포트(55471–55478)는 사용자의 수동 시험 환경(55472, 55476)과 겹쳤고 실행 전에 바꿨다.
+- `verifier snapshot`의 `repeated`가 키가 없는 테이블(식별자 `FULL`, `NOTHING`)의 행을 중복으로 셌다. `snapshot.sh`의 `check`가 일지 파일을 자기 출력으로 덮어썼다. 둘 다 `load`를 처음 끝까지 돌렸을 때 나왔다.
+- `verifier`의 작업 테이블이 `event_index`를 `integer`로 두고 있어 2³² 이상의 번호에서 넘쳤다. Step 2에서 모델만 바꾸고 `verifier`를 보지 않았다.

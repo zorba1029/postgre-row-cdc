@@ -1,8 +1,8 @@
 #!/bin/sh
 # Checks completion conditions 2-9 of notes/v0.2-spec.md with source and sink in different
 # PostgreSQL servers, and conditions 1, 2, 3, 4 and 6 of notes/v0.4-spec.md: nothing of the
-# pipeline is stored in the source (sep), the pipeline's role may replicate and nothing else
-# and owns nothing (role), an idle pipeline makes the source write no WAL (i7), a sink that
+# pipeline is stored in the source (sep), the pipeline's role may replicate and read the
+# published tables (for a snapshot, notes/v0.7-spec.md 3.3), nothing else, and owns nothing (role), an idle pipeline makes the source write no WAL (i7), a sink that
 # does not fit the source is refused (match), one pipeline per slot (one); condition 2 of
 # notes/v0.5-spec.md: logical messages do not stop the pipeline (msg); conditions 4 to 7:
 # types come back as they went in, several tables in one transaction, keys and values that
@@ -753,14 +753,17 @@ if [ "$(events)" -gt 0 ]; then
   "$bin/verifier" schemas >"$logs/schemas" 2>&1 || fail "schema: the record of the schemas is not right"
   pass "schema: $(events) events of format 2, numbers as numbers, all pointing to one version that equals the catalog"
 fi
-# The role everything above ran with. The server must refuse it the table, and it must own
+# The role everything above ran with. It may read the published tables, which a snapshot
+# needs; the server must refuse it every other table and every change, and it must own
 # nothing: neither in this database nor among the objects shared by all databases.
 denied() { # role sql
   if out=$(as "$1" "$2" 2>&1); then fail "role: $1 was allowed: $2"; fi
   case $out in *"permission denied"*) ;; *) fail "role: $1, $2: $out" ;; esac
 }
 [ "$(as cdc_replicator "SELECT current_user")" = cdc_replicator ] || fail "role: cannot log in"
-denied cdc_replicator "SELECT count(*) FROM public.orders"
+as cdc_replicator "SELECT count(*) FROM public.orders" >/dev/null || fail "role: the pipeline's role cannot read a published table"
+q "CREATE TABLE IF NOT EXISTS public.unpublished(x int)"
+denied cdc_replicator "SELECT count(*) FROM public.unpublished"
 denied cdc_replicator "INSERT INTO public.orders(customer,total_cents) VALUES ('x',1)"
 denied cdc_replicator "UPDATE public.orders SET note='x'"
 denied cdc_replicator "DELETE FROM public.orders"
@@ -773,7 +776,7 @@ owned=$(q "SELECT (SELECT count(*) FROM pg_class WHERE relowner IN ('cdc_replica
 [ "$owned" = 0 ] || fail "role: the roles own $owned object(s)"
 attrs=$(q "SELECT string_agg(rolname || ':' || rolsuper::int || rolcreatedb::int || rolcreaterole::int || rolbypassrls::int || rolreplication::int, ' ' ORDER BY rolname) FROM pg_roles WHERE rolname IN ('cdc_replicator','cdc_verifier')")
 [ "$attrs" = "cdc_replicator:00001 cdc_verifier:00001" ] || fail "role: attributes are $attrs"
-pass "role: the pipeline ran as cdc_replicator; the server refuses it reading and writing the table and creating objects; the roles own nothing"
+pass "role: the pipeline ran as cdc_replicator; it may read the published tables; the server refuses it another table, writing and creating objects; the roles own nothing"
 for c in match one 8 7 hang quiet multi ddl load i7; do
   if wants $c; then c$c; fi
 done
