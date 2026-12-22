@@ -327,9 +327,55 @@ different xid=7827 seq=5 reference=public.accounts INSERT key={"code": "r7s1k4"}
 missing xid=7827 seq=6 reference=public.accounts UPDATE key={"code": "r7s1k2"} after={"code": "r7s1k5", "origin": "r7.s1.t7.n6", "balance": 953695} sink=-
 ```
 
+## Step 2 뒤: `sim` 실패와 재현 (2026-12-22)
+
+**실패한 실행: `b404170`의 CI, `sim` 작업** (실행 50771112619. `make sim SEEDS=20000 START=1040000`. 시드의 줄은 앞부분만 둔다)
+
+```text
+simulation: seeds 1040000..1060000 run, 8 failed
+  seed 1043589 (TransactionalLog, Snapshot { unlisted: Some(16384), chunk_rows: 8 }, batch of 4000 rows, Faults { source_lost: 0, report_delayed: 2, w …: life 1 made no progress
+  seed 1050106 (Transactional, Snapshot { unlisted: None, chunk_rows: 3 }, batch of 1000 rows, Faults { source_lost: 60000, report_delayed: 2, write_f …: life 0 made no progress
+  seed 1053119 (Transactional, Snapshot { unlisted: Some(16390), chunk_rows: 3 }, batch of 3 rows, Faults { source_lost: 60000, report_delayed: 5, wri …: life 1 made no progress
+  seed 1053439 (TransactionalLog, Snapshot { unlisted: None, chunk_rows: 8 }, batch of 1000 rows, Faults { source_lost: 20000, report_delayed: 2, writ …: life 0 made no progress
+  seed 1056382 (TransactionalLog, Snapshot { unlisted: Some(16402), chunk_rows: 3 }, batch of 1 rows, Faults { source_lost: 0, report_delayed: 0, writ …: life 3 made no progress
+  seed 1058353 (Transactional, Snapshot { unlisted: None, chunk_rows: 1 }, batch of 50 rows, Faults { source_lost: 0, report_delayed: 0, write_fails:  …: life 0 made no progress
+  seed 1058632 (TransactionalLog, Snapshot { unlisted: None, chunk_rows: 8 }, batch of 1 rows, Faults { source_lost: 20000, report_delayed: 5, write_f …: life 3 made no progress
+  seed 1059191 (Transactional, Snapshot { unlisted: None, chunk_rows: 1 }, batch of 1 rows, Faults { source_lost: 20000, report_delayed: 0, write_fail …: life 0 made no progress
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 5 filtered out; finished in 106.82s
+```
+
+**같은 8개 시드, 제한 시간별** (`SIM_PATIENCE_HOURS=<h> SIM_SEED=<seed> cargo test --release -p cdc-testkit --test simulation seeds -- --nocapture`)
+
+| 시드 | 4시간 | 40시간 | 400시간 | 40·400시간의 기록 |
+|---|---|---|---|---|
+| 1043589 | 실패 | 통과 | 통과 | 실패한 커밋 11, 스냅샷 20 |
+| 1050106 | 실패 | 통과 | 통과 | 27, 43 |
+| 1053119 | 실패 | 통과 | 통과 | 29, 52 |
+| 1053439 | 실패 | 통과 | 통과 | 29, 59 |
+| 1056382 | 실패 | 통과 | 통과 | 17, 31 |
+| 1058353 | 실패 | 통과 | 통과 | 32, 40 |
+| 1058632 | 실패 | 통과 | 통과 | 16, 42 |
+| 1059191 | 실패 | 통과 | 통과 | 21, 30 |
+
+**제한을 96시간으로 한 뒤**
+
+```text
+make sim SEEDS=20000 START=1040000
+simulation: seeds 1040000..1060000 run, 0 failed
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 14.44s
+make sim SEEDS=100000 START=2000000
+simulation: seeds 2000000..2100000 run, 0 failed
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 66.40s
+```
+
+`make check`: 통과.
+
+**`make kafka-faults ONLY=down`을 7번** (이벤트 누락의 재현 시도. 7번 모두 `PASS` 7줄과 `ALL PASS: down`, 누락 없음)
+
 ## CI
 
 | 커밋 | 내용 | 실행 | 결과 |
 |---|---|---|---|
 | `b9b259f` | PR #8의 병합(`main`) | 50727407705 | 여섯 작업 통과 |
 | `a87cf54` | Step 1 | 50757684259 | **실패**: `kafka-faults`(이벤트 1건이 Kafka에 없다). `check`, `sim`, `verify`, `faults`, `kafka-sink`는 통과 |
+| `b404170` | Step 2 | 50771112619 | **실패**: `sim`(8개 시드가 제한 시간 안에 끝나지 않았다. 시뮬레이션의 제한이 짧았다). `check`, `verify`, `faults`, `kafka-sink`, `kafka-faults`는 통과 |

@@ -51,6 +51,10 @@ PIPE_SINK_URL=kafka://127.0.0.1:$KAFKA_PROXIED/faults
 pass() { echo "PASS  $*"; }
 fail() {
   echo "FAIL  $*"
+  # The topics of the tables whose events differ: what the broker holds of them.
+  # shellcheck disable=SC2046
+  broker_evidence "$logs" $(sed -n -E 's/^(missing|different|extra|misordered) .* reference=([a-z_0-9]+\.[a-z_0-9]+) .*/faults.\2/p' \
+    "$logs/events" 2>/dev/null | sort -u | head -n 20)
   rm -rf target/kafka-faults-logs
   cp -R "$logs" target/kafka-faults-logs 2>/dev/null && echo "logs kept in target/kafka-faults-logs"
   for f in "$logs"/main "$logs"/second "$logs"/loads "$logs"/loads.err "$logs"/kafka "$logs"/kafka.err \

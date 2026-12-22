@@ -13,8 +13,20 @@ use tokio::runtime::Builder;
 
 /// The mailbox (1,024) plus the change each actor holds in its hands.
 const LIMIT: usize = 1026;
-/// Virtual time a life may take before it counts as stuck.
-const PATIENCE: Duration = Duration::from_secs(4 * 3600);
+/// Virtual time a life may take before it counts as stuck. A first start under the densest
+/// faults takes long without being stuck: a snapshot is some hundred commits of the sink,
+/// one in ten of them fails, and a start needs three connections of which half fail or
+/// hang, each followed by a wait of up to 30 s. Of 20,000 seeds 8 did not end in 4 h and
+/// all ended in 40 h (notes/dev-log-v0.7.md, Step 2).
+///
+/// `SIM_PATIENCE_HOURS`: to tell a seed that is slow from one that never ends.
+fn patience() -> Duration {
+    let hours = std::env::var("SIM_PATIENCE_HOURS")
+        .ok()
+        .and_then(|h| h.parse().ok())
+        .unwrap_or(96);
+    Duration::from_secs(hours * 3600)
+}
 
 /// How one life of the process ended.
 #[derive(Debug, PartialEq, Eq)]
@@ -205,7 +217,7 @@ fn live(world: &World, settings: Settings, plan: Plan, seed: u64, finish: bool) 
                 Ok(()) if world.caught_up() => End::CaughtUp,
                 Ok(()) => End::Stopped,
             },
-            _ = tokio::time::sleep(PATIENCE) => End::Stuck,
+            _ = tokio::time::sleep(patience()) => End::Stuck,
         }
     })
 }

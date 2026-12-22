@@ -5,8 +5,8 @@
 #               address that listener announces, where the proxy listens on the host.
 # From the environment: KAFKA_IMAGE (default apache/kafka:4.4.0), BROKER_SETTINGS (more
 # `-e NAME=value` for the container).
-# Provides broker_start, broker_stop, broker_wait, kafka (a tool of the broker's distribution,
-# run in the container against the broker), and KAFKA_BROKERS for the programs.
+# Provides broker_start, broker_stop, broker_wait, broker_evidence, kafka (a tool of the broker's
+# distribution, run in the container against the broker), and KAFKA_BROKERS for the programs.
 KAFKA_IMAGE=${KAFKA_IMAGE:-apache/kafka:4.4.0}
 KAFKA_INNER=$((KAFKA_PORT + 1))
 KAFKA_PROXIED=$((KAFKA_PORT + 2))
@@ -30,6 +30,30 @@ broker_wait() {
 
 broker_stop() {
   docker rm -f "$K" >/dev/null 2>&1 || :
+}
+
+# broker_evidence DIR TOPIC...: what the broker holds, for a failed run. Its own output, the
+# transactions as the coordinator recorded them (with the partitions of each), and of every
+# partition of the topics named each batch with its producer, its markers and its records.
+# A consumer cannot show these: it is not given markers nor what was aborted.
+broker_evidence() {
+  dir=$1
+  shift
+  docker logs "$K" >"$dir/broker.out" 2>&1 || :
+  docker exec -i "$K" sh -c '
+    data=$(dirname "$(find / -xdev -name meta.properties -not -path "/proc/*" 2>/dev/null | head -n 1)")
+    [ -d "$data" ] || { echo "no data directory"; exit 0; }
+    files() { find "$@" -name "*.log" 2>/dev/null | sort | paste -sd, -; }
+    echo "=== transactions"
+    found=$(files "$data"/__transaction_state-*)
+    [ -z "$found" ] || /opt/kafka/bin/kafka-dump-log.sh --transaction-log-decoder --files "$found" |
+      grep -v -e "^Dumping" -e "^Log starting"
+    for topic; do
+      echo "=== $topic"
+      found=$(files "$data"/"$topic"-[0-9]*)
+      [ -n "$found" ] || { echo "no log of this topic"; continue; }
+      /opt/kafka/bin/kafka-dump-log.sh --deep-iteration --print-data-log --files "$found"
+    done' sh "$@" 2>&1 | gzip >"$dir/broker.dump.gz" || :
 }
 
 # broker_start: a fresh single broker (KRaft). Topics are not created by being named: the
