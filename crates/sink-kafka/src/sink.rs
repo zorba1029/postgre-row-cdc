@@ -30,7 +30,7 @@ use rdkafka::{
     error::{KafkaError, KafkaResult, RDKafkaErrorCode as Code},
     message::{Header, OwnedHeaders},
     producer::{BaseRecord, DeliveryResult, Producer, ProducerContext, ThreadedProducer},
-    ClientConfig, ClientContext,
+    ClientConfig, ClientContext, Message,
 };
 use std::{
     collections::HashMap,
@@ -143,6 +143,11 @@ async fn blocking<T: Send + 'static>(
 #[derive(Default)]
 struct Deliveries {
     failed: Mutex<Option<KafkaError>>,
+    /// Records the client reported as delivered without an offset. The broker gives every
+    /// record it stores one; without it the client only concluded that the record was
+    /// stored, from the success of a later request, and that conclusion was seen to be
+    /// wrong (notes/dev-log-v0.7.md). Such a record is not taken for delivered.
+    unconfirmed: AtomicU64,
     /// Records handed to the client, and records whose result has come back.
     sent: AtomicU64,
     done: AtomicU64,
@@ -155,20 +160,27 @@ impl ProducerContext for Deliveries {
     type DeliveryOpaque = ();
 
     fn delivery(&self, result: &DeliveryResult<'_>, _: ()) {
+        match result {
+            Ok(message) if message.offset() < 0 => {
+                self.unconfirmed.fetch_add(1, Ordering::Release);
+            }
+            Ok(_) => {}
+            // What an abort takes out of the queue was not refused by anyone.
+            Err((e, _))
+                if matches!(
+                    e.rdkafka_error_code(),
+                    Some(Code::PurgeQueue | Code::PurgeInflight)
+                ) => {}
+            Err((e, _)) => {
+                let mut failed = self.failed.lock().unwrap();
+                if failed.is_none() {
+                    *failed = Some(e.clone());
+                }
+            }
+        }
+        // Last: whoever waits for the count finds the outcome already recorded.
         self.done.fetch_add(1, Ordering::Release);
         self.progress.notify_one();
-        let Err((e, _)) = result else { return };
-        // What an abort takes out of the queue was not refused by anyone.
-        if matches!(
-            e.rdkafka_error_code(),
-            Some(Code::PurgeQueue | Code::PurgeInflight)
-        ) {
-            return;
-        }
-        let mut failed = self.failed.lock().unwrap();
-        if failed.is_none() {
-            *failed = Some(e.clone());
-        }
     }
 }
 
@@ -198,6 +210,14 @@ impl Writer {
             // A commit waits for every record anyway; holding records back to fill a
             // request only delays a small transaction.
             .set("linger.ms", "0")
+            // One request at a time. With more, a record was lost without an error
+            // (notes/dev-log-v0.7.md): the first request to a partition the broker had
+            // listed but not opened yet was turned down ("not leader"), the request after
+            // it, already on its way, was accepted a moment later, and the client took the
+            // first for stored because a later one was. The broker cannot notice: of a
+            // producer it has no record of in a partition it accepts any first sequence
+            // number. With one request the next is not sent before the first has an answer.
+            .set("max.in.flight.requests.per.connection", "1")
             // How long the client waits for a topic it does not know before it says so
             // (default 30 s). Shorter than the pipeline's limit for one call of the sink,
             // or the pipeline gives the call up first and never learns that the failure
@@ -300,6 +320,13 @@ impl Writer {
         if let Some(first) = self.deliveries().failed.lock().unwrap().take() {
             return Err(failed("a record was not delivered", first));
         }
+        let unconfirmed = self.deliveries().unconfirmed.swap(0, Ordering::AcqRel);
+        if unconfirmed > 0 {
+            return Err(Error::transient(format!(
+                "{unconfirmed} record(s) were reported as delivered without an offset from \
+                 the broker; the transaction is not committed"
+            )));
+        }
         let producer = self.producer.clone();
         blocking("committing", move || producer.commit_transaction(limit)).await?;
         self.open = false;
@@ -317,6 +344,7 @@ impl Writer {
         }
         // Whatever failed belonged to the transaction that is gone.
         self.deliveries().failed.lock().unwrap().take();
+        self.deliveries().unconfirmed.store(0, Ordering::Release);
         Ok(())
     }
 }
@@ -407,6 +435,12 @@ pub struct KafkaSink {
     last: Option<(Arc<Relation>, Arc<str>, i32)>,
     /// Source transactions in the open Kafka transaction, in arrival order.
     sources: Vec<Source>,
+    /// The producer aborted a transaction and is replaced before the next one. With one
+    /// request at a time a request can wait for the answer to the one before it; an abort
+    /// takes it away without taking back the sequence numbers it was given, and the next
+    /// transaction of the same producer is refused for skipping them (librdkafka 2.16.0,
+    /// notes/dev-log-v0.7.md).
+    spent: bool,
 }
 
 impl KafkaSink {
@@ -493,6 +527,7 @@ impl KafkaSink {
             tables,
             last: None,
             sources: vec![],
+            spent: false,
         })
     }
 
@@ -533,7 +568,14 @@ impl KafkaSink {
         }
     }
 
-    fn begin(&mut self) -> Result<(), Error> {
+    async fn begin(&mut self) -> Result<(), Error> {
+        if self.spent {
+            // The newest producer of this sink is still this pipeline's: who holds the
+            // sink is in the position record, which this does not write.
+            self.writer = Writer::connect(&self.config, OPEN_STEP).await?;
+            self.spent = false;
+            debug!("a new producer after an aborted transaction");
+        }
         self.writer
             .begin()
             .map_err(|e| failed("beginning a transaction", e))
@@ -654,7 +696,7 @@ impl KafkaSink {
             trace!(commit = %lsn(row.position), index = row.index, "committed before this sink was opened");
             return Ok(());
         }
-        self.begin()?;
+        self.begin().await?;
         let version = self.versions.number(&row.relation, row.position);
         // In the transaction of the first event that uses it: when the event can be read,
         // so can its schema.
@@ -719,7 +761,7 @@ impl KafkaSink {
     /// Writes the position and commits the Kafka transaction.
     async fn store(&mut self, position: Lsn) -> Result<(), Error> {
         let with_events = !self.sources.is_empty();
-        self.begin()?;
+        self.begin().await?;
         // It never moves back (S3).
         let record = Position {
             lsn: position.max(self.record.lsn),
@@ -755,6 +797,7 @@ impl KafkaSink {
     async fn roll_back(&mut self) -> Result<(), Error> {
         self.sources.clear();
         self.versions.rolled_back();
+        self.spent |= self.writer.open;
         self.writer.abort(ABORT_LIMIT).await
     }
 }

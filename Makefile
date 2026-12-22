@@ -67,8 +67,8 @@ snapshot: build
 	sh scripts/snapshot.sh
 
 # The Kafka sink on a throw-away source and broker (ports 55439, 55449, 55497-55499): the sink
-# contract on the broker, setup and start check, events end to end, crash points, the batch
-# limit, one writer; then the verifier reading Kafka: typed values and TRUNCATE (multi), the
+# contract on the broker, topics created inside the transaction that writes to them (new),
+# setup and start check, events end to end, crash points, the batch limit, one writer; then the verifier reading Kafka: typed values and TRUNCATE (multi), the
 # seeded workload on topics of 1 and of 3 partitions (load), a sink damaged on purpose (damage).
 # About 10 minutes. ONLY="setup one" runs some.
 kafka-sink:

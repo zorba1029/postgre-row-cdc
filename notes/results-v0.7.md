@@ -675,6 +675,240 @@ kafka topics=18 partitions=50 records=186953 events=186859 schemas=71 position=0
 2026-12-22 00:44:56.269  INFO stream{run=1}: sink_kafka::sink: stored commit=0/1DC5D10 xid=928 events=19 written=19
 ```
 
+## Step 3 뒤: Kafka의 이벤트 누락, 원인과 고침 (2026-12-22)
+
+**`4ce99b6`의 CI에서 실패한 `kafka-faults`** (실행 50974722487. `verifier`의 줄, 그리고 남은 브로커 덤프에서 그 토픽의 파티션마다 첫 묶음. 덤프의 줄은 앞에 파티션을 붙이고 `producerEpoch` 뒤를 잘랐다)
+
+```text
+FAIL  the events differ from the reference
+events from=0/1999A28 upto=0/78E5740 reference_transactions=14132 reference_events=225655 sink_transactions=14132 sink_events=225654 missing=1 extra=0 different=2 misordered=0
+different xid=25982 seq=2 reference=public.load_r24_s0_log INSERT after={"v": 264, "pad": "yWbiwmAJMhZ8", "origin": "r24.s0.t16.n2"} sink=public.orders INSERT after={"id": 24000000000000048, "note": null, "origin": "r24.s0.t16.n3", "status": "created", "customer": "c0", "total_cents": 77705}
+different xid=25982 seq=3 reference=public.orders INSERT after={"id": 24000000000000048, "note": null, "origin": "r24.s0.t16.n3", "status": "created", "customer": "c0", "total_cents": 77705} sink=public.orders INSERT after={"id": 24000000000000049, "note": null, "origin": "r24.s0.t16.n3", "status": "paid", "customer": "c0", "total_cents": 76357}
+missing xid=25982 seq=4 reference=public.orders INSERT after={"id": 24000000000000049, "note": null, "origin": "r24.s0.t16.n3", "status": "paid", "customer": "c0", "total_cents": 76357} sink=-
+kafka topics=246 partitions=734 records=226734 events=225654 schemas=837 position=0/78E5740 uncommitted=939 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+faults.public.load_r24_s0_log-0: baseOffset: 0 lastOffset: 0 count: 1 baseSequence: 1 lastSequence: 1 producerId: 0 producerEpoch: 21
+faults.public.load_r24_s0_log-1: baseOffset: 0 lastOffset: 1 count: 2 baseSequence: 0 lastSequence: 1 producerId: 0 producerEpoch: 21
+faults.public.load_r24_s0_log-2: baseOffset: 0 lastOffset: 0 count: 1 baseSequence: 0 lastSequence: 0 producerId: 0 producerEpoch: 21
+```
+
+**재현** (`cargo test -p sink-kafka --test new_topics -- --nocapture`, 따로 적지 않으면 `KAFKA_REPRO_PARTITIONS=64 KAFKA_REPRO_NEW=256`. 로컬의 임시 브로커, 실행한 순서대로. "제한"은 `docker update --cpus 0.25`. `#` 줄은 설명이고 그 아래가 출력이다. 앞쪽 실행의 줄에 `refused`가 없는 것은 그 항목을 넣기 전이어서다)
+
+```text
+# 제한 없음. 파티션 3, 새 테이블의 이벤트 8건, 동시 요청 5(기본값)
+RESULT prefix=n66928 rounds=300 written=3900 read=3900 missing=0 missing_first_of_topic=0
+# 제한 없음, 동시 요청 5
+RESULT prefix=n69757 rounds=20 written=5220 read=5220 missing=0 missing_first_of_topic=0
+# 여기부터 제한. 동시 요청 5
+RESULT prefix=n70169 rounds=30 written=7830 read=7822 missing=8 missing_first_of_topic=0
+# 동시 요청 5, debug=eos,msg,protocol: IMPLICITACK 8줄(그 합 10건)
+RESULT prefix=n74025 rounds=30 written=7830 read=7820 missing=10 missing_first_of_topic=1
+# 동시 요청 1(클라이언트 설정으로), debug=eos,msg: IMPLICITACK 0줄, "Not leader for partition" 9912줄
+RESULT prefix=n75900 rounds=60 written=15660 read=15660 missing=0 missing_first_of_topic=0
+# 고친 Sink(동시 요청 1), debug=msg: "Not leader for partition" 8260줄
+RESULT prefix=n77405 rounds=40 written=10440 read=10440 missing=0 missing_first_of_topic=0
+# 고친 Sink에 설정으로 동시 요청 5, debug=msg (이 로그 수준에서는 IMPLICITACK 줄이 나오지 않는다)
+RESULT prefix=n78204 rounds=30 written=7830 read=7830 missing=0 missing_first_of_topic=0
+# 새로 띄운 브로커를 곧바로 제한. 동시 요청 5: 토픽을 만드는 데서 멈춤
+called `Result::unwrap()` on an `Err` value: Error { transient: true, cause: "the topic n78903.public.t0 is not known to the broker yet" }
+# 같은 브로커, 동시 요청 5: 같음
+called `Result::unwrap()` on an `Err` value: Error { transient: true, cause: "the topic n79009.public.t0 is not known to the broker yet" }
+# 같은 브로커, 동시 요청 1: 같음
+called `Result::unwrap()` on an `Err` value: Error { transient: true, cause: "the topic n79063.public.t0 is not known to the broker yet" }
+# 제한을 풀고 20회 실행한 뒤 다시 제한. 그 20회
+RESULT prefix=n79490 rounds=20 written=5220 read=5220 missing=0 missing_first_of_topic=0
+# 동시 요청 5, debug=eos,msg: IMPLICITACK 1줄
+RESULT prefix=n79601 rounds=30 written=7830 read=7829 missing=1 missing_first_of_topic=0
+# 동시 요청 1: IMPLICITACK 0줄
+RESULT prefix=n80480 rounds=30 written=7830 read=7830 missing=0 missing_first_of_topic=0
+# 동시 요청 5: 토픽을 만드는 데서 멈춤 (시험이 일시 오류 뒤에 다시 하도록 고치기 전)
+called `Result::unwrap()` on an `Err` value: Error { transient: true, cause: "the topic n80948.public.t0 is not known to the broker yet" }
+# 동시 요청 1: IMPLICITACK 0줄
+RESULT prefix=n80988 rounds=30 written=7830 read=7830 missing=0 missing_first_of_topic=0
+# 오프셋 검사를 넣은 뒤. 제한 없이 20회 실행한 뒤 제한. 그 20회
+RESULT prefix=n82254 rounds=20 refused=0 written=5220 read=5220 missing=0 missing_first_of_topic=0
+# 동시 요청 5: IMPLICITACK 1줄
+RESULT prefix=n82368 rounds=30 refused=1 written=7830 read=7830 missing=0 missing_first_of_topic=0
+REFUSED round 10: 1 record(s) were reported as delivered without an offset from the broker; the transaction is not committed
+# 동시 요청 1: IMPLICITACK 0줄
+RESULT prefix=n82638 rounds=30 refused=0 written=7830 read=7830 missing=0 missing_first_of_topic=0
+# 동시 요청 5: IMPLICITACK 0줄
+RESULT prefix=n82809 rounds=30 refused=0 written=7830 read=7830 missing=0 missing_first_of_topic=0
+```
+
+잃은 파티션 하나의 클라이언트 로그(`debug=eos,msg,protocol`, 동시 요청 5):
+
+```text
+2026-12-22 17:02:57.786 PRODUCE [thrd:127.0.0.1:55464/1]: 127.0.0.1:55464/1: n74025.public.t26 [42]: Produce MessageSet with 1 message(s) (333 bytes, ApiVersion 10, MsgVersion 2, MsgId 1, BaseSeq 0, PID{Id:3,Epoch:1}, uncompressed)
+2026-12-22 17:02:57.786 MSGSET [thrd:127.0.0.1:55464/1]: 127.0.0.1:55464/1: n74025.public.t26 [42]: MessageSet with 1 message(s) (MsgId 1, BaseSeq 0) encountered error: Broker: Not leader for partition (actions Refresh,MsgNotPersisted)
+2026-12-22 17:02:57.873 PRODUCE [thrd:127.0.0.1:55464/1]: 127.0.0.1:55464/1: n74025.public.t26 [42]: Reconstructed MessageSet (1 message(s), 415 bytes, MsgIds 1..1)
+2026-12-22 17:02:57.873 PRODUCE [thrd:127.0.0.1:55464/1]: 127.0.0.1:55464/1: n74025.public.t26 [42]: Produce MessageSet with 1 message(s) (333 bytes, ApiVersion 10, MsgVersion 2, MsgId 1, BaseSeq 0, PID{Id:3,Epoch:1}, uncompressed)
+2026-12-22 17:02:57.873 PRODUCE [thrd:127.0.0.1:55464/1]: 127.0.0.1:55464/1: n74025.public.t26 [42]: Produce MessageSet with 5 message(s) (1446 bytes, ApiVersion 10, MsgVersion 2, MsgId 2, BaseSeq 1, PID{Id:3,Epoch:1}, uncompressed)
+2026-12-22 17:02:57.874 MSGSET [thrd:127.0.0.1:55464/1]: 127.0.0.1:55464/1: n74025.public.t26 [42]: MessageSet with 1 message(s) (MsgId 1, BaseSeq 0) encountered error: Broker: Not leader for partition (actions Refresh,MsgNotPersisted)
+2026-12-22 17:02:57.875 MSGSET [thrd:127.0.0.1:55464/1]: 127.0.0.1:55464/1: n74025.public.t26 [42]: MessageSet with 5 message(s) (MsgId 2, BaseSeq 1) delivered
+2026-12-22 17:02:57.875 IMPLICITACK [thrd:127.0.0.1:55464/1]: 127.0.0.1:55464/1: n74025.public.t26 [42] 1 message(s) implicitly acked by subsequent batch success (msgids 1..1, last acked 6)
+```
+
+**`make kafka-sink ONLY="contract new"`** (고친 Sink)
+
+```text
+PASS  contract: 10 scenarios on the broker: commit, what is not committed, a position that moved, one writer, a transaction open for too long, schema versions, partitions and TRUNCATE, a sink that was not set up, a record that is too large, two tables for one topic
+PASS  new: rounds=20 refused=0 written=5220 read=5220 missing=0 missing_first_of_topic=0; topics of 64 partitions created inside the transaction that wrote to them, the broker on 0.25 CPU; it turned down 4485 requests for a partition it had not opened yet, and the client assumed nothing
+ALL PASS: contract new
+```
+
+**변이: 동시 요청을 5로 되돌리고 `make kafka-sink ONLY="new"` 세 번** (오프셋 검사는 그대로)
+
+```text
+FAIL  new: the client took records for stored without an answer to them, 4 time(s)
+PASS  new: rounds=20 refused=0 written=5220 read=5220 missing=0 missing_first_of_topic=0; topics of 64 partitions created inside the transaction that wrote to them, the broker on 0.25 CPU; it turned down 8794 requests for a partition it had not opened yet, and the client assumed nothing
+ALL PASS: new
+FAIL  new: the client took records for stored without an answer to them, 2 time(s)
+```
+
+**처리량: `make kafka-bench ONLY_BACKLOGS=1`** (동시 요청 1은 고친 Sink 그대로, 5는 `CDC_KAFKA_CLIENT=max.in.flight.requests.per.connection=5`. 차례로 1, 5, 1, 5)
+
+```text
+# 동시 요청 1
+RESULT  start and one row: seconds  1.65
+RESULT  100000 single-row transactions: seconds  2.68
+RESULT  100000 single-row transactions: rows/s  37313
+RESULT  100000 single-row transactions: rows/s after the start  97087
+RESULT  one transaction of 1000000 rows: seconds  5.69
+RESULT  one transaction of 1000000 rows: rows/s  175746
+RESULT  one transaction of 1000000 rows: rows/s after the start  247524
+# 동시 요청 5
+RESULT  start and one row: seconds  1.61
+RESULT  100000 single-row transactions: seconds  2.61
+RESULT  100000 single-row transactions: rows/s  38314
+RESULT  100000 single-row transactions: rows/s after the start  100000
+RESULT  one transaction of 1000000 rows: seconds  5.77
+RESULT  one transaction of 1000000 rows: rows/s  173310
+RESULT  one transaction of 1000000 rows: rows/s after the start  240384
+# 동시 요청 1
+RESULT  start and one row: seconds  1.66
+RESULT  100000 single-row transactions: seconds  2.53
+RESULT  100000 single-row transactions: rows/s  39525
+RESULT  100000 single-row transactions: rows/s after the start  114942
+RESULT  one transaction of 1000000 rows: seconds  5.86
+RESULT  one transaction of 1000000 rows: rows/s  170648
+RESULT  one transaction of 1000000 rows: rows/s after the start  238095
+# 동시 요청 5
+RESULT  start and one row: seconds  2.06
+RESULT  100000 single-row transactions: seconds  2.56
+RESULT  100000 single-row transactions: rows/s  39062
+RESULT  100000 single-row transactions: rows/s after the start  200000
+RESULT  one transaction of 1000000 rows: seconds  5.69
+RESULT  one transaction of 1000000 rows: rows/s  175746
+RESULT  one transaction of 1000000 rows: rows/s after the start  275482
+```
+
+**동시 요청 1을 넣은 뒤의 `make kafka-sink`: 실패** (계약 시험 하나. 버린 트랜잭션 다음의 커밋)
+
+```text
+FAIL  contract: thread 'what_was_not_committed_is_not_read' (6818117) panicked at crates/sink-kafka/tests/broker.rs:284:30:
+called `Result::unwrap()` on an `Err` value: Error { transient: true, cause: "committing: skipped sequence numbers [OUT_OF_ORDER_SEQUENCE_NUMBER fatal=false retriable=false requires_abort=true]" }
+```
+
+그 시험만 반복(`cargo test -p sink-kafka --test broker what_was_not`, 실패한 횟수): 동시 요청 1, 동시 요청 5, 그리고 버린 프로듀서를 바꾸게 한 뒤의 동시 요청 1.
+
+```text
+one: 4 of 25 failed
+five: 0 of 25 failed
+after: 0 of 25 failed
+```
+
+실패한 실행의 클라이언트 로그(`debug=eos,msg`, 스키마 토픽의 파티션):
+
+```text
+2026-12-22 18:00:41.682 PRODUCE [thrd:127.0.0.1:55484/1]: 127.0.0.1:55484/1: t97392-uncommitted.schemas [0]: Produce MessageSet with 1 message(s) (353 bytes, ApiVersion 10, MsgVersion 2, MsgId 1, BaseSeq 0, PID{Id:51,Epoch:3}, uncompressed)
+2026-12-22 18:00:41.683 MSGSET [thrd:127.0.0.1:55484/1]: 127.0.0.1:55484/1: t97392-uncommitted.schemas [0]: MessageSet with 1 message(s) (MsgId 1, BaseSeq 0) encountered error: Local: Purged in queue (actions Permanent,MsgNotPersisted)
+2026-12-22 18:00:46.720 PRODUCE [thrd:127.0.0.1:55484/1]: 127.0.0.1:55484/1: t97392-uncommitted.schemas [0]: Produce MessageSet with 1 message(s) (353 bytes, ApiVersion 10, MsgVersion 2, MsgId 2, BaseSeq 1, PID{Id:51,Epoch:3}, uncompressed)
+2026-12-22 18:00:46.727 MSGSET [thrd:127.0.0.1:55484/1]: 127.0.0.1:55484/1: t97392-uncommitted.schemas [0]: MessageSet with 1 message(s) (MsgId 2, BaseSeq 1) encountered error: Broker: Broker received an out of order sequence number (actions Permanent,MsgPossiblyPersisted)
+2026-12-22 18:00:46.727 ERRSEQ [thrd:127.0.0.1:55484/1]: 127.0.0.1:55484/1: ProduceRequest for t97392-uncommitted.schemas [0] with 1 message(s) failed due to skipped sequence numbers (PID{Id:51,Epoch:3}, base seq 1 > next seq 0) caused by previous failed request (_PURGE_QUEUE, actions Permanent,MsgN
+2026-12-22 18:00:46.727 ADVBASE [thrd:127.0.0.1:55484/1]: t97392-uncommitted.schemas [0] advancing epoch base msgid to 2 due to 1 message(s) in aborted transaction
+```
+
+**`make kafka-faults`** (동시 요청 1과 오프셋 검사를 넣은 Sink. 버린 프로듀서를 바꾸는 변경 전)
+
+```text
+PASS  crash: the pipeline died at four points and by a signal, and went on each time
+PASS  servers: walsender ended, source restarted with 2 transactions open, broker restarted (0 restarts of the pipeline) and killed (0); 2 restarts so far
+PASS  down: broker unreachable for 60 s, the pipeline stayed and went on afterwards (3 restarts meanwhile)
+PASS  net source: silent both ways, one way each, 300 ms late, 20 kB/s, reset; 9 restarts so far
+PASS  net sink: silent both ways, one way each, 300 ms late, 20 kB/s, reset; 12 restarts so far
+PASS  two: a second pipeline opened the sink of a pipeline that was frozen; when that one woke up it ended as superseded (exit code 1), and the second went on
+PASS  big: 1000000 rows in one transaction while the broker was frozen for 40 s; stored 69 s after the transaction, 2 restarts; peak RSS 18 MB while frozen, 20 MB in all
+PASS  load: 27 runs, 4 reconnects of its sessions, 0 transactions with unknown outcome; the pipeline restarted 15 times
+PASS  kafka topics=222 partitions=662 records=1113250 events=1112264 schemas=758 position=0/10477048 uncommitted=37 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  state tables=220 source_rows=1091187 events=1112264 rebuilt_rows=1091187 missing=0 extra=0 different=0
+PASS  events from=0/19999D0 upto=0/10477048 reference_transactions=12744 reference_events=1112264 sink_transactions=12744 sink_events=1112264 missing=0 extra=0 different=0 misordered=0
+PASS  journal transactions=14876 committed=12743 rolled_back=2133 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  schemas tables=220 versions=758 events=1112264 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+ALL PASS: crash servers down net two big
+```
+
+**`make kafka-sink`** (마지막 코드)
+
+```text
+PASS  contract: 10 scenarios on the broker: commit, what is not committed, a position that moved, one writer, a transaction open for too long, schema versions, partitions and TRUNCATE, a sink that was not set up, a record that is too large, two tables for one topic
+PASS  new: rounds=20 refused=0 written=5220 read=5220 missing=0 missing_first_of_topic=0; topics of 64 partitions created inside the transaction that wrote to them, the broker on 0.25 CPU; it turned down 4098 requests for a partition it had not opened yet, and the client assumed nothing
+PASS  setup: two compacted topics and the first position record at the slot's position 0/1999998; a second setup changes nothing; a sink that was not set up, a prefix with a dot and a broker that does not answer (5 s) are refused
+PASS  events: 46 events of three tables in topics of 3 partitions; no key and partition 0 for identity FULL; 30 keys in the partitions Kafka's Java client chooses; a changed key is one event under the old key; order within each partition; TRUNCATE once in every partition; a changed schema is version 2, once
+PASS  crash: the pipeline ended at each of the four points and the next run went on: 28 events are read, none twice; before the commit none of them was read, after it all; the 6 events of the commit that was interrupted are in the log twice for a consumer that does not ask for committed records; the verifier refuses to read while that transaction is open
+PASS  crash: kafka topics=4 partitions=8 records=28 events=28 schemas=2 position=0/19F1850 uncommitted=7 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  batch: 40 waiting source transactions of 25 rows were 40 Kafka transactions with CDC_BATCH_ROWS=1 and 1 with the default of 1000; 4000 events are read, none twice; a limit of 0 is refused
+PASS  one: a pipeline whose sink another pipeline opened ended as superseded at its next commit, at its next idle advance, and at its restart before opening the sink; it did not start again and did not write the position record; the next pipeline went on and no event is read twice
+PASS  multi: 4 rows of 26 typed columns; a transaction over three kinds of identity in order (orders UPDATE, order_items UPDATE, order_items UPDATE, accounts UPDATE, accounts UPDATE, order_items DELETE, accounts DELETE); TRUNCATE of two published tables as two events, each in every partition
+PASS  multi: kafka topics=6 partitions=14 records=27 events=21 schemas=4 position=0/19A1838 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  multi: events from=0/199C328 upto=0/19A1838 reference_transactions=5 reference_events=21 sink_transactions=5 sink_events=21 missing=0 extra=0 different=0 misordered=0
+PASS  multi: state tables=4 source_rows=2 events=21 rebuilt_rows=2 missing=0 extra=0 different=0; schemas tables=4 versions=4 events=21 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  load (1 partition(s)): load seed=1 run=1 sessions=6 transactions=1800 committed=1557 rolled_back=243 failed=18 unknown=0 reconnects=0 ddl=55 seconds=8.5
+PASS  load (1 partition(s)): kafka topics=18 partitions=18 records=186843 events=186843 schemas=71 position=0/45306B0 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  load (1 partition(s)): state tables=16 source_rows=184305 events=186843 rebuilt_rows=184305 missing=0 extra=0 different=0
+PASS  load (1 partition(s)): events from=0/19999D0 upto=0/45306B0 reference_transactions=1431 reference_events=186843 sink_transactions=1431 sink_events=186843 missing=0 extra=0 different=0 misordered=0
+PASS  load (1 partition(s)): journal transactions=1674 committed=1431 rolled_back=243 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  load (1 partition(s)): 14 not delivered, 70 changed keys, 47 TRUNCATE, 16 tables; schemas tables=16 versions=71 events=186843 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  load (3 partition(s)): load seed=1 run=1 sessions=6 transactions=1800 committed=1556 rolled_back=244 failed=18 unknown=0 reconnects=0 ddl=55 seconds=8.3
+PASS  load (3 partition(s)): kafka topics=18 partitions=50 records=186913 events=186819 schemas=71 position=0/4500670 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  load (3 partition(s)): state tables=16 source_rows=184289 events=186819 rebuilt_rows=184289 missing=0 extra=0 different=0
+PASS  load (3 partition(s)): events from=0/19999D0 upto=0/4500670 reference_transactions=1430 reference_events=186819 sink_transactions=1430 sink_events=186819 missing=0 extra=0 different=0 misordered=0
+PASS  load (3 partition(s)): journal transactions=1674 committed=1430 rolled_back=244 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  load (3 partition(s)): 14 not delivered, 68 changed keys, 47 TRUNCATE, 16 tables; schemas tables=16 versions=71 events=186819 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  undamaged: kafka topics=5 partitions=11 records=94 events=92 schemas=3 position=0/199D470 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  an event that is in its partition twice is reported: duplicated=1
+PASS  an event that is also in another partition is reported: misplaced=1 split=1, as read twice, and as out of order behind the later events of that partition
+PASS  an event of an earlier transaction after a later one is reported: misordered=2
+PASS  a record whose key is not the key of its event is reported: malformed=1
+PASS  a TRUNCATE that is not in every partition is reported: truncate_copies=1
+PASS  a copy with another content that was never committed is reported: changed=1 (and not as read twice)
+PASS  a transaction that is open is not read past: exit code 2 until the broker ended it
+PASS  a schema version that is recorded twice is reported: schema_twice=1
+PASS  an event beyond the position the sink recorded is reported: ahead=1
+PASS  a position that moved back is reported: position_back=1
+ALL PASS: contract new setup events crash batch one multi load damage
+```
+
+**`make kafka-faults`** (마지막 코드)
+
+```text
+PASS  crash: the pipeline died at four points and by a signal, and went on each time
+PASS  servers: walsender ended, source restarted with 1 transactions open, broker restarted (0 restarts of the pipeline) and killed (0); 2 restarts so far
+PASS  down: broker unreachable for 60 s, the pipeline stayed and went on afterwards (4 restarts meanwhile)
+PASS  net source: silent both ways, one way each, 300 ms late, 20 kB/s, reset; 10 restarts so far
+PASS  net sink: silent both ways, one way each, 300 ms late, 20 kB/s, reset; 13 restarts so far
+PASS  two: a second pipeline opened the sink of a pipeline that was frozen; when that one woke up it ended as superseded (exit code 1), and the second went on
+PASS  big: 1000000 rows in one transaction while the broker was frozen for 40 s; stored 73 s after the transaction, 3 restarts; peak RSS 87 MB while frozen, 87 MB in all
+PASS  load: 29 runs, 4 reconnects of its sessions, 0 transactions with unknown outcome; the pipeline restarted 17 times
+PASS  kafka topics=238 partitions=710 records=1122064 events=1121006 schemas=817 position=0/10A4FDC0 uncommitted=17 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  state tables=236 source_rows=1098361 events=1121006 rebuilt_rows=1098361 missing=0 extra=0 different=0
+PASS  events from=0/19999D0 upto=0/10A4FDC0 reference_transactions=13675 reference_events=1121006 sink_transactions=13675 sink_events=1121006 missing=0 extra=0 different=0 misordered=0
+PASS  journal transactions=15978 committed=13674 rolled_back=2304 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  schemas tables=236 versions=817 events=1121006 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+ALL PASS: crash servers down net two big
+```
+
+`make check`: 통과(마지막 코드. 결과 줄이 없는 명령이다).
+
 ## CI
 
 | 커밋 | 내용 | 실행 | 결과 |
@@ -683,3 +917,4 @@ kafka topics=18 partitions=50 records=186953 events=186859 schemas=71 position=0
 | `a87cf54` | Step 1 | 50757684259 | **실패**: `kafka-faults`(이벤트 1건이 Kafka에 없다). `check`, `sim`, `verify`, `faults`, `kafka-sink`는 통과 |
 | `b404170` | Step 2 | 50771112619 | **실패**: `sim`(8개 시드가 제한 시간 안에 끝나지 않았다. 시뮬레이션의 제한이 짧았다). `check`, `verify`, `faults`, `kafka-sink`, `kafka-faults`는 통과 |
 | `554a53f` | Step 2 뒤 | 50936436462 | **실패**: `kafka-sink`(`load (3)`: 이벤트 1건이 Kafka에 없다. 새 토픽의 첫 레코드). `check`, `sim`, `verify`, `faults`, `kafka-faults`는 통과 |
+| `4ce99b6` | Step 3 | 50974722487 | **실패**: `kafka-faults`(이벤트 1건이 Kafka에 없다. 새 토픽의 첫 레코드. 브로커 덤프가 남았다). `check`, `sim`, `verify`, `faults`, `kafka-sink`는 통과 |

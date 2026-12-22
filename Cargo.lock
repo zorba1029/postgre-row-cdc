@@ -1041,6 +1041,7 @@ dependencies = [
  "anyhow",
  "cdc-core",
  "cdc-json",
+ "cdc-telemetry",
  "rdkafka",
  "serde_json",
  "tokio",

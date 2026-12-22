@@ -3,6 +3,8 @@
 # 9 to 11 and 13).
 #   contract  the sink contract S1-S6, the sink called as the pipeline calls it
 #             (crates/sink-kafka/tests/broker.rs)
+#   new       topics created inside the transaction that writes to them, while the broker is
+#             slow: no event is lost (crates/sink-kafka/tests/new_topics.rs)
 #   setup     `cdc setup sink` and the start check
 #   events    the pipeline end to end: keys, partitions, TRUNCATE, schema versions
 #   crash     the four crash points: nothing is lost and nothing is read twice
@@ -17,6 +19,7 @@
 # and with the tools of the broker's distribution. The last three use `verifier kafka`,
 # which stores a copy of the sink in the database of the throw-away sink server.
 #   LOAD_SEED=1  LOAD_SESSIONS=6  LOAD_TRANSACTIONS=300  LOAD_BIG_ROWS=20000   the workload
+#   NEW_TOPICS=20  NEW_CPUS=0.25   `new`: how many topics, and the broker's share of a CPU
 # Uses its own containers on ports 55439 (source), 55449 and 55497-55499 (broker).
 #   ONLY="setup one"   run only these
 # A failed run leaves its logs in target/kafka-sink-logs.
@@ -26,7 +29,9 @@ K=$C-broker
 SOURCE_PORT=55439
 SINK_PORT=55449
 KAFKA_PORT=55497
-ONLY=${ONLY:-"contract setup events crash batch one multi load damage"}
+ONLY=${ONLY:-"contract new setup events crash batch one multi load damage"}
+NEW_TOPICS=${NEW_TOPICS:-20}
+NEW_CPUS=${NEW_CPUS:-0.25}
 LOAD_SEED=${LOAD_SEED:-1}
 LOAD_SESSIONS=${LOAD_SESSIONS:-6}
 LOAD_TRANSACTIONS=${LOAD_TRANSACTIONS:-300}
@@ -41,6 +46,17 @@ TAB=$(printf '\t')
 pass() { echo "PASS  $*"; }
 fail() {
   echo "FAIL  $*"
+  # What the broker holds of the topics whose events are missing or differ: a consumer is
+  # not given the sequence numbers of the batches nor the markers of the transactions.
+  # shellcheck disable=SC2046
+  broker_evidence "$logs" $({
+    for f in "$logs"/*.events; do
+      [ -e "$f" ] || continue
+      prefix=$(basename "$f" .events)
+      sed -n -E "s/^(missing|different|extra|misordered) .* reference=([a-z_0-9]+\.[a-z_0-9]+) .*/$prefix.\2/p" "$f"
+    done
+    sed -n 's/^MISSING \([^ ]*\) .*/\1/p' "$logs/new" 2>/dev/null
+  } | sort -u | head -n 20)
   rm -rf target/kafka-sink-logs
   mkdir -p target && cp -R "$logs" target/kafka-sink-logs
   for f in "$logs"/*; do echo "--- $f"; tail -n 5 "$f" | cut -c1-400; done
@@ -710,13 +726,41 @@ cdamage() { # condition 13: the verifier reports a Kafka sink that was damaged
   pass "a position that moved back is reported: position_back=1"
 }
 
+# A record was lost without an error when the first request to a partition met a broker that
+# had listed the partition and not opened it yet (notes/dev-log-v0.7.md). Many partitions
+# and a slow broker make that moment long. The client's own log says how often a request was
+# turned down for it, so that a run in which it never happened does not pass, and whether
+# the client took a record for stored without an answer of the broker to it.
+cnew() {
+  repro() {
+    KAFKA_REPRO_BROKERS=$KAFKA_BROKERS KAFKA_REPRO_TOPICS=$1 KAFKA_REPRO_PARTITIONS=64 KAFKA_REPRO_NEW=256 \
+      KAFKA_REPRO_CLIENT='debug=eos,msg' RUST_LOG=debug \
+      cargo test --locked -p sink-kafka --test new_topics -- --nocapture
+  }
+  # A broker that has just started is slow in another way: it does not list a new topic in time.
+  repro 5 >"$logs/new.warm" 2>&1 || fail "new: the run before the broker was slowed down failed: $(grep -E '^RESULT|panicked' "$logs/new.warm" | head -3)"
+  docker update --cpus "$NEW_CPUS" "$K" >/dev/null || fail "new: the broker's CPU could not be limited"
+  rc=0
+  repro "$NEW_TOPICS" >"$logs/new" 2>&1 || rc=$?
+  docker update --cpus 0 "$K" >/dev/null || fail "new: the limit of the broker's CPU could not be taken away"
+  result=$(grep '^RESULT ' "$logs/new" || :)
+  turned=$(grep -c 'Not leader for partition' "$logs/new" || :)
+  assumed=$(grep -c 'IMPLICITACK' "$logs/new" || :)
+  case "$result " in *" missing=0 "*) ;; *) fail "new: events are missing: ${result:-no result} $(grep -c '^MISSING ' "$logs/new" || :) line(s)" ;; esac
+  [ "$rc" = 0 ] || fail "new: the test failed: $(grep -A1 panicked "$logs/new" | head -2)"
+  [ "$assumed" = 0 ] || fail "new: the client took records for stored without an answer to them, $assumed time(s)"
+  [ "$turned" -ge 1 ] || fail "new: the broker never turned a request down for a partition it had not opened: nothing was checked"
+  pass "new: ${result#RESULT prefix=* }; topics of 64 partitions created inside the transaction that wrote to them, the broker on $NEW_CPUS CPU; it turned down $turned requests for a partition it had not opened yet, and the client assumed nothing"
+  rm -f "$logs/new" "$logs/new.warm"
+}
+
 cargo build --locked --workspace --bins
 broker_start || fail "the broker did not start"
 # The sink of the first parts is set up by each of them; this one only keeps `cdc setup`
 # from creating the tables of a PostgreSQL sink where the verifier's copy goes.
 export CDC_SINK_URL=kafka://$KAFKA_BROKERS/init
 pair_start || fail "databases did not start"
-for part in contract setup events crash batch one multi load damage; do
+for part in contract new setup events crash batch one multi load damage; do
   if wants "$part"; then "c$part"; fi
 done
 echo "ALL PASS: $ONLY"
