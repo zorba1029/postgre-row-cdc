@@ -62,10 +62,18 @@ fn ends(consumer: &BaseConsumer<Reading>, topic: &str) -> Result<Option<Vec<(i64
     let metadata = consumer
         .fetch_metadata(Some(topic), STEP)
         .map_err(|e| failed("asking for a topic", e))?;
-    let partitions = metadata
-        .topics()
-        .iter()
-        .find(|t| t.name() == topic && t.error().is_none())
+    let listed = metadata.topics().iter().find(|t| t.name() == topic);
+    // A topic the broker could not answer for is not a topic that is missing: the record of
+    // snapshots would be taken for empty, and the tables it names streamed past.
+    if let Some(code) = listed.and_then(|t| t.error()).map(Code::from) {
+        if !matches!(code, Code::UnknownTopicOrPartition | Code::UnknownTopic) {
+            return Err(Error::transient(format!(
+                "asking for a topic: {topic}: {code}"
+            )));
+        }
+    }
+    let partitions = listed
+        .filter(|t| t.error().is_none())
         .map_or(0, |t| t.partitions().len());
     if partitions == 0 {
         return Ok(None);

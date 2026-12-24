@@ -162,12 +162,26 @@ impl KafkaConnector {
         may_ask(&state)?;
         let tables = asked(&self.source_url, wanted).await?;
         // The pipeline that runs may commit between the reading of the position and the
-        // opening, which then finds another position. That opening has taken the sink from
-        // it already, so the position read next is the one that stays.
+        // opening, which then finds another position. That opening has taken the producer
+        // from it already, so the position read next is the one that stays. The pipeline
+        // still finds its own name in the sink until the request is committed, so it starts
+        // again and may take the producer back before that: the opening and the request
+        // are tried again together.
         let mut attempt = 1;
-        let mut sink = loop {
-            match self.open_sink(self.checkpoint).await {
-                Ok(sink) => break sink,
+        loop {
+            let asking = async {
+                let mut sink = self.open_sink(self.checkpoint).await?;
+                let asked = Advance::Requested {
+                    tables: tables.clone(),
+                };
+                sink.advance(asked).await?;
+                Ok::<_, Error>(sink)
+            };
+            match asking.await {
+                Ok(sink) => {
+                    sink.close().await?;
+                    return Ok(tables);
+                }
                 Err(e) if e.is_transient() && attempt < REQUEST_ATTEMPTS => {
                     info!(error = %e, attempt, "the sink could not be opened for the request; once more");
                     attempt += 1;
@@ -175,13 +189,7 @@ impl KafkaConnector {
                 }
                 Err(e) => return Err(e.into()),
             }
-        };
-        let asked = Advance::Requested {
-            tables: tables.clone(),
-        };
-        sink.advance(asked).await?;
-        sink.close().await?;
-        Ok(tables)
+        }
     }
 }
 
