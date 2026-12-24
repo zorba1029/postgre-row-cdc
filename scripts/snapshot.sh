@@ -98,7 +98,10 @@ said() { # name text seconds: the text appears in the log within that time
 caught_up() { # seconds
   target=$(q "SELECT pg_current_wal_lsn()")
   for _ in $(seq 1 "$1"); do
-    [ "$(qs "SELECT end_lsn >= '$target'::pg_lsn FROM row_checkpoint")" = t ] && return 0
+    # The position alone does not say it: a first start records the slot's position before
+    # it reads the tables, and a sink in use is already there when tables are asked for
+    # again. In CI the record was looked at when two tables of seven were done.
+    [ "$(qs "SELECT end_lsn >= '$target'::pg_lsn AND NOT EXISTS (SELECT FROM row_snapshots WHERE state IN ('pending', 'copying')) FROM row_checkpoint")" = t ] && return 0
     alive || return 1
     # A pipeline that starts again and again is not going to arrive.
     [ "$(restarts "$cname")" -lt 5 ] || return 1

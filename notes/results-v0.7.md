@@ -2190,6 +2190,32 @@ ALL PASS: snapshot
 ALL PASS: contract new setup events crash snapshot
 ```
 
+## Step 8 뒤: `caught_up`이 테이블을 기다리지 않았다 (2026-12-25)
+
+CI 실행 51667543874(`e9a2c9c`)의 `snapshot` 작업:
+
+```text
+FAIL  again: the record of snapshots (tables, done, positions) is: 7 2 1
+```
+
+`make snapshot` (고친 뒤)
+
+```text
+ALL PASS: rows never ddl wait load i7 crash again
+```
+
+`CDC_SNAPSHOT_TEST_PAUSE_MS=3000 make snapshot ONLY=again`: 고친 스크립트
+
+```text
+ALL PASS: again
+```
+
+같은 명령, 고치기 전의 스크립트: **실패**(기대한 결과)
+
+```text
+FAIL  again: the slots of the source are: row_lab_slot false,row_lab_slot_snapshot_36417_1 true
+```
+
 ## CI
 
 | 커밋 | 내용 | 실행 | 결과 |
@@ -2207,3 +2233,4 @@ ALL PASS: contract new setup events crash snapshot
 | `a476d04` | Step 7 | 51643404810 | **실패**: `kafka-sink`(`snapshot`: 실행 2가 슬롯보다 먼저 끝났다. 검사의 잘못), `kafka-faults`(`snapshot`: 파이프라인이 커밋하는 사이의 요청이 거부됐다. 결함). `check`, `sim`, `verify`, `faults`는 통과 |
 | `685a148` | Step 7 뒤: 파이프라인이 커밋하는 동안의 요청 | 51649718384 | 여섯 작업 통과. `kafka-sink` 24분, `kafka-faults` 27분 |
 | `227b063`(브랜치 `v0.7-step7-review`. `v0.7-snapshot`에는 `d4b72c5`) | Step 7 뒤: 검토에서 찾은 둘 | 51652559743 | 여섯 작업 통과 |
+| `e9a2c9c` | Step 8 | 51667543874 | **실패**: `snapshot`(새 작업의 첫 실행. `again`이 스냅샷 도중에 기록을 읽었다. 검사의 잘못). 다른 여섯 작업은 통과 |
