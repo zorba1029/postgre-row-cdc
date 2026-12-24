@@ -2090,6 +2090,38 @@ PASS  snapshot: a SNAPSHOT_END that is in one partition only is reported: snapsh
 ALL PASS: snapshot
 ```
 
+## Step 7 뒤: 파이프라인이 커밋하는 동안의 요청 (2026-12-25)
+
+CI 실행 51643404810(`a476d04`)의 실패 줄:
+
+```text
+FAIL  snapshot: run 2 was not on both sides of the snapshot: 0 of 635 transactions in the stream
+FAIL  snapshot: the request was refused: 2026-12-24 18:44:25.842 ERROR cdc: the sink's position moved from 0/8F669C0 to 0/8F66A00 before this sink was opened
+```
+
+`make kafka-faults ONLY="snapshot"`, 요청하는 동안 원본에 쓰는 부하를 넣고 다시 열지 않는 코드(`REQUEST_ATTEMPTS = 1`)에서: **실패**(기대한 결과)
+
+```text
+FAIL  snapshot: the request was refused: 2026-12-25 03:52:55.399 ERROR cdc: the sink's position moved from 0/2CD5B40 to 0/2CD6258 before this sink was opened
+```
+
+같은 명령, 고친 코드
+
+```text
+PASS  snapshot: 12 tables asked for again while the pipeline committed (the request opened the sink 2 time(s)); the pipeline killed and the broker restarted while they were read at 100 kB/s (1 snapshots of a table given up, 0 restarts of the pipeline after the broker's)
+PASS  kafka topics=15 partitions=39 records=206411 events=206331 schemas=28 position=0/2CD8AB8 uncommitted=1011 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  snapshot tables=12 done=12 reads=102773 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  state tables=12 source_rows=102773 events=206331 rebuilt_rows=102773 missing=0 extra=0 different=0
+ALL PASS: snapshot
+```
+
+`make kafka-sink ONLY="snapshot"` (`SNAP_PAUSE_MS=100`; 첫 줄과 끝 줄)
+
+```text
+PASS  snapshot: run 1 before the slot (639 transactions), run 2 during the snapshot (542 of 635 in the stream), run 3 after it (640); 21934 READ events of 20 tables in 3 partitions, up to 33 chunks a table; the first start began again 0 time(s) for tables that DDL kept changing
+ALL PASS: snapshot
+```
+
 ## CI
 
 | 커밋 | 내용 | 실행 | 결과 |
@@ -2104,3 +2136,4 @@ ALL PASS: snapshot
 | `8dcb89f` | Step 5 | 51599609621 | 여섯 작업 통과 |
 | `4c6a5d1` | Step 6 | 51613189494 | **실패**: `sim`(20,000개 시드 중 3개: 1163813 요청과 스냅샷 사이의 이벤트 5건이 Sink에 있다, 1175831과 1179333 `made no progress`). `check`, `verify`, `faults`, `kafka-sink`, `kafka-faults`는 통과 |
 | `37ba1fe` | Step 6 뒤: 시작 검사와 열기 사이의 요청 | 51620696700 | 여섯 작업 통과 |
+| `a476d04` | Step 7 | 51643404810 | **실패**: `kafka-sink`(`snapshot`: 실행 2가 슬롯보다 먼저 끝났다. 검사의 잘못), `kafka-faults`(`snapshot`: 파이프라인이 커밋하는 사이의 요청이 거부됐다. 결함). `check`, `sim`, `verify`, `faults`는 통과 |

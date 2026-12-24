@@ -13,6 +13,10 @@ use std::{env, str::FromStr, sync::Arc};
 use tokio_postgres::Client;
 use tracing::{debug, info};
 
+/// How often `cdc snapshot` opens the sink before it gives up: the pipeline it takes the
+/// sink from can move the position once more, and start again once.
+const REQUEST_ATTEMPTS: u32 = 5;
+
 pub fn var<T: FromStr>(name: &str) -> Result<Option<T>> {
     match env::var(name) {
         Ok(text) => match text.parse() {
@@ -157,7 +161,21 @@ impl KafkaConnector {
         let state = self.inspect().await?;
         may_ask(&state)?;
         let tables = asked(&self.source_url, wanted).await?;
-        let mut sink = self.open_sink(self.checkpoint).await?;
+        // The pipeline that runs may commit between the reading of the position and the
+        // opening, which then finds another position. That opening has taken the sink from
+        // it already, so the position read next is the one that stays.
+        let mut attempt = 1;
+        let mut sink = loop {
+            match self.open_sink(self.checkpoint).await {
+                Ok(sink) => break sink,
+                Err(e) if e.is_transient() && attempt < REQUEST_ATTEMPTS => {
+                    info!(error = %e, attempt, "the sink could not be opened for the request; once more");
+                    attempt += 1;
+                    self.inspect().await?;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
         let asked = Advance::Requested {
             tables: tables.clone(),
         };

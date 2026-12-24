@@ -26,6 +26,7 @@
 #   NEW_TOPICS=20  NEW_CPUS=0.25   `new`: how many topics, and the broker's share of a CPU
 #   SNAPSHOT_WAIT=300   seconds the snapshot of `snapshot` may take
 #   SNAP_SESSIONS=4  SNAP_TRANSACTIONS=200  SNAP_BIG_ROWS=5000   its workload (as `make snapshot`)
+#   SNAP_PAUSE_MS=100   pause between the transactions of the run the snapshot is taken in
 # `snapshot` is run again, up to three times, when the source server itself could not decode
 # the WAL of the slot (scripts/snapshot.sh); each time is reported in a line that begins
 # with NOTE.
@@ -43,6 +44,7 @@ SNAPSHOT_WAIT=${SNAPSHOT_WAIT:-300}
 SNAP_SESSIONS=${SNAP_SESSIONS:-4}
 SNAP_TRANSACTIONS=${SNAP_TRANSACTIONS:-200}
 SNAP_BIG_ROWS=${SNAP_BIG_ROWS:-5000}
+SNAP_PAUSE_MS=${SNAP_PAUSE_MS:-100}
 UNDECODABLE="was terminated by signal|could not map filenumber"
 NEW_TOPICS=${NEW_TOPICS:-20}
 NEW_CPUS=${NEW_CPUS:-0.25}
@@ -792,10 +794,13 @@ csnapshot() { # notes/v0.7-spec.md, condition 4 on Kafka, and tables asked for a
   grep -q "no pipeline has started on this sink yet" "$logs/snap.early" || fail "snapshot: a request before the first start was refused with: $(tail -n 1 "$logs/snap.early" | cut -c1-300)"
 
   # Run 1: before there is a slot. Run 2: while the slot is created and the tables are read.
+  # It must last longer than it takes to open the Kafka sink and to create the slot, on a
+  # slow machine too: with 20 ms between its transactions it was over before the slot was
+  # there in CI.
   # shellcheck disable=SC2086
   "$bin/producer" $load --run 1 --journal "$logs/sjournal1" >"$logs/sload1" 2>"$logs/sload1.err" || fail "snapshot: run 1 failed"
   # shellcheck disable=SC2086
-  "$bin/producer" $load --run 2 --pause-ms 20 --journal "$logs/sjournal2" >"$logs/sload2" 2>"$logs/sload2.err" &
+  "$bin/producer" $load --run 2 --pause-ms "$SNAP_PAUSE_MS" --journal "$logs/sjournal2" >"$logs/sload2" 2>"$logs/sload2.err" &
   lp=$!
   pids="$pids $lp"
   sleep 2

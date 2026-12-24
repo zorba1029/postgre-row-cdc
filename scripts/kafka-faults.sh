@@ -381,7 +381,17 @@ if wants snapshot; then
   q "INSERT INTO orders(customer,total_cents) SELECT 'again', g FROM generate_series(1,$SNAP_ROWS) g"
   CDC_SNAPSHOT_CHUNK_BLOCKS=8 consumer_start snap
   recovered "snapshot, before the request" 300
+  # The pipeline that runs is committing while the request is made: the request reads the
+  # sink's position and opens the sink after that, and must not fail when the position
+  # moved in between (it did in CI, with one idle commit).
+  (while :; do q "INSERT INTO orders(customer,total_cents) VALUES ('during-request', 1)" >/dev/null 2>&1; done) &
+  writer=$!
+  pids="$pids $writer"
+  sleep 2
   "$bin/cdc" snapshot --all >"$logs/ask.out" 2>"$logs/ask" || fail "snapshot: the request was refused: $(tail -n 1 "$logs/ask" | cut -c1-300)"
+  again=$(grep -c "the sink could not be opened for the request; once more" "$logs/ask" || :)
+  kill "$writer" 2>/dev/null || :
+  wait "$writer" 2>/dev/null || :
   asked=$(wc -l <"$logs/ask.out" | tr -d ' ')
   # The pipeline that runs learns of the request at its next commit.
   q "INSERT INTO orders(customer,total_cents) VALUES ('after-request', 1)"
@@ -425,7 +435,7 @@ if wants snapshot; then
   "$bin/verifier" state >"$logs/state2" 2>&1 || fail "snapshot: the state differs after the tables were read again"
   given_up=$(qs "SELECT count(*) FILTER (WHERE event->>'op' = 'SNAPSHOT_BEGIN') - count(*) FILTER (WHERE event->>'op' = 'SNAPSHOT_END') FROM row_events")
   [ "$given_up" -ge 1 ] || fail "snapshot: no table was being read when the pipeline was killed or the broker restarted ($given_up beginnings without an end)"
-  pass "snapshot: $asked tables asked for again; the pipeline killed and the broker restarted while they were read at $SNAP_RATE kB/s ($given_up snapshots of a table given up, $(($(grep -c restarting "$logs/snap" || :) - n)) restarts of the pipeline after the broker's)"
+  pass "snapshot: $asked tables asked for again while the pipeline committed (the request opened the sink $((again + 1)) time(s)); the pipeline killed and the broker restarted while they were read at $SNAP_RATE kB/s ($given_up snapshots of a table given up, $(($(grep -c restarting "$logs/snap" || :) - n)) restarts of the pipeline after the broker's)"
   pass "$(grep '^kafka ' "$logs/kafka2")"
   pass "$(grep '^snapshot ' "$logs/snapshot")"
   pass "$(grep '^state ' "$logs/state2")"
