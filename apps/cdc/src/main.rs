@@ -26,6 +26,11 @@ cdc setup [source] --no-slot
                       without the slot: the pipeline creates it at its first start and
                       delivers the rows that are in the tables then (a snapshot) before
                       the changes
+cdc snapshot SCHEMA.TABLE...
+                      ask for a new snapshot of these tables of the publication, in a sink
+                      that is in use. The pipeline that is running ends (superseded); the
+                      next one that is started reads the tables, then goes on with the stream
+cdc snapshot --all    the same for every table of the publication
 cdc inspect           print the events stored in the sink
 cdc inspect --last N  a Kafka sink: the newest N records of each partition (default 20; 0: all)
 cdc tap [--once]      print the replication stream, store nothing
@@ -487,6 +492,10 @@ enum Command {
     Tap {
         once: bool,
     },
+    /// `None`: every table of the publication.
+    Snapshot {
+        tables: Option<Vec<String>>,
+    },
     Run(Options),
 }
 
@@ -507,6 +516,14 @@ fn command(args: &[String]) -> Result<Command> {
         [cmd] if cmd == "inspect" => Command::Inspect { last: None },
         [cmd, flag, n] if cmd == "inspect" && flag == "--last" => Command::Inspect {
             last: Some(n.parse().ok().context(USAGE)?),
+        },
+        [cmd, rest @ ..] if cmd == "snapshot" => Command::Snapshot {
+            tables: match rest {
+                [flag] if flag == "--all" => None,
+                // No table is not all tables: copying everything must be asked for.
+                [_, ..] if rest.iter().all(|name| !name.starts_with('-')) => Some(rest.to_vec()),
+                _ => bail!(USAGE),
+            },
         },
         [cmd, rest @ ..] if cmd == "tap" => Command::Tap {
             once: match rest {
@@ -544,8 +561,39 @@ fn execute(command: Command) -> Result<()> {
             inspect(&mut connect(&sink, "sink")?)
         }
         Command::Tap { once } => tap::run(&mut connect(&source_url(), "source")?, once),
+        Command::Snapshot { tables } => request(tables.as_deref()),
         Command::Run(options) => stream(options.once, options.crash_at),
     }
+}
+
+/// `cdc snapshot`: records the request in the sink and prints the tables.
+fn request(tables: Option<&[String]>) -> Result<()> {
+    let (source, sink) = (source_url(), sink_url());
+    ensure!(
+        !sink.starts_with(sink_kafka::SCHEME),
+        "a Kafka sink does not take snapshots yet"
+    );
+    ensure_separate(&source, &sink)?;
+    let started = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let owner = format!("{started:x}-{}-snapshot", std::process::id());
+    let mut connector =
+        connector::PgConnector::new(source, sink, Arc::new(NoProbe), owner, chunk_blocks()?);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let tables = runtime.block_on(connector.request(tables))?;
+    for table in &tables {
+        println!("{table}");
+    }
+    info!(
+        tables = tables.len(),
+        "a snapshot is asked for; the pipeline that runs on this sink ends, and the next one \
+         that is started reads the tables before the stream"
+    );
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -591,6 +639,26 @@ mod tests {
         assert_eq!(part("setup sink --no-slot"), None);
         assert_eq!(part("setup both"), None);
         assert_eq!(part("setup source sink"), None);
+    }
+
+    #[test]
+    fn snapshot_wants_its_tables_named() {
+        let tables = |s: &str| match command(&args(s)) {
+            Ok(Command::Snapshot { tables }) => Some(tables),
+            _ => None,
+        };
+        let named = vec!["public.orders".to_string(), "accounts".to_string()];
+        assert_eq!(tables("snapshot public.orders accounts"), Some(Some(named)));
+        assert_eq!(tables("snapshot --all"), Some(None));
+        // No table is not every table, and a flag is not a table.
+        for wrong in [
+            "snapshot",
+            "snapshot --all orders",
+            "snapshot orders --all",
+            "snapshot --every",
+        ] {
+            assert!(tables(wrong).is_none(), "{wrong}");
+        }
     }
 
     #[test]

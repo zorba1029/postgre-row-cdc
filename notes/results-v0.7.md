@@ -1630,6 +1630,217 @@ PASS  crash: kafka topics=4 partitions=8 records=28 events=28 schemas=2 position
 ALL PASS: crash
 ```
 
+## Step 6: `cdc snapshot`, 테이블을 지정한 재스냅샷 (2026-12-24)
+
+시뮬레이션에 재요청을 넣은 첫 실행(`cargo test --release -p cdc-testkit --test simulation seeds`, 시드 200개): **실패**. 시드 129, 136, 181에서 Sink가 같은 키의 다른 이벤트를 받았고(`Conflict`), 검사기가 `a row of the snapshot twice`를 보고했다. 그 실행의 출력은 남기지 않았다. 원인과 고침은 `dev-log-v0.7.md`의 Step 6에 있다.
+
+고친 뒤 `make sim` (시드 5,000개. 요청을 거두는 상태를 넣은 뒤 다시 실행한 것)
+
+```text
+simulation: seeds 1..5001 run, 0 failed
+```
+
+`cargo test --release -p cdc-testkit --test simulation -- --nocapture` (시드가 지나는 경로를 세는 시험 둘)
+
+```text
+asked for again: in 77 of 400 seeds, more than once in 22; changes the sink held already in 40, changes only in the new rows in 63; a snapshot at the position of the one before in 11; asked for while not done in 32; withdrawn for a table the publication does not have in 5
+snapshots: 134 of 400 seeds; taken again in 94, read on in 93, lost in 40, process died in 58; a commit at the snapshot's position in 23, changes left out in 113, a table without a snapshot in 50; slot created in 184, without the answer in 24
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.04s
+```
+
+`make snapshot ONLY=again`의 첫 실행은 통과했다(아래 전체 실행의 `again` 줄과 같은 내용). 그 뒤 검사의 순서만 바꿨다(`events`를 `snapshot`보다 먼저).
+
+변이: 엔진이 스냅샷 이전의 변경을 버리지 않게 한 코드(`sink_actor.rs`의 조건에 `&& current.commit_lsn == 0`)로 `make snapshot ONLY=again`. **실패해야 하고 실패했다.**
+
+```text
+PASS  again: sql/sink.sql, run twice on a sink as Step 5 created it, keeps the record of 3 tables and replaces its checks (row_snapshots_made,row_snapshots_numbered,row_snapshots_state); a table asked for again and a withdrawn request are taken, three records that make no sense are not
+PASS  again: refused, with the pipeline left running: before the first start, no table, an unknown flag, --all with a table, a table that does not exist, one of another schema, one that is not published, a Kafka sink
+FAIL  again: the events differ from the reference: events from=0/20E2668 upto=0/20E3D58 reference_transactions=3 reference_events=13 sink_transactions=3 sink_events=13 missing=0 extra=5 different=3 misordered=0 before_snapshot=5
+```
+
+같은 변이, `events` 검사를 뺀 스크립트 사본: `verifier snapshot`이 실패했다(`FAIL` 줄은 남기지 않았고, 검증기가 낸 줄은 다음과 같다).
+
+```text
+early table=public.orders commit=0/20E3B08 index=0 op=UPDATE before the snapshot of 0/20E3B70
+early table=public.orders commit=0/20E3B08 index=1 op=UPDATE before the snapshot of 0/20E3B70
+early table=public.orders commit=0/20E3B08 index=2 op=DELETE before the snapshot of 0/20E3B70
+early table=public.orders commit=0/20E3B08 index=3 op=INSERT before the snapshot of 0/20E3B70
+early table=public.accounts commit=0/20E3B08 index=4 op=DELETE before the snapshot of 0/20E3B70
+```
+
+회귀: 한 번에 차례로 실행했다(`make check && make snapshot && make snapshot-faults && make verifier-check && make kafka-sink ONLY="multi load" && make verify BIG_ROWS=100000 ROUNDS=6 QUIET_SECS=120`). 모두 통과.
+
+`make check`: 통과.
+
+`make snapshot`
+
+```text
+PASS  rows: 18600 rows of 7 tables read; state tables=7 source_rows=18600 events=18614 rebuilt_rows=18600 missing=0 extra=0 different=0
+PASS  rows: snapshot tables=7 done=7 reads=18600 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  rows: 1836 rows sent again by the stream are equal to their READ, value by value, in the same schema version; 7 tables, 7 schema versions
+PASS  rows: one row's events in order (READ UPDATE DELETE); state tables=7 source_rows=18550 events=20459 rebuilt_rows=18550 missing=0 extra=0 different=0
+PASS  rows: snapshot tables=7 done=7 reads=18600 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0; a second start reads nothing
+PASS  never: CDC_SNAPSHOT=never created the slot and delivered what came after it, no row from before
+PASS  ddl: a table rewritten after the snapshot was made and before it was read: the snapshot was taken again, 1000 of 1000 rows read with the new type; state tables=5 source_rows=1000 events=1010 rebuilt_rows=1000 missing=0 extra=0 different=0
+PASS  wait: an ALTER TABLE waited for the locks of the first reader of four: the snapshot was given up once and taken again, the statement went through, 1000 of 1000 rows read with the new type; state tables=5 source_rows=1000 events=1010 rebuilt_rows=1000 missing=0 extra=0 different=0
+PASS  i7: tables and catalog of the source are the same before and after the first start; no transaction ID was used; 112 bytes of WAL (two slots created); 18600 rows read; no session left
+PASS  crash slot (after-slot): the sink had 0 0 7 tables done, copying, pending; the next start read 7 tables and none that was done; 0 changes made meanwhile came from the stream, the others from the snapshot; state tables=7 source_rows=18596 events=18613 rebuilt_rows=18596 missing=0 extra=0 different=0
+PASS  crash slot: snapshot tables=7 done=7 reads=18596 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  crash begun (after-sink:1): the sink had 0 1 6 tables done, copying, pending; the next start read 7 tables and none that was done; 0 changes made meanwhile came from the stream, the others from the snapshot; state tables=7 source_rows=18596 events=18614 rebuilt_rows=18596 missing=0 extra=0 different=0
+PASS  crash begun: snapshot tables=7 done=7 reads=18596 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  crash chunk-open (mid-sink:3): the sink had 0 1 6 tables done, copying, pending; the next start read 7 tables and none that was done; 0 changes made meanwhile came from the stream, the others from the snapshot; state tables=7 source_rows=18596 events=20095 rebuilt_rows=18596 missing=0 extra=0 different=0
+PASS  crash chunk-open: snapshot tables=7 done=7 reads=20077 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  crash chunk-stored (after-sink:3): the sink had 0 1 6 tables done, copying, pending; the next start read 7 tables and none that was done; 0 changes made meanwhile came from the stream, the others from the snapshot; state tables=7 source_rows=18596 events=21577 rebuilt_rows=18596 missing=0 extra=0 different=0
+PASS  crash chunk-stored: snapshot tables=7 done=7 reads=21559 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  crash between (after-sink:13): the sink had 1 0 6 tables done, copying, pending; the next start read 6 tables and none that was done; 5 changes made meanwhile came from the stream, the others from the snapshot; state tables=7 source_rows=18596 events=18618 rebuilt_rows=18596 missing=0 extra=0 different=0
+PASS  crash between: snapshot tables=7 done=7 reads=18596 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  crash end-open (mid-sink:30): the sink had 6 1 0 tables done, copying, pending; the next start read 1 tables and none that was done; 13 changes made meanwhile came from the stream, the others from the snapshot; state tables=7 source_rows=18596 events=18632 rebuilt_rows=18596 missing=0 extra=0 different=0
+PASS  crash end-open: snapshot tables=7 done=7 reads=18601 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  crash end-stored (after-sink:30): the sink had 7 0 0 tables done, copying, pending; the next start read 0 tables and none that was done; 14 changes made meanwhile came from the stream, the others from the snapshot; state tables=7 source_rows=18596 events=18631 rebuilt_rows=18596 missing=0 extra=0 different=0
+PASS  crash end-stored: snapshot tables=7 done=7 reads=18600 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  again: sql/sink.sql, run twice on a sink as Step 5 created it, keeps the record of 3 tables and replaces its checks (row_snapshots_made,row_snapshots_numbered,row_snapshots_state); a table asked for again and a withdrawn request are taken, three records that make no sense are not
+PASS  again: refused, with the pipeline left running: before the first start, no table, an unknown flag, --all with a table, a table that does not exist, one of another schema, one that is not published, a Kafka sink
+PASS  again: after ADD COLUMN with a default and RENAME COLUMN the events did not give the rows (state tables=7 source_rows=18600 events=18617 rebuilt_rows=18600 missing=0 extra=0 different=17640)
+PASS  again: `cdc snapshot public.orders accounts` ended the pipeline as superseded; the next start read 2 of 7 tables; state tables=7 source_rows=18600 events=36268 rebuilt_rows=18600 missing=0 extra=0 different=0
+PASS  again: one row's events (READ:created UPDATE:a READ:b UPDATE:c): the change before the request is kept, the one between request and snapshot is in the rows only, the one after the snapshot came from the stream; events from=0/20E2668 upto=0/20E3D58 reference_transactions=3 reference_events=13 sink_transactions=3 sink_events=8 missing=0 extra=0 different=0 misordered=0 before_snapshot=5
+PASS  again: snapshot tables=7 done=7 reads=36242 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  again: a table published later: 2 changes delivered and one warning, the state wrong; after `cdc snapshot public.snap_late` 103 rows read; state tables=8 source_rows=18703 events=36375 rebuilt_rows=18703 missing=0 extra=0 different=0
+PASS  again: the pipeline ended after the first chunk of a table that was asked for again; the next start read it from its beginning (4 SNAPSHOT_BEGIN, 3 SNAPSHOT_END in all); state tables=8 source_rows=18702 events=55001 rebuilt_rows=18702 missing=0 extra=0 different=0
+PASS  again: `cdc snapshot --all` named 8 tables and the next start read them; state tables=8 source_rows=18703 events=73720 rebuilt_rows=18703 missing=0 extra=0 different=0
+PASS  again: a table dropped while its request was open: the request is withdrawn with a warning, the other table of the request is read and the pipeline goes on; state tables=7 source_rows=18602 events=90867 rebuilt_rows=18602 missing=0 extra=0 different=0
+PASS  again: snapshot tables=8 done=7 reads=90813 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  load: run 1 before the slot (639 transactions), run 2 during the snapshot (446 of 636 in the stream), run 3 after it (640); 29401 READ events of 20 tables, up to 46 chunks a table
+PASS  load: state tables=28 source_rows=66382 events=68278 rebuilt_rows=66382 missing=0 extra=0 different=0
+PASS  load: snapshot tables=20 done=20 reads=29401 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  load: journal transactions=1484 committed=1275 rolled_back=209 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0 before_snapshot=829
+PASS  load: journal transactions=740 committed=640 rolled_back=100 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  load: events from=0/2778810 upto=0/2D6D050 reference_transactions=640 reference_events=19737 sink_transactions=640 sink_events=19737 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  load: schemas tables=28 versions=68 events=68278 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+ALL PASS: rows never ddl wait load i7 crash again
+```
+
+`make snapshot-faults`
+
+```text
+PASS  reader: a reading connection ended by the server: 1 restarts; snap_a was not read again (19999 rows); snap_b was begun 2 times and has 28352 READ events for 20009 rows; state tables=6 source_rows=40423 events=49272 rebuilt_rows=40423 missing=0 extra=0 different=0
+PASS  reader: snapshot tables=6 done=6 reads=48653 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  source: the source restarted: 1 restarts; snap_a was not read again (19999 rows); snap_b was begun 2 times and has 28346 READ events for 19987 rows; state tables=6 source_rows=40402 events=49266 rebuilt_rows=40402 missing=0 extra=0 different=0
+PASS  source: snapshot tables=6 done=6 reads=48647 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  down: sink unreachable for 20 s: 5 restarts; snap_a was not read again (20001 rows); snap_b was begun 2 times and has 22760 READ events for 19984 rows; state tables=6 source_rows=40478 events=43986 rebuilt_rows=40478 missing=0 extra=0 different=0
+PASS  down: snapshot tables=6 done=6 reads=43063 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  two: a second pipeline during the snapshot: the first ended as superseded (exit code 1); snap_a was not read again (20000 rows); snap_b was begun 2 times and has 23705 READ events for 19987 rows; state tables=6 source_rows=40388 events=44578 rebuilt_rows=40388 missing=0 extra=0 different=0
+PASS  two: snapshot tables=6 done=6 reads=44007 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  net: source and sink 300 ms late, then reset: 3 restarts; snap_a was not read again (20001 rows); snap_b was begun 3 times and has 32973 READ events for 20023 rows; state tables=6 source_rows=40590 events=54650 rebuilt_rows=40590 missing=0 extra=0 different=0
+PASS  net: snapshot tables=6 done=6 reads=53276 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  long: a transaction open for 60 s: creating the replication slot was given up 6 times and tried again, 1 slots at most meanwhile; state tables=6 source_rows=40707 events=41288 rebuilt_rows=40707 missing=0 extra=0 different=0
+PASS  long: snapshot tables=6 done=6 reads=40629 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  long.snapshot: a transaction open for 60 s: starting the snapshot was given up 6 times and tried again, 2 slots at most meanwhile; state tables=6 source_rows=40700 events=41312 rebuilt_rows=40700 missing=0 extra=0 different=0
+PASS  long.snapshot: snapshot tables=6 done=6 reads=40629 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+ALL PASS: reader source down two net long
+```
+
+`make verifier-check`
+
+```text
+PASS  undamaged events: state tables=4 source_rows=41 events=79 rebuilt_rows=41 missing=0 extra=0 different=0
+PASS  a changed value in the last event of a row is reported as different
+PASS  a removed DELETE is reported as an extra row
+PASS  a removed INSERT is reported as a missing row
+PASS  a removed UPDATE is reported as different
+PASS  a comparison that cannot be made ends with code 2, not with a verdict
+PASS  undamaged events: events from=0/19AB810 upto=0/1AC8FB8 reference_transactions=201 reference_events=2382 sink_transactions=201 sink_events=2382 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  a removed event is reported as missing
+PASS  a changed value is reported as different
+PASS  a number stored as a text of the same digits is reported as different
+PASS  an event that points to a schema version that is not recorded is reported
+PASS  an event without the key of its row is reported as different
+PASS  a value in the place of one that was not delivered is reported as different
+PASS  a removed TRUNCATE is reported as missing
+PASS  a TRUNCATE with another option is reported as different
+PASS  a changed value in the old row is reported as different
+PASS  two events that exchanged places are reported as different
+PASS  an event the server did not decode is reported as extra
+PASS  a transaction the server did not decode is reported as extra
+PASS  a transaction at another place in the order of commits is reported as misordered
+PASS  the reference slot is dropped after the comparison; without it there is no verdict
+PASS  undamaged state of the load: state tables=10 source_rows=2077 events=2461 rebuilt_rows=2077 missing=0 extra=0 different=0
+PASS  a removed TRUNCATE is reported as the rows that are still there
+PASS  a row whose value was not delivered and is in no earlier event is reported as different
+PASS  a made-up value in the last event of a row is reported as different
+PASS  undamaged schemas: schemas tables=10 versions=20 events=2461 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  events whose schema version is not recorded are reported
+PASS  a schema version equal to the one before it is reported as repeated
+PASS  version numbers with a gap are reported
+PASS  an event with a column its schema version does not have is reported as stray
+PASS  an event without a column of its schema version is reported as stray
+PASS  a newest schema version that is not what the catalog says is reported as stale
+PASS  a schema version that is not what the DDL of the journal made is reported
+PASS  without the journal that damage is not seen: the journal is what the check adds
+PASS  undamaged journal: journal transactions=224 committed=200 rolled_back=24 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  a committed transaction that is not in the sink is reported as missing
+PASS  a committed transaction that is in the sink twice is reported as duplicated
+PASS  an event of a transaction that was rolled back is reported
+PASS  an event of a statement whose savepoint was rolled back is reported
+PASS  a statement with fewer rows in the sink than it wrote is reported
+PASS  a transaction of the load that the journal does not know is reported as unrecorded
+PASS  cdc setup names a reference slot that was left; verifier reference stop drops it
+ALL PASS
+```
+
+`make kafka-sink ONLY="multi load"`
+
+```text
+PASS  multi: 4 rows of 26 typed columns; a transaction over three kinds of identity in order (orders UPDATE, order_items UPDATE, order_items UPDATE, accounts UPDATE, accounts UPDATE, order_items DELETE, accounts DELETE); TRUNCATE of two published tables as two events, each in every partition
+PASS  multi: kafka topics=6 partitions=14 records=27 events=21 schemas=4 position=0/19A1838 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  multi: events from=0/199C328 upto=0/19A1838 reference_transactions=5 reference_events=21 sink_transactions=5 sink_events=21 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  multi: state tables=4 source_rows=2 events=21 rebuilt_rows=2 missing=0 extra=0 different=0; schemas tables=4 versions=4 events=21 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  load (1 partition(s)): load seed=1 run=1 sessions=6 transactions=1800 committed=1558 rolled_back=242 failed=17 unknown=0 reconnects=0 ddl=55 seconds=8.5
+PASS  load (1 partition(s)): kafka topics=18 partitions=18 records=186829 events=186829 schemas=71 position=0/4525988 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  load (1 partition(s)): state tables=16 source_rows=184302 events=186829 rebuilt_rows=184302 missing=0 extra=0 different=0
+PASS  load (1 partition(s)): events from=0/19999D0 upto=0/4525988 reference_transactions=1432 reference_events=186829 sink_transactions=1432 sink_events=186829 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  load (1 partition(s)): journal transactions=1674 committed=1432 rolled_back=242 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  load (1 partition(s)): 14 not delivered, 69 changed keys, 47 TRUNCATE, 16 tables; schemas tables=16 versions=71 events=186829 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  load (3 partition(s)): load seed=1 run=1 sessions=6 transactions=1800 committed=1555 rolled_back=245 failed=18 unknown=0 reconnects=0 ddl=55 seconds=8.3
+PASS  load (3 partition(s)): kafka topics=18 partitions=50 records=186964 events=186870 schemas=71 position=0/4531108 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  load (3 partition(s)): state tables=16 source_rows=184328 events=186870 rebuilt_rows=184328 missing=0 extra=0 different=0
+PASS  load (3 partition(s)): events from=0/19999D0 upto=0/4531108 reference_transactions=1429 reference_events=186870 sink_transactions=1429 sink_events=186870 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  load (3 partition(s)): journal transactions=1674 committed=1429 rolled_back=245 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  load (3 partition(s)): 14 not delivered, 69 changed keys, 47 TRUNCATE, 16 tables; schemas tables=16 versions=71 events=186870 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+ALL PASS: multi load
+```
+
+`make verify BIG_ROWS=100000 ROUNDS=6 QUIET_SECS=120`
+
+```text
+PASS  4 idle advance: slot moved from 0/199C2F0 to 0/19EA900 with no row events
+PASS  msg: four logical messages, in and outside transactions, were dropped; the row beside them was stored
+PASS  6 reconnect: recovered from walsender, sink connection, source restart and sink restart (4 restarts)
+PASS  5 backpressure: sink blocked 15 s, same connection, 30000 rows stored afterwards
+PASS  graceful stop: exit 0, slot position equals checkpoint
+PASS  3 crash safety: 6 crashes under load, 31389 events, state identical
+PASS  9 large transaction: 100000 rows in 6 s, peak RSS 15 MB
+PASS  separation: no row_events or row_checkpoint in the source
+PASS  schema: 131389 events of format 2, numbers as numbers, all pointing to one version that equals the catalog
+PASS  role: the pipeline ran as cdc_replicator; it may read the published tables; the server refuses it another table, writing and creating objects; the roles own nothing
+PASS  match: refused an empty sink, a sink of another source, another timeline, a source taken back, the source as its own sink, and a source without the publication
+PASS  one: second pipeline ended after 30 s, start right after kill -9, superseded pipeline ended at its commit, and while idle at its restart
+PASS  8 start check: refused, slot ahead of checkpoint
+PASS  7 slot invalidation: running consumer exited with 1, restart refused
+PASS  hang: source frozen, then sink frozen, each until 15 s after the pipeline noticed (limits: 10 s of silence, 30 s for a call); restarted 2 and 2 times, caught up, state identical
+PASS  quiet: 120 s on an idle source with wal_sender_timeout=10s: no restart, same connection
+PASS  multi: 4 rows of 26 typed columns; a transaction over three kinds of identity in order (orders UPDATE, order_items UPDATE, order_items UPDATE, accounts UPDATE, accounts UPDATE, order_items DELETE, accounts DELETE); TRUNCATE of two published tables as two events
+PASS  multi: events from=0/199C328 upto=0/19A1800 reference_transactions=5 reference_events=21 sink_transactions=5 sink_events=21 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  multi: state tables=4 source_rows=2 events=21 rebuilt_rows=2 missing=0 extra=0 different=0; schemas tables=4 versions=4 events=21 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  ddl: a crash at each of four points of the transaction that uses a schema first left one version each; 13 versions of one table through added, dropped and re-added columns, a wider type, two identities and a new name; events from=0/19A2D30 upto=0/19B1740 reference_transactions=13 reference_events=17 sink_transactions=13 sink_events=17 missing=0 extra=0 different=0 misordered=0 before_snapshot=0; state tables=5 source_rows=8 events=17 rebuilt_rows=8 missing=0 extra=0 different=0
+PASS  ddl: after ADD COLUMN DEFAULT and RENAME COLUMN the events are still the server's (reference_events=19 sink_transactions=15 sink_events=19 missing=0 extra=0 different=0 misordered=0 before_snapshot=0); the rebuilt state differs, as the spec says
+PASS  load: two runs of seed 1 sent the same SQL; load seed=1 run=1 sessions=6 transactions=1800 committed=1548 rolled_back=252 failed=25 unknown=0 reconnects=0 ddl=55 seconds=9.1; 186795 events, state identical; 280 transactions spilled to disk, 342 long values
+PASS  load: events from=0/199C328 upto=0/44F7718 reference_transactions=1422 reference_events=186795 sink_transactions=1422 sink_events=186795 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  load: journal transactions=1674 committed=1422 rolled_back=252 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  load: 14 not delivered, 69 changed keys, 45 TRUNCATE, 16 tables, 271 transactions of three tables or more; schemas tables=16 versions=71 events=186795 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  i7 idle source: 0 bytes of WAL in 45 s without the pipeline, 0 with it; the slot advanced meanwhile
+ALL PASS: 4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi ddl load i7
+```
+
 ## CI
 
 | 커밋 | 내용 | 실행 | 결과 |
@@ -1641,3 +1852,4 @@ ALL PASS: crash
 | `4ce99b6` | Step 3 | 50974722487 | **실패**: `kafka-faults`(이벤트 1건이 Kafka에 없다. 새 토픽의 첫 레코드. 브로커 덤프가 남았다). `check`, `sim`, `verify`, `faults`, `kafka-sink`는 통과 |
 | `db6e406`, `6a11384` | Step 3 뒤: Kafka의 누락을 고침, README | 51023643523 | 여섯 작업 통과. `new`가 CI에서 처음 돌았다: `rounds=20 refused=0 written=5220 read=5220 missing=0`, 브로커의 거절 2,870번. `kafka-sink` 작업은 18분 14초 |
 | `011e21c` | Step 4 | 51590233090 | 여섯 작업 통과 |
+| `8dcb89f` | Step 5 | 51599609621 | 여섯 작업 통과 |

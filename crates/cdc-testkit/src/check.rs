@@ -1,5 +1,9 @@
 //! Checks what a run left behind against the script.
-use crate::{sink::Numbering, world::State, Schema, SinkMode, World};
+use crate::{
+    sink::Numbering,
+    world::{Mark, State},
+    Schema, SinkMode, World,
+};
 use cdc_core::{Lsn, Op, Progress, Relation, RowEvent, Tuple, SNAPSHOT_INDEX};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -157,9 +161,14 @@ fn snapshots(state: &State, places: &[usize], violations: &mut Vec<Violation>) {
                 bad(oid, "a snapshot ended without every row");
             }
         }
-        let Progress::Done { from, .. } = table.progress else {
-            bad(oid, "the snapshot of the table is not done");
-            continue;
+        let from = match table.progress {
+            Progress::Done { from, .. } => from,
+            // Given up: whatever was read of it was checked above.
+            Progress::Withdrawn { .. } => continue,
+            _ => {
+                bad(oid, "the snapshot of the table is not done");
+                continue;
+            }
         };
         // The record names the last snapshot, and that one is whole.
         let last = attempts.last().filter(|a| a.at == from);
@@ -188,14 +197,37 @@ pub fn check(world: &World, limit: usize) -> Vec<Violation> {
     // The stream starts where the slot was created, and leaves out of each table what the
     // snapshot of the table showed: what committed before the snapshot was made. A
     // transaction that committed exactly there is delivered.
-    let done = |t: &cdc_core::TableProgress| match t.progress {
-        Progress::Done { from, .. } => Some((t.table.oid, from)),
-        _ => None,
-    };
-    let from: HashMap<u32, Lsn> = state.snapshots.iter().filter_map(done).collect();
+    // A snapshot that is asked for later (`cdc snapshot`) cuts the changes of its table
+    // in two: what the sink held when it was asked for stays, and what committed between
+    // that position and the new snapshot is in the rows of that snapshot only.
+    let spans: HashMap<u32, Vec<(Lsn, Lsn)>> = state
+        .marks
+        .iter()
+        .map(|(oid, marks)| {
+            let mut spans = vec![];
+            let mut open = Some(state.slot_origin);
+            for mark in marks {
+                match (*mark, open) {
+                    (Mark::Requested(at), Some(from)) => {
+                        spans.push((from, at));
+                        open = None;
+                    }
+                    (Mark::Requested(_), None) => {}
+                    (Mark::Done(from), _) => open = Some(from),
+                    (Mark::Withdrawn, None) => open = spans.pop().map(|(from, _)| from),
+                    (Mark::Withdrawn, Some(_)) => {}
+                }
+            }
+            spans.extend(open.map(|from| (from, Lsn::MAX)));
+            (*oid, spans)
+        })
+        .collect();
     let delivered = |e: &RowEvent| {
         e.position >= state.slot_origin
-            && from.get(&e.relation.oid).is_none_or(|at| e.position >= *at)
+            && spans.get(&e.relation.oid).is_none_or(|spans| {
+                let within = |(from, until): &(Lsn, Lsn)| (*from..*until).contains(&e.position);
+                spans.iter().any(within)
+            })
     };
     let expected: Vec<RowEvent> = state.script.events();
     let expected: Vec<RowEvent> = expected.into_iter().filter(delivered).collect();
@@ -766,7 +798,7 @@ mod tests {
         assert!(snapshot(&found).contains(&"events of a snapshot of a table without a record"));
         world.state().snapshots.push(cdc_core::TableProgress {
             table: gone.table,
-            progress: Progress::Pending,
+            progress: Progress::PENDING,
         });
         let found = kinds(&world);
         assert!(

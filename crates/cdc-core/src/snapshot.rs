@@ -112,7 +112,12 @@ impl Chunks {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Progress {
     /// A snapshot was asked for.
-    Pending,
+    Pending {
+        /// Of a table that had a snapshot before: the position it was made at and the
+        /// index after its last event. Should the next snapshot be made at the same
+        /// position, its events are numbered from there: a number is never used twice.
+        last: Option<(Lsn, u64)>,
+    },
     /// `SNAPSHOT_BEGIN` is stored.
     Copying {
         /// The position the snapshot was made at.
@@ -129,6 +134,28 @@ pub enum Progress {
         /// The index after the one of `SNAPSHOT_END`.
         next_index: u64,
     },
+    /// A snapshot was asked for and cannot be taken: the publication does not have the
+    /// table any more. Its changes, should there be any again, are delivered as those of a
+    /// table without a record.
+    Withdrawn {
+        /// As for [`Progress::Pending`].
+        last: Option<(Lsn, u64)>,
+    },
+}
+
+impl Progress {
+    /// Asked for, of a table that had no snapshot before.
+    pub const PENDING: Self = Self::Pending { last: None };
+
+    /// The position of the snapshot the table has or had last, and the index after the
+    /// last event that was numbered under it.
+    pub fn numbered(&self) -> Option<(Lsn, u64)> {
+        match self {
+            Self::Pending { last } | Self::Withdrawn { last } => *last,
+            Self::Copying { at, next_index, .. } => Some((*at, *next_index)),
+            Self::Done { from, next_index } => Some((*from, *next_index)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,7 +169,7 @@ pub struct TableProgress {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Advance {
     /// A snapshot of these tables is asked for: each becomes [`Progress::Pending`],
-    /// whatever it was.
+    /// whatever it was, and keeps what [`Progress::numbered`] said.
     Requested { tables: Vec<TableId> },
     /// With `SNAPSHOT_BEGIN`: the table is copied under the snapshot made at `at`. What was
     /// copied of it under another snapshot does not count any more.
@@ -159,6 +186,9 @@ pub enum Advance {
     },
     /// With `SNAPSHOT_END`.
     Finished { oid: u32, next_index: u64 },
+    /// The publication does not have these tables any more: what was asked for and is not
+    /// done becomes [`Progress::Withdrawn`].
+    Withdrawn { tables: Vec<TableId> },
 }
 
 /// Applies `advance` to the record: the rule every sink follows, and the pipeline for its
@@ -172,11 +202,13 @@ pub fn advance(tables: &mut Vec<TableProgress>, advance: &Advance) -> Result<(),
     match advance {
         Advance::Requested { tables: wanted } => {
             for table in wanted {
+                let found = tables.iter_mut().find(|t| t.table.oid == table.oid);
+                let last = found.as_ref().and_then(|t| t.progress.numbered());
                 let pending = TableProgress {
                     table: table.clone(),
-                    progress: Progress::Pending,
+                    progress: Progress::Pending { last },
                 };
-                match tables.iter_mut().find(|t| t.table.oid == table.oid) {
+                match found {
                     Some(found) => *found = pending,
                     None => tables.push(pending),
                 }
@@ -239,6 +271,19 @@ pub fn advance(tables: &mut Vec<TableProgress>, advance: &Advance) -> Result<(),
                 from: at,
                 next_index: *next_index,
             };
+        }
+        Advance::Withdrawn { tables: gone } => {
+            for table in gone {
+                let found = of(tables, table.oid)?;
+                if matches!(found.progress, Progress::Done { .. }) {
+                    return Err(Error::fatal(format!(
+                        "the snapshot of {table} is withdrawn, but it is recorded as done"
+                    )));
+                }
+                found.progress = Progress::Withdrawn {
+                    last: found.progress.numbered(),
+                };
+            }
         }
     }
     Ok(())
@@ -362,7 +407,7 @@ mod tests {
             tables: vec![table(1), table(2)],
         };
         advance(&mut tables, &requested).unwrap();
-        assert!(tables.iter().all(|t| t.progress == Progress::Pending));
+        assert!(tables.iter().all(|t| t.progress == Progress::PENDING));
         let begun = |at| Advance::Begun {
             table: table(1),
             at,
@@ -389,9 +434,9 @@ mod tests {
             next_index: SNAPSHOT_INDEX + 10,
         };
         assert_eq!(tables[0].progress, done);
-        assert_eq!(tables[1].progress, Progress::Pending);
+        assert_eq!(tables[1].progress, Progress::PENDING);
         // What does not follow from the record.
-        for wrong in [chunk, finished, begun(0x900)] {
+        for wrong in [chunk, finished.clone(), begun(0x900)] {
             assert!(!advance(&mut tables, &wrong).unwrap_err().is_transient());
         }
         let unknown = Advance::Finished {
@@ -399,10 +444,26 @@ mod tests {
             next_index: 0,
         };
         assert!(advance(&mut tables, &unknown).is_err());
-        // Asked for again: the table is read again.
-        advance(&mut tables, &requested).unwrap();
-        assert!(tables.iter().all(|t| t.progress == Progress::Pending));
+        // Asked for again: the table is read again, and the numbers of its last snapshot
+        // are not forgotten, also when it is asked for once more.
+        for _ in 0..2 {
+            advance(&mut tables, &requested).unwrap();
+            let last = Some((0x700, SNAPSHOT_INDEX + 10));
+            assert_eq!(tables[0].progress, Progress::Pending { last });
+            assert_eq!(tables[1].progress, Progress::PENDING);
+        }
         assert_eq!(tables.len(), 2);
+        // A table that is gone: its request is withdrawn, a snapshot that is done is not.
+        let gone = |oid| Advance::Withdrawn {
+            tables: vec![table(oid)],
+        };
+        advance(&mut tables, &gone(1)).unwrap();
+        let last = Some((0x700, SNAPSHOT_INDEX + 10));
+        assert_eq!(tables[0].progress, Progress::Withdrawn { last });
+        advance(&mut tables, &begun(0x900)).unwrap();
+        advance(&mut tables, &finished).unwrap();
+        assert!(advance(&mut tables, &gone(1)).is_err());
+        assert!(advance(&mut tables, &gone(9)).is_err());
     }
 
     #[test]

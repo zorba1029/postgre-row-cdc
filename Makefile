@@ -60,9 +60,10 @@ faults: build
 
 # The initial snapshot (notes/v0.7-spec.md, conditions 3, 5, 9, 12): a first start without a
 # slot reads the tables (every replica identity, every type), then the stream; the seeded
-# workload before, during and after the snapshot; what the first start writes to the source.
-# Throw-away containers on ports 55451 and 55452, about 5 minutes. ONLY="rows load" runs some
-# (rows never ddl load i7).
+# workload before, during and after the snapshot; what the first start writes to the source;
+# the first start ended at seven points; tables asked for again with `cdc snapshot`
+# (condition 11). Throw-away containers on ports 55451 and 55452, about 7 minutes.
+# ONLY="rows load" runs some (rows never ddl wait load i7 crash again).
 snapshot: build
 	sh scripts/snapshot.sh
 

@@ -132,7 +132,10 @@ fn judge(markers: &[Marker], record: Option<&Record>) -> Vec<Fault> {
     };
     let mut mismatch = |what: String| faults.push(Fault::Mismatch(what));
     match (record.state.as_str(), record.at, record.next_index) {
-        ("pending", None, None) => {}
+        // Asked for, perhaps again: the numbers of the snapshot it had are kept.
+        ("pending", None, None) | ("pending", Some(_), Some(_)) => {}
+        // Asked for and given up, with whatever was read by then.
+        ("withdrawn", None, None) | ("withdrawn", Some(_), Some(_)) => {}
         ("copying", Some(at), Some(next)) => match open {
             Some(begin) if begin.lsn == at - 1 => {
                 if next <= begin.index {
@@ -336,7 +339,11 @@ pub fn run(sink: &mut Client) -> Result<Outcome> {
              FROM public.row_events r
              JOIN public.row_snapshots t ON t.relation_oid = r.relation_oid AND t.state = 'done'
              LEFT JOIN names n ON n.relation_oid = r.relation_oid
+             -- What the sink held when the snapshot was asked for stays; from there to
+             -- the snapshot the changes are in its rows. A sink from before tables could
+             -- be asked for again has no requested_lsn.
              WHERE r.event->>'op' NOT IN {SNAPSHOT_OPS} AND r.commit_lsn < t.snapshot_lsn
+               AND r.commit_lsn >= coalesce(t.requested_lsn, '0/0')
              ORDER BY r.relation_oid, r.commit_lsn, r.event_index LIMIT $1"
         ),
         &mut outcome,

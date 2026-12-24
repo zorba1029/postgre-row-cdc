@@ -24,7 +24,7 @@ fn main() -> Result<()> {
         let tables = snapshot.tables().await?;
         let wanted = tables.into_iter().map(|table| TableProgress {
             table,
-            progress: Progress::Pending,
+            progress: Progress::PENDING,
         });
         snapshot.start(wanted.collect()).await?;
         let begun = Instant::now();

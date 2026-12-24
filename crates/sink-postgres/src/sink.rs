@@ -142,7 +142,10 @@ async fn snapshots(db: &Client) -> Result<Vec<TableProgress>> {
             .transpose()
             .context("next_index")?;
         let progress = match (state, at, next_index) {
-            ("pending", None, None) => Progress::Pending,
+            ("pending", None, None) => Progress::PENDING,
+            ("pending", Some(at), Some(next_index)) => Progress::Pending {
+                last: Some((at, next_index)),
+            },
             ("copying", Some(at), Some(next_index)) => Progress::Copying {
                 at,
                 chunks: chunks_from(&row.get::<_, Value>(5))
@@ -150,6 +153,10 @@ async fn snapshots(db: &Client) -> Result<Vec<TableProgress>> {
                 next_index,
             },
             ("done", Some(from), Some(next_index)) => Progress::Done { from, next_index },
+            ("withdrawn", None, None) => Progress::Withdrawn { last: None },
+            ("withdrawn", Some(at), Some(next_index)) => Progress::Withdrawn {
+                last: Some((at, next_index)),
+            },
             _ => bail!("the record of the snapshot of {table} cannot be read (state {state})"),
         };
         tables.push(TableProgress { table, progress });
@@ -279,14 +286,18 @@ impl PgSink {
             .await?;
         let record = db
             .prepare(
+                // A table becomes pending when a snapshot of it is asked for, and at no
+                // other time: the position the sink has then is recorded with it.
                 "INSERT INTO public.row_snapshots
- (relation_oid,schema_name,table_name,state,snapshot_lsn,chunks,next_index)
- SELECT o, s, t, st, l::pg_lsn, c, n
+ (relation_oid,schema_name,table_name,state,snapshot_lsn,chunks,next_index,requested_lsn)
+ SELECT o, s, t, st, l::pg_lsn, c, n, CASE WHEN st = 'pending' THEN
+   (SELECT end_lsn FROM public.row_checkpoint WHERE slot_name=$8) END
  FROM unnest($1::oid[],$2::text[],$3::text[],$4::text[],$5::text[],$6::jsonb[],$7::int8[])
       AS u(o,s,t,st,l,c,n)
  ON CONFLICT (relation_oid) DO UPDATE SET schema_name=excluded.schema_name,
   table_name=excluded.table_name, state=excluded.state, snapshot_lsn=excluded.snapshot_lsn,
-  chunks=excluded.chunks, next_index=excluded.next_index",
+  chunks=excluded.chunks, next_index=excluded.next_index,
+  requested_lsn=coalesce(excluded.requested_lsn, row_snapshots.requested_lsn)",
             )
             .await
             .context("the sink has no record of snapshots; `cdc setup sink` creates it")?;
@@ -619,24 +630,20 @@ impl PgSink {
         }
         if !changed.is_empty() {
             let state = |p: &Progress| match p {
-                Progress::Pending => "pending",
+                Progress::Pending { .. } => "pending",
                 Progress::Copying { .. } => "copying",
                 Progress::Done { .. } => "done",
+                Progress::Withdrawn { .. } => "withdrawn",
             };
-            let at = |p: &Progress| match p {
-                Progress::Pending => None,
-                Progress::Copying { at, .. } | Progress::Done { from: at, .. } => Some(lsn(*at)),
-            };
+            let at = |p: &Progress| p.numbered().map(|(at, _)| lsn(at));
             let chunks = |p: &Progress| match p {
                 Progress::Copying { chunks, .. } => chunks_json(chunks),
                 _ => Value::from(Vec::<Value>::new()),
             };
             let next = |p: &Progress| -> Result<Option<i64>> {
-                Ok(match p {
-                    Progress::Pending => None,
-                    Progress::Copying { next_index, .. } | Progress::Done { next_index, .. } => {
-                        Some(i64::try_from(*next_index)?)
-                    }
+                Ok(match p.numbered() {
+                    None => None,
+                    Some((_, next_index)) => Some(i64::try_from(next_index)?),
                 })
             };
             let columns = (
@@ -668,7 +675,7 @@ impl PgSink {
                     &self.record,
                     &[
                         &columns.0, &columns.1, &columns.2, &columns.3, &columns.4, &columns.5,
-                        &columns.6,
+                        &columns.6, &SLOT,
                     ],
                 )
                 .await

@@ -136,7 +136,7 @@ fn start_check(state: &StartState) -> Result<Start> {
     let (checkpoint, durable) = (*checkpoint, lsn(*checkpoint));
     // Nothing in the sink says that a stream was ever read into it: no position, and no
     // table that is past the request for a snapshot.
-    let unused = checkpoint == 0 && snapshots.iter().all(|t| t.progress == Progress::Pending);
+    let unused = checkpoint == 0 && snapshots.iter().all(|t| t.progress == Progress::PENDING);
     // A sink that was in use had a slot: that one is gone, and the changes it held back
     // with it.
     ensure!(state.slot.is_some() || unused, missing());
@@ -200,9 +200,11 @@ fn start_check(state: &StartState) -> Result<Start> {
         match table.progress {
             Progress::Done { from: at, .. } => drop(from.insert(table.table.oid, at)),
             // The stream waits until every table that was asked for is read.
-            Progress::Pending | Progress::Copying { .. } => {
+            Progress::Pending { .. } | Progress::Copying { .. } => {
                 return Ok(Start::Prepare(snapshot::Task::default()))
             }
+            // As a table without a record.
+            Progress::Withdrawn { .. } => {}
         }
     }
     Ok(Start::Stream {
@@ -605,11 +607,11 @@ mod tests {
         new.slot = None;
         assert_eq!(start_check(&new).unwrap(), create);
         // A run asked for the tables and ended before the slot existed.
-        let mut asked = with(state(None), 0, &[(1, Progress::Pending)]);
+        let mut asked = with(state(None), 0, &[(1, Progress::PENDING)]);
         asked.slot = None;
         assert_eq!(start_check(&asked).unwrap(), create);
         // A run created the slot and ended before the sink had its position.
-        let created = with(state(Some(0x300)), 0, &[(1, Progress::Pending)]);
+        let created = with(state(Some(0x300)), 0, &[(1, Progress::PENDING)]);
         let record = Start::Prepare(snapshot::Task {
             create_slot: false,
             record: Some(0x300),
@@ -636,7 +638,7 @@ mod tests {
     #[test]
     fn snapshots_come_before_the_stream() {
         let prepare = Start::Prepare(snapshot::Task::default());
-        let tables = [(1, done(0x180)), (2, Progress::Pending)];
+        let tables = [(1, done(0x180)), (2, Progress::PENDING)];
         assert_eq!(
             start_check(&with(state(Some(0x200)), 0x200, &tables)).unwrap(),
             prepare
@@ -652,7 +654,7 @@ mod tests {
         let from = HashMap::from([(1, 0x180), (2, 0x400)]);
         assert_eq!(found, Start::Stream { start: 0x200, from });
         // The other checks still come first.
-        let ahead = with(state(Some(0x900)), 0x200, &[(2, Progress::Pending)]);
+        let ahead = with(state(Some(0x900)), 0x200, &[(2, Progress::PENDING)]);
         assert!(refused(ahead).contains("ahead of the sink checkpoint"));
     }
 

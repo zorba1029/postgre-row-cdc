@@ -11,7 +11,7 @@ use cdc_core::{
     RowEvent, Sink, Snapshot, TableId, TableProgress, Tuple, SLOT, SNAPSHOT_INDEX,
 };
 use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 /// How long the snapshot source may take for one piece, a chunk at most. Reading waits
 /// while the sink is slow, but that time is not spent here.
@@ -59,10 +59,8 @@ impl<K: Sink> Writer<K> {
         // snapshot at the same position: a number is never used for two events.
         let mut serial: HashMap<Lsn, u64> = HashMap::new();
         for table in &tables {
-            let (at, next) = match table.progress {
-                Progress::Pending => continue,
-                Progress::Copying { at, next_index, .. } => (at, next_index),
-                Progress::Done { from, next_index } => (from, next_index),
+            let Some((at, next)) = table.progress.numbered() else {
+                continue;
             };
             let known = serial.entry(at).or_insert(SNAPSHOT_INDEX);
             *known = (*known).max(next);
@@ -109,7 +107,12 @@ impl<K: Sink> Writer<K> {
     }
 
     fn unfinished(&self) -> Vec<TableProgress> {
-        let unfinished = |t: &&TableProgress| !matches!(t.progress, Progress::Done { .. });
+        let unfinished = |t: &&TableProgress| {
+            matches!(
+                t.progress,
+                Progress::Pending { .. } | Progress::Copying { .. }
+            )
+        };
         self.tables.iter().filter(unfinished).cloned().collect()
     }
 
@@ -127,7 +130,7 @@ impl<K: Sink> Writer<K> {
                     .with_context(|| format!("the snapshot of {table} was not asked for"))?;
                 match (&recorded.progress, resumed) {
                     (Progress::Copying { at: was, .. }, true) if *was == at => {}
-                    (Progress::Pending | Progress::Copying { .. }, false) => {
+                    (Progress::Pending { .. } | Progress::Copying { .. }, false) => {
                         self.write(&relation, at, Op::SnapshotBegin, None).await?;
                         let next_index = self.next_index(at);
                         let begun = Advance::Begun {
@@ -247,7 +250,7 @@ pub(crate) async fn run<P: Snapshot, K: Sink>(
         let untouched = me
             .tables
             .iter()
-            .all(|table| matches!(table.progress, Progress::Pending));
+            .all(|table| matches!(table.progress, Progress::Pending { .. }));
         if settings.snapshot == SnapshotMode::Initial && untouched {
             let late: Vec<_> = published(&mut snapshot)
                 .await?
@@ -265,7 +268,26 @@ pub(crate) async fn run<P: Snapshot, K: Sink>(
         bounded("commit", me.sink.commit(at)).await?;
     }
 
-    let todo = me.unfinished();
+    // A table that was dropped or taken out of the publication after its snapshot was asked
+    // for can never be read. The others must not wait for it.
+    let mut todo = me.unfinished();
+    if !todo.is_empty() {
+        let published = published(&mut snapshot).await?;
+        let gone = |t: &&TableProgress| !published.iter().any(|p| p.oid == t.table.oid);
+        let gone: Vec<TableId> = todo.iter().filter(gone).map(|t| t.table.clone()).collect();
+        if !gone.is_empty() {
+            for table in &gone {
+                warn!(
+                    %table,
+                    relation = table.oid,
+                    "a snapshot was asked for a table that the publication does not have any \
+                     more: the request is withdrawn"
+                );
+            }
+            me.save(Advance::Withdrawn { tables: gone }).await?;
+            todo = me.unfinished();
+        }
+    }
     if !todo.is_empty() {
         info!(tables = todo.len(), "taking a snapshot");
         let started = within(limit, "starting the snapshot", snapshot.start(todo));

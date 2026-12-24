@@ -17,6 +17,12 @@
 #          before and after the last SNAPSHOT_END), the tables change, and it is started
 #          again: tables that were done are not read again, the others are read under a
 #          new snapshot (conditions 6, 7 and 10)
+#   again  `cdc snapshot TABLE...` (condition 11): after DDL that changed rows without
+#          events the tables are asked for again and the events give the rows again; only
+#          those tables are read; what changed before the request, between it and the
+#          snapshot, and after the snapshot; a table published later; a crash during it;
+#          --all; a table that is dropped while its request is open; what is refused; a
+#          sink that was set up before Step 6
 # `load` is run again, up to three times, when the source server itself could not decode the
 # WAL of the slot; each time is reported in a line that begins with NOTE.
 # Uses its own throw-away containers on ports 55451 (source) and 55452 (sink); the lab is
@@ -27,7 +33,7 @@
 #   SNAPSHOT_WAIT=300  seconds the snapshot of `load` may take
 set -eu
 C=pg-row-cdc-snapshot
-ONLY=${ONLY:-"rows never ddl wait load i7 crash"}
+ONLY=${ONLY:-"rows never ddl wait load i7 crash again"}
 LOAD_SEED=${LOAD_SEED:-1}
 LOAD_SESSIONS=${LOAD_SESSIONS:-4}
 LOAD_TRANSACTIONS=${LOAD_TRANSACTIONS:-200}
@@ -483,6 +489,232 @@ ccrash() {
   crash_once end-stored "after-sink:$total" "$total"
 }
 
+# The pipeline ended because another process opened the sink.
+ended() { # name seconds
+  for _ in $(seq 1 "$2"); do
+    alive || break
+    sleep 1
+  done
+  if alive; then return 1; fi
+  wait "$cp" 2>/dev/null || :
+  grep -q superseded "$logs/$1"
+}
+# ask NAME ARGS...: `cdc snapshot`; the tables it names, sorted, in one line.
+ask() {
+  out=$1
+  shift
+  "$bin/cdc" snapshot "$@" >"$logs/$out.out" 2>"$logs/$out" || return 1
+  asked=$(sort "$logs/$out.out" | tr '\n' ' ' | sed 's/ $//')
+}
+# refused NAME TEXT ARGS...: `cdc snapshot` fails and says why.
+refused() {
+  out=$1
+  text=$2
+  shift 2
+  if "$bin/cdc" snapshot "$@" >"$logs/$out.out" 2>"$logs/$out"; then fail "again: \`cdc snapshot $*\` was not refused"; fi
+  grep -q "$text" "$logs/$out" || fail "again: \`cdc snapshot $*\` was refused with: $(tail -n 1 "$logs/$out" | cut -c1-300)"
+}
+# The record of snapshots: tables, done, positions.
+recorded() { qs "SELECT count(*) || ' ' || count(*) FILTER (WHERE state = 'done') || ' ' || count(DISTINCT snapshot_lsn) FROM row_snapshots"; }
+# reads_but TABLES: the READ events of every other table, counted.
+reads_but() { qs "SELECT coalesce(string_agg(s.table_name || '=' || x.n, ',' ORDER BY s.table_name), '')
+  FROM row_snapshots s, LATERAL (SELECT count(*) n FROM row_events e WHERE e.relation_oid = s.relation_oid AND e.event->>'op' = 'READ') x
+  WHERE s.table_name <> ALL(string_to_array('$1', ','))"; }
+# of TABLE WHAT: events of one table.
+of() { qs "SELECT count(*) FROM row_events e WHERE e.relation_oid IN (SELECT relation_oid FROM row_schemas WHERE table_name = '$1') AND $2"; }
+
+# A sink that was set up before tables could be asked for again gets the new record.
+cold_sink() {
+  docker exec -i "$S" psql -Xq -v ON_ERROR_STOP=1 -U postgres -d postgres -c "CREATE DATABASE old_sink" || fail "again: no database for the old sink"
+  old() { docker exec -i "$S" psql -XAtq -v ON_ERROR_STOP=1 -U postgres -d old_sink "$@"; }
+  # The table as Step 5 created it, with a table in each state.
+  old -c "CREATE TABLE public.row_snapshots(
+     relation_oid oid PRIMARY KEY, schema_name text NOT NULL, table_name text NOT NULL,
+     state text NOT NULL CHECK (state IN ('pending', 'copying', 'done')),
+     snapshot_lsn pg_lsn, chunks jsonb NOT NULL DEFAULT '[]', next_index bigint,
+     CHECK ((state = 'pending') = (snapshot_lsn IS NULL)),
+     CHECK ((state = 'pending') = (next_index IS NULL)));
+   INSERT INTO public.row_snapshots VALUES (1, 'public', 'a', 'pending', NULL, '[]', NULL),
+     (2, 'public', 'b', 'copying', '0/10', '[[0,0]]', 4294967300), (3, 'public', 'c', 'done', '0/10', '[]', 4294967400)" ||
+    fail "again: the old record of snapshots was not created"
+  for _ in 1 2; do
+    old <sql/sink.sql >"$logs/old-sink" 2>&1 || fail "again: sql/sink.sql failed on a sink of Step 5: $(tail -n 2 "$logs/old-sink")"
+  done
+  checks=$(old -c "SELECT string_agg(conname, ',' ORDER BY conname) FROM pg_constraint WHERE conrelid = 'public.row_snapshots'::regclass AND contype = 'c'")
+  [ "$checks" = "row_snapshots_made,row_snapshots_numbered,row_snapshots_state" ] || fail "again: the checks of the old sink are now: $checks"
+  # What Step 6 writes, and what nobody may write.
+  old -c "UPDATE public.row_snapshots SET state = 'pending', requested_lsn = '0/20' WHERE relation_oid = 3;
+          UPDATE public.row_snapshots SET state = 'withdrawn' WHERE relation_oid = 1" ||
+    fail "again: the old sink does not take a table that is asked for again"
+  for bad in "state = 'gone'" "next_index = NULL" "state = 'done', snapshot_lsn = NULL, next_index = NULL"; do
+    if old -c "UPDATE public.row_snapshots SET $bad WHERE relation_oid = 2" >/dev/null 2>&1; then fail "again: the old sink takes a record with $bad"; fi
+  done
+  [ "$(old -c "SELECT count(*) FROM public.row_snapshots")" = 3 ] || fail "again: the old sink lost its record"
+  pass "again: sql/sink.sql, run twice on a sink as Step 5 created it, keeps the record of 3 tables and replaces its checks ($checks); a table asked for again and a withdrawn request are taken, three records that make no sense are not"
+}
+
+cagain() {
+  pair_start || fail "again: databases did not start"
+  unstarted again
+  cold_sink
+  fill
+  tables=7
+  # Before the first start there is nothing to ask for again.
+  refused no-start "no pipeline has started on this sink yet" public.orders
+  CDC_SNAPSHOT_CHUNK_BLOCKS=16 consumer_start again.1
+  caught_up 120 || fail "again: the first start did not reach the stream"
+  snapshot_done again $tables
+
+  # What is refused, while a pipeline runs: none of it may take the sink from it.
+  generation=$(qs "SELECT generation FROM row_checkpoint")
+  q "CREATE TABLE public.snap_private(id int PRIMARY KEY)"
+  refused no-table "cdc snapshot SCHEMA.TABLE"
+  refused no-flag "cdc snapshot SCHEMA.TABLE" --every
+  refused all-and "cdc snapshot SCHEMA.TABLE" --all public.orders
+  refused unknown "public.nope is not a table of the publication" public.nope
+  refused other-schema "other.orders is not a table of the publication" other.orders
+  refused unpublished "public.snap_private is not a table of the publication" public.orders snap_private
+  CDC_SINK_URL=kafka://127.0.0.1:9/lab refused kafka "a Kafka sink does not take snapshots yet" public.orders
+  sleep 1
+  alive || fail "again: the pipeline ended after requests that were refused"
+  [ "$(qs "SELECT generation FROM row_checkpoint")" = "$generation" ] || fail "again: a request that was refused opened the sink"
+  [ "$(recorded)" = "$tables $tables 1" ] || fail "again: a request that was refused changed the record: $(recorded)"
+  pass "again: refused, with the pipeline left running: before the first start, no table, an unknown flag, --all with a table, a table that does not exist, one of another schema, one that is not published, a Kafka sink"
+
+  # Condition 11. Two statements change rows without one event: the events no longer give
+  # the tables.
+  check reference reference start || fail "again: the reference slot was not created"
+  q "ALTER TABLE orders ADD COLUMN extra int DEFAULT 7; ALTER TABLE accounts RENAME COLUMN balance TO amount"
+  # Stored before the request: these stay.
+  q "UPDATE orders SET status = 'a' WHERE id IN (1, 3); UPDATE accounts SET amount = 1 WHERE code = 'a5'"
+  caught_up 60 || fail "again: the pipeline did not catch up after the DDL"
+  if check state-ddl state; then fail "again: the state is right after ADD COLUMN with a default and RENAME COLUMN: $(line state-ddl state)"; fi
+  broken=$(line state-ddl state)
+  others=$(reads_but orders,accounts)
+  ask ask1 public.orders accounts || fail "again: the request was refused: $(tail -n 1 "$logs/ask1" | cut -c1-300)"
+  [ "$asked" = "public.accounts public.orders" ] || fail "again: asked for orders and accounts, the command names: $asked"
+  at=$(qs "SELECT end_lsn FROM row_checkpoint")
+  record=$(qs "SELECT string_agg(table_name || ' ' || state || ' ' || (requested_lsn = '$at')::text, ',' ORDER BY table_name) FROM row_snapshots WHERE state <> 'done'")
+  [ "$record" = "accounts pending true,orders pending true" ] || fail "again: the record after the request is: $record"
+  # After the request and before the snapshot: in the rows of the snapshot only. The
+  # third table of the transaction was not asked for: its changes come from the stream.
+  q "BEGIN; UPDATE orders SET status = 'b' WHERE id IN (1, 4); DELETE FROM orders WHERE id = 3;
+     INSERT INTO orders(customer, total_cents) VALUES ('stopped', 1); DELETE FROM accounts WHERE code = 'a5';
+     UPDATE order_items SET sku = 'b' WHERE order_id = 1; COMMIT"
+  ended again.1 60 || fail "again: the pipeline that ran did not end as superseded"
+  CDC_SNAPSHOT_TEST_PAUSE_MS=3000 CDC_SNAPSHOT_CHUNK_BLOCKS=16 consumer_start again.2
+  said again.2 "waiting before the tables are locked" 60 || fail "again: the next start made no snapshot"
+  # After the snapshot was made: from the stream.
+  q "UPDATE orders SET status = 'c' WHERE id = 1; INSERT INTO accounts VALUES ('late', NULL, 5)"
+  caught_up 120 || fail "again: the next start did not reach the stream"
+  begun=$(grep -c "snapshot of a table begins" "$logs/again.2" || :)
+  [ "$begun" = 2 ] || fail "again: two tables were asked for, $begun were read"
+  if grep -q "another one is taken" "$logs/again.2"; then fail "again: the snapshot was taken more than once"; fi
+  [ "$(reads_but orders,accounts)" = "$others" ] || fail "again: a table that was not asked for was read: $others before, $(reads_but orders,accounts) after"
+  [ "$(recorded)" = "$tables $tables 2" ] || fail "again: the record (tables, done, positions) is: $(recorded)"
+  [ "$(q "SELECT string_agg(slot_name, ',' ORDER BY slot_name) FROM pg_replication_slots")" = "row_lab_slot,verifier_reference" ] ||
+    fail "again: the slots are: $(q "SELECT string_agg(slot_name, ',') FROM pg_replication_slots")"
+  check state state || fail "again: the state differs after the tables were read again"
+  check events events --wait 60 || fail "again: the events differ from the reference: $(line events events)"
+  left=$(line events events | sed -n 's/.* before_snapshot=\([0-9]*\).*/\1/p')
+  [ "$left" = 5 ] || fail "again: 5 changes were made between the request and the snapshot, the comparison counts $left"
+  check snapshot snapshot || fail "again: the snapshot is not in order: $(line snapshot snapshot)"
+  check schemas schemas || fail "again: the record of the schemas is not right"
+  order=$(qs "SELECT string_agg(event->>'op' || coalesce(':' || (event->'after'->>'status'), ''), ' ' ORDER BY commit_lsn, event_index) FROM row_events
+    WHERE relation_oid = (SELECT DISTINCT relation_oid FROM row_schemas WHERE table_name = 'orders')
+      AND coalesce(event->'after'->>'id', event->'before'->>'id') = '1'")
+  [ "$order" = "READ:created UPDATE:a READ:b UPDATE:c" ] || fail "again: the events of one row are: $order"
+  [ "$(of order_items "e.xid IS NOT NULL")" = 3 ] || fail "again: the changes of a table that was not asked for: $(of order_items "e.xid IS NOT NULL") of 3 in the stream"
+  [ "$(restarts again.2)" = 0 ] || fail "again: the pipeline restarted"
+  pass "again: after ADD COLUMN with a default and RENAME COLUMN the events did not give the rows ($broken)"
+  pass "again: \`cdc snapshot public.orders accounts\` ended the pipeline as superseded; the next start read 2 of $tables tables; $(line state state)"
+  pass "again: one row's events ($order): the change before the request is kept, the one between request and snapshot is in the rows only, the one after the snapshot came from the stream; $(line events events)"
+  pass "again: $(line snapshot snapshot)"
+
+  # A table that is published later: its changes are delivered, its rows are not, and
+  # the pipeline says so once.
+  q "CREATE TABLE public.snap_late(id int PRIMARY KEY, v int);
+     INSERT INTO public.snap_late SELECT g, g FROM generate_series(1, 100) g;
+     ALTER PUBLICATION row_lab_pub ADD TABLE public.snap_late;
+     GRANT SELECT ON public.snap_late TO cdc_replicator, cdc_verifier"
+  q "INSERT INTO snap_late VALUES (101, 1)"
+  q "INSERT INTO snap_late VALUES (102, 1)"
+  caught_up 60 || fail "again: the pipeline did not catch up with the new table"
+  warned=$(grep -c "no snapshot is recorded for this table" "$logs/again.2" || :)
+  [ "$warned" = 1 ] || fail "again: the pipeline said $warned times that a table has no snapshot"
+  if check state-late state; then fail "again: the state is right although the rows of a table published later were never read"; fi
+  ask ask2 public.snap_late || fail "again: the request for the new table was refused: $(tail -n 1 "$logs/ask2" | cut -c1-300)"
+  q "INSERT INTO snap_late VALUES (103, 1)"
+  ended again.2 60 || fail "again: the pipeline did not end as superseded (new table)"
+  CDC_SNAPSHOT_CHUNK_BLOCKS=16 consumer_start again.3
+  caught_up 120 || fail "again: the start after the request for the new table did not reach the stream"
+  tables=8
+  [ "$(of snap_late "e.event->>'op' = 'READ'") $(of snap_late "e.xid IS NOT NULL")" = "103 2" ] ||
+    fail "again: the new table has (READ, stream): $(of snap_late "e.event->>'op' = 'READ'") $(of snap_late "e.xid IS NOT NULL")"
+  [ "$(recorded)" = "$tables $tables 3" ] || fail "again: the record (tables, done, positions) is: $(recorded)"
+  check state-late2 state || fail "again: the state differs after the new table was read"
+  check snapshot-late snapshot || fail "again: the snapshot is not in order (new table)"
+  pass "again: a table published later: 2 changes delivered and one warning, the state wrong; after \`cdc snapshot public.snap_late\` 103 rows read; $(line state-late2 state)"
+
+  # The pipeline ends while a table is read again, and the table changes meanwhile.
+  ask ask3 orders || fail "again: the request before the crash was refused"
+  q "UPDATE orders SET status = 'e' WHERE id = 1"
+  ended again.3 60 || fail "again: the pipeline did not end as superseded (crash)"
+  rc=0
+  CDC_SNAPSHOT_CHUNK_BLOCKS=16 "$bin/cdc" --crash-at after-sink:2 >"$logs/again.crash" 2>&1 || rc=$?
+  [ "$rc" = 86 ] || fail "again: the pipeline did not end at after-sink:2 (exit code $rc)"
+  record=$(qs "SELECT string_agg(table_name || ' ' || state, ',') FROM row_snapshots WHERE state <> 'done'")
+  [ "$record" = "orders copying" ] || fail "again: the record after the crash is: $record"
+  q "DELETE FROM orders WHERE id = 4; UPDATE orders SET status = 'f' WHERE id = 1"
+  CDC_SNAPSHOT_CHUNK_BLOCKS=16 consumer_start again.4
+  caught_up 120 || fail "again: the start after the crash did not reach the stream"
+  [ "$(grep -c "snapshot of a table begins" "$logs/again.4" || :)" = 1 ] || fail "again: the start after the crash did not read one table"
+  [ "$(of orders "e.event->>'op' = 'SNAPSHOT_BEGIN'") $(of orders "e.event->>'op' = 'SNAPSHOT_END'")" = "4 3" ] ||
+    fail "again: the markers of orders (begin, end): $(of orders "e.event->>'op' = 'SNAPSHOT_BEGIN'") $(of orders "e.event->>'op' = 'SNAPSHOT_END'")"
+  check state-crash state || fail "again: the state differs after the crash"
+  check snapshot-crash snapshot || fail "again: the snapshot is not in order after the crash"
+  pass "again: the pipeline ended after the first chunk of a table that was asked for again; the next start read it from its beginning (4 SNAPSHOT_BEGIN, 3 SNAPSHOT_END in all); $(line state-crash state)"
+
+  # Every table.
+  ask ask4 --all || fail "again: the request for all tables was refused"
+  [ "$(wc -l <"$logs/ask4.out" | tr -d ' ')" = $tables ] || fail "again: --all names: $asked"
+  q "INSERT INTO snap_empty VALUES (50, 'all')"
+  ended again.4 60 || fail "again: the pipeline did not end as superseded (--all)"
+  CDC_SNAPSHOT_CHUNK_BLOCKS=16 consumer_start again.5
+  caught_up 180 || fail "again: the start after --all did not reach the stream"
+  [ "$(grep -c "snapshot of a table begins" "$logs/again.5" || :)" = $tables ] || fail "again: --all did not read $tables tables"
+  [ "$(qs "SELECT count(*) || ' ' || count(*) FILTER (WHERE state = 'done') || ' ' || count(DISTINCT snapshot_lsn) FROM row_snapshots")" = "$tables $tables 1" ] ||
+    fail "again: the record after --all is: $(recorded)"
+  check state-all state || fail "again: the state differs after --all"
+  check snapshot-all snapshot || fail "again: the snapshot is not in order after --all"
+  pass "again: \`cdc snapshot --all\` named $tables tables and the next start read them; $(line state-all state)"
+
+  # A table that is dropped while its request is open can never be read: the request is
+  # withdrawn and the pipeline goes on.
+  ask ask5 snap_late orders || fail "again: the request before the DROP TABLE was refused"
+  q "DROP TABLE public.snap_late; INSERT INTO snap_empty VALUES (51, 'drop')"
+  ended again.5 60 || fail "again: the pipeline did not end as superseded (drop)"
+  consumer_start again.6
+  said again.6 "the request is withdrawn" 60 || fail "again: the request for the dropped table was not withdrawn"
+  caught_up 120 || fail "again: the pipeline did not go on after the table was dropped"
+  record=$(qs "SELECT string_agg(table_name || ' ' || state, ',') FROM row_snapshots WHERE state <> 'done'")
+  [ "$record" = "snap_late withdrawn" ] || fail "again: the record after the DROP TABLE is: $record"
+  [ "$(grep -c "snapshot of a table begins" "$logs/again.6" || :)" = 1 ] || fail "again: the table asked for with the dropped one was not read"
+  q "UPDATE orders SET status = 'g' WHERE id = 1; INSERT INTO snap_empty VALUES (52, 'after')"
+  caught_up 60 || fail "again: the pipeline did not catch up after the withdrawal"
+  [ "$(restarts again.6)" = 0 ] || fail "again: the pipeline restarted"
+  check state-drop state || fail "again: the state differs after the table was dropped"
+  check snapshot-drop snapshot || fail "again: the snapshot is not in order after the table was dropped"
+  check schemas-drop schemas || fail "again: the record of the schemas is not right at the end"
+  # A second start asks nobody and reads nothing.
+  consumer_stop again
+  reads=$(ops READ)
+  "$bin/cdc" --once >"$logs/again.7" 2>&1 || fail "again: the last start failed"
+  [ "$(ops READ)" = "$reads" ] || fail "again: a start without a request read rows"
+  pass "again: a table dropped while its request was open: the request is withdrawn with a warning, the other table of the request is read and the pipeline goes on; $(line state-drop state)"
+  pass "again: $(line snapshot-drop snapshot)"
+}
+
 ci7() { # condition 9: the first start writes nothing to the source but its slot
   # Nothing but the checkpointer writes WAL on its own, and it is not due during the run.
   pair_start -c autovacuum=off -c checkpoint_timeout=30min || fail "i7: databases did not start"
@@ -520,7 +752,7 @@ ci7() { # condition 9: the first start writes nothing to the source but its slot
   pass "i7: tables and catalog of the source are the same before and after the first start; no transaction ID was used; $wal bytes of WAL (two slots created); $(ops READ) rows read; no session left"
 }
 
-for c in rows never ddl wait i7 crash; do
+for c in rows never ddl wait i7 crash again; do
   if wants $c; then c$c; fi
 done
 # `load` again, with a fresh source, when the source server itself ended.

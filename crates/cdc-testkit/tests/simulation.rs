@@ -3,10 +3,11 @@
 //! against the invariants; a failing seed repeats the same run.
 //!
 //! `make sim SEEDS=5000 START=1` runs many seeds; `SIM_SEED=n` runs one and prints its record.
+use cdc_core::{Lsn, RowEvent};
 use cdc_engine::{supervisor, Settings, SnapshotMode};
 use cdc_testkit::{
-    check, Disaster, FakeConnector, Faults, Plan, Record, Rng, Script, Shape, SinkMode, Violation,
-    World,
+    check, Disaster, FakeConnector, Faults, Mark, Plan, Record, Rng, Script, Shape, SinkMode,
+    Violation, World,
 };
 use std::time::Duration;
 use tokio::runtime::Builder;
@@ -170,6 +171,27 @@ fn scenario(seed: u64, script: &Script) -> Scenario {
         }
         early.append(&mut lives);
         lives = early;
+    }
+    // `cdc snapshot` while the sink is in use: a sequence of its own again. It opens the
+    // sink as another pipeline does, and asks for a snapshot of some tables.
+    let mut rng = Rng::new(seed ^ 0x9E37_79B9_7F4A_7C15);
+    if mode.atomic() && disaster.is_none() {
+        let tables = script.relations.len().min(60) as u32;
+        let some = |rng: &mut Rng| rng.between(1, (1u64 << tables) - 1);
+        for plan in lives.iter_mut().filter(|plan| plan.rival_at.is_some()) {
+            if rng.one_in(2) {
+                plan.rival_requests = some(&mut rng);
+            }
+        }
+        for _ in 0..rng.below(3) {
+            let at = lives.len() - rng.below(lives.len() as u64 + 1) as usize;
+            let asked = Plan {
+                rival_at: Some(rng.between(1, calls)),
+                rival_requests: some(&mut rng),
+                ..Plan::default()
+            };
+            lives.insert(at, asked);
+        }
     }
     Scenario {
         mode,
@@ -439,6 +461,67 @@ fn a_sink_that_does_not_compare_its_position_is_caught() {
         caught >= 3,
         "an event was stored twice in only {caught} of 300 seeds"
     );
+}
+
+/// `cdc snapshot` in the seeds: without this test they could all pass with no table ever
+/// asked for again.
+#[test]
+fn snapshots_are_asked_for_again() {
+    let (mut asked, mut twice, mut kept, mut cut, mut same, mut during) = (0, 0, 0, 0, 0, 0);
+    let mut withdrawn = 0;
+    for seed in 1..=400 {
+        let world = simulate(seed).unwrap_or_else(|e| panic!("{e}"));
+        let state = world.state();
+        let requests = |r: &&Record| matches!(r, Record::SnapshotRequested { .. });
+        let requests = state.record.iter().filter(requests).count();
+        if requests == 0 {
+            continue;
+        }
+        asked += 1;
+        twice += usize::from(requests > 1);
+        let events = state.script.events();
+        let (mut before, mut between, mut again, mut open) = (false, false, false, false);
+        let mut gone = false;
+        for (oid, marks) in &state.marks {
+            let of_table = || events.iter().filter(|e| e.relation.oid == *oid);
+            for pair in marks.windows(2) {
+                match (pair[0], pair[1]) {
+                    // A table that had a snapshot or a stream, asked for and read again:
+                    (Mark::Requested(at), Mark::Done(from)) if at > 0 => {
+                        // changes of it the sink held already, and changes that are in
+                        // the rows of the new snapshot only.
+                        let held = |e: &&RowEvent| (state.slot_origin..at).contains(&e.position);
+                        before |= of_table().any(|e| held(&e));
+                        between |= of_table().any(|e| (at..from).contains(&e.position));
+                    }
+                    // Asked for while it was asked for or being read.
+                    (Mark::Requested(_), Mark::Requested(at)) => open |= at > 0,
+                    _ => {}
+                }
+            }
+            // The new snapshot at the position of the one before.
+            let done = |m: &Mark| match m {
+                Mark::Done(from) => Some(*from),
+                Mark::Requested(_) | Mark::Withdrawn => None,
+            };
+            let done: Vec<Lsn> = marks.iter().filter_map(done).collect();
+            again |= done.windows(2).any(|pair| pair[0] == pair[1]);
+            gone |= marks.contains(&Mark::Withdrawn);
+        }
+        withdrawn += usize::from(gone);
+        kept += usize::from(before);
+        cut += usize::from(between);
+        same += usize::from(again);
+        during += usize::from(open);
+    }
+    println!(
+        "asked for again: in {asked} of 400 seeds, more than once in {twice}; changes the sink \
+         held already in {kept}, changes only in the new rows in {cut}; a snapshot at the \
+         position of the one before in {same}; asked for while not done in {during}; \
+         withdrawn for a table the publication does not have in {withdrawn}"
+    );
+    assert!(asked >= 60 && twice >= 15 && kept >= 30 && cut >= 30);
+    assert!(same >= 3 && during >= 5);
 }
 
 /// What the seeds do to the part before the stream. Without this test they could all pass

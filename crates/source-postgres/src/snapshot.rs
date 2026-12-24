@@ -29,7 +29,7 @@ use crate::{
     streaming::{self, replication_config, PUBLICATION, SESSION_OPTIONS},
     types::{self, Kind},
 };
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use cdc_core::{
     lsn, parse_lsn, Column, Error, Lsn, NoProbe, Piece, Point, Probe, Relation, Snapshot, TableId,
     TableProgress, Tuple, Value, SLOT,
@@ -118,6 +118,23 @@ SELECT c.oid,
                  FROM pg_index i WHERE i.indrelid = c.oid AND (i.indisprimary OR i.indisreplident)), '')
 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE c.oid = ANY ($1)";
+
+/// A table whose snapshot is asked for was dropped a moment ago. Trying again helps: the
+/// pipeline then learns that the publication does not have it.
+#[derive(Debug)]
+struct Gone(String);
+
+impl std::fmt::Display for Gone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the table {}, for which a snapshot is asked, does not exist on the source any more",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for Gone {}
 
 /// Tables were changed each time a snapshot was made. Trying again later can help.
 #[derive(Debug)]
@@ -343,13 +360,10 @@ impl PgSnapshot {
                         &[&table.table.oid],
                     )
                     .await?;
+                // The pipeline asked which tables the publication has just before; the next
+                // start finds this one gone and withdraws its request.
                 let Some(row) = row else {
-                    bail!(
-                        "the table {} (oid {}), for which a snapshot is recorded, does not \
-                         exist on the source any more",
-                        table.table,
-                        table.table.oid
-                    );
+                    return Err(Gone(format!("{} (oid {})", table.table, table.table.oid)).into());
                 };
                 names.push(row.get::<_, String>(0));
             }
@@ -869,10 +883,12 @@ impl Snapshot for PgSnapshot {
 
     async fn start(&mut self, tables: Vec<TableProgress>) -> Result<(), Error> {
         let begun = self.begin(tables).await.context("taking the snapshot");
-        begun.map_err(|e| match e.chain().any(|cause| cause.is::<Changed>()) {
-            true => Error::transient(e),
-            false => classify(e),
-        })
+        begun.map_err(
+            |e| match e.chain().any(|c| c.is::<Changed>() || c.is::<Gone>()) {
+                true => Error::transient(e),
+                false => classify(e),
+            },
+        )
     }
 
     async fn next(&mut self) -> Result<Option<Piece>, Error> {

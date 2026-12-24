@@ -20,4 +20,4 @@ pub use script::{Row, Script, Shape, Step, Transaction};
 pub use sink::MemorySink;
 pub use snapshot::FakeSnapshot;
 pub use source::FakeSource;
-pub use world::{Disaster, Faults, Plan, Record, Schema, SinkMode, World};
+pub use world::{Disaster, Faults, Mark, Plan, Record, Schema, SinkMode, World};

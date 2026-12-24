@@ -92,8 +92,8 @@ impl Snapshot for FakeSnapshot {
         let serves = |at: Lsn| {
             tables.iter().all(|t| match &t.progress {
                 Progress::Copying { at: copied, .. } => *copied == at,
-                Progress::Pending => true,
-                Progress::Done { .. } => false,
+                Progress::Pending { .. } => true,
+                Progress::Done { .. } | Progress::Withdrawn { .. } => false,
             })
         };
         let mut state = self.world.state();

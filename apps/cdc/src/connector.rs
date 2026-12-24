@@ -1,7 +1,10 @@
 //! Puts the PostgreSQL source and the PostgreSQL sink together. They are different
 //! databases: nothing is written to the source (notes/v0.4-spec.md).
 use anyhow::anyhow;
-use cdc_core::{Claim, Connector, Error, Lsn, Opened, Probe, StartState};
+use cdc_core::{
+    Advance, Claim, Connector, Error, Lsn, Opened, Probe, Sink, SinkState, Snapshot, StartState,
+    TableId,
+};
 use sink_postgres::PgSink;
 use source_postgres::{PgSnapshot, PgSource};
 use std::sync::Arc;
@@ -130,6 +133,74 @@ impl PgConnector {
         // The sink is opened even if what is opened after it fails.
         self.claim.opened();
         Ok(sink)
+    }
+}
+
+impl PgConnector {
+    /// `cdc snapshot`: asks for a snapshot of tables of a sink that is in use, and says
+    /// which. `wanted`: names as `schema.table` (`table`: in `public`); `None`: every table
+    /// of the publication. Opening the sink ends the pipeline that runs on it; the next one
+    /// that is started reads the tables before it goes on with the stream.
+    pub async fn request(&mut self, wanted: Option<&[String]>) -> anyhow::Result<Vec<TableId>> {
+        use anyhow::{bail, ensure, Context};
+        let state = self.inspect().await?;
+        let SinkState::Initialised {
+            source,
+            timeline,
+            checkpoint,
+            ..
+        } = &state.sink
+        else {
+            bail!("the sink is not initialised; a new sink is initialised by `cdc setup`");
+        };
+        ensure!(
+            *source == state.source && *timeline == state.timeline,
+            "the sink belongs to another source ({source:?}, timeline {timeline}) than the one \
+             that is asked for a snapshot ({:?}, timeline {})",
+            state.source,
+            state.timeline
+        );
+        // A first start decides for itself what it reads; a request that is there before it
+        // would make it read these tables only.
+        ensure!(
+            *checkpoint != 0 && state.slot.is_some(),
+            "no pipeline has started on this sink yet: its first start takes the snapshot \
+             (CDC_SNAPSHOT), and tables can be asked for again afterwards"
+        );
+        // The tables the publication has, refused as a start would refuse them.
+        let mut published = PgSnapshot::new(&self.source_url, self.chunk_blocks, 1);
+        let published = published.tables().await?;
+        let tables = match wanted {
+            None => published,
+            Some(names) => {
+                let mut tables: Vec<TableId> = vec![];
+                for name in names {
+                    let (schema, table) = name.split_once('.').unwrap_or(("public", name));
+                    let found = published
+                        .iter()
+                        .find(|t| t.schema == schema && t.name == table)
+                        .with_context(|| {
+                            format!(
+                                "{schema}.{table} is not a table of the publication \
+                                 {} (names are taken as the catalog has them)",
+                                source_postgres::streaming::PUBLICATION
+                            )
+                        })?;
+                    if !tables.contains(found) {
+                        tables.push(found.clone());
+                    }
+                }
+                tables
+            }
+        };
+        ensure!(!tables.is_empty(), "the publication has no table");
+        let mut sink = self.open_sink().await?;
+        let asked = Advance::Requested {
+            tables: tables.clone(),
+        };
+        sink.advance(asked).await?;
+        sink.close().await?;
+        Ok(tables)
     }
 }
 

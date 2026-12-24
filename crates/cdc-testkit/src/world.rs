@@ -219,6 +219,23 @@ pub enum Record {
     Advanced {
         events: usize,
     },
+    /// Someone asked for a snapshot of tables of a sink that was in use (`cdc snapshot`).
+    SnapshotRequested {
+        tables: usize,
+        checkpoint: Lsn,
+    },
+}
+
+/// What happened to the record of one table's snapshot, in the order it happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    /// A snapshot was asked for when the sink's position was this: the changes of the
+    /// table that committed at or after it are not delivered until a snapshot is done,
+    Requested(Lsn),
+    /// which was made at this position: from here on they are delivered again.
+    Done(Lsn),
+    /// The request was withdrawn: they are delivered as if it had not been made.
+    Withdrawn,
 }
 
 /// One version of a table's schema as the sink recorded it (notes/v0.5-spec.md 3.4).
@@ -285,6 +302,8 @@ pub struct State {
     pub schemas: Vec<Schema>,
     /// The record of snapshots the sink keeps.
     pub snapshots: Vec<TableProgress>,
+    /// The requests and the ends of each table's snapshots.
+    pub marks: HashMap<u32, Vec<Mark>>,
     keys: HashSet<(Lsn, u64)>,
     /// Position the sink recorded. Starts where the slot was when the sink was set up.
     pub checkpoint: Lsn,
@@ -353,6 +372,9 @@ pub struct Plan {
     pub disaster_at: Option<(u64, Disaster)>,
     /// At this call another pipeline opens the sink.
     pub rival_at: Option<u64>,
+    /// What opens the sink then is `cdc snapshot`: it asks for a snapshot of the tables
+    /// whose place among the script's relations is set in this mask. 0: of none.
+    pub rival_requests: u64,
 }
 
 impl State {
@@ -392,15 +414,44 @@ impl State {
     pub(crate) fn advanced(&mut self, advance: &Advance, events: usize) {
         // The pipeline checked that the change follows from the record it holds.
         cdc_core::advance(&mut self.snapshots, advance).expect("a change the record allows");
+        match advance {
+            Advance::Requested { tables } => {
+                for table in tables {
+                    let marks = self.marks.entry(table.oid).or_default();
+                    marks.push(Mark::Requested(self.checkpoint));
+                }
+            }
+            Advance::Finished { oid, .. } => {
+                let done = self.snapshots.iter().find(|t| t.table.oid == *oid);
+                if let Some(cdc_core::Progress::Done { from, .. }) = done.map(|t| &t.progress) {
+                    self.marks.entry(*oid).or_default().push(Mark::Done(*from));
+                }
+            }
+            Advance::Withdrawn { tables } => {
+                for table in tables {
+                    self.marks
+                        .entry(table.oid)
+                        .or_default()
+                        .push(Mark::Withdrawn);
+                }
+            }
+            Advance::Begun { .. } | Advance::Chunk { .. } => {}
+        }
         self.record.push(Record::Advanced { events });
     }
 
     /// A position for a new slot or snapshot: anywhere in the script at or after the last
     /// one, and now and then exactly where a transaction commits.
     fn make_at(&mut self) -> Lsn {
+        // A server makes it now: after everything it has sent, so after every change the
+        // sink holds.
+        let stored = self.store.iter().filter(|e| e.tx.is_some());
+        let stored = stored.map(|e| e.position).max();
         let transactions = &self.script.transactions;
         let count = transactions.len();
-        let first = transactions.partition_point(|t| t.commit_lsn < self.made_at);
+        let first = transactions.partition_point(|t| {
+            t.commit_lsn < self.made_at || stored.is_some_and(|last| t.commit_lsn <= last)
+        });
         let next = self.rng.between(first as u64, count as u64) as usize;
         let low = match next.checked_sub(1) {
             Some(before) => transactions[before].end_lsn,
@@ -530,6 +581,7 @@ impl State {
                 self.versions.clear();
                 self.schemas.clear();
                 self.snapshots.clear();
+                self.marks.clear();
                 self.keys.clear();
                 self.sink_home = None;
                 self.checkpoint = 0;
@@ -591,6 +643,7 @@ impl World {
                 versions: vec![],
                 schemas: vec![],
                 snapshots: vec![],
+                marks: HashMap::new(),
                 keys: HashSet::new(),
                 checkpoint: confirmed,
                 durable: confirmed,
@@ -650,7 +703,10 @@ impl World {
     /// that was asked for is done.
     pub fn caught_up(&self) -> bool {
         let state = self.state();
-        let done = |t: &TableProgress| matches!(t.progress, cdc_core::Progress::Done { .. });
+        let done = |t: &TableProgress| {
+            use cdc_core::Progress::{Done, Withdrawn};
+            matches!(t.progress, Done { .. } | Withdrawn { .. })
+        };
         state.slot && state.confirmed >= state.script.last_end() && state.snapshots.iter().all(done)
     }
 
@@ -722,6 +778,24 @@ impl World {
                 state.generation += 1;
                 state.superseded = state.holds_sink;
                 state.record.push(Record::RivalOpened { call });
+                // `cdc snapshot` refuses a sink that cannot store events and record
+                // together, and one no pipeline has started on.
+                let mask = state.plan.rival_requests;
+                if mask != 0 && state.mode.atomic() && state.slot && state.checkpoint != 0 {
+                    let wanted = state.script.relations.iter().enumerate();
+                    let tables: Vec<cdc_core::TableId> = wanted
+                        .filter(|(place, _)| mask >> (place % 64) & 1 == 1)
+                        .map(|(_, relation)| cdc_core::TableId::of(relation))
+                        .collect();
+                    if !tables.is_empty() {
+                        let checkpoint = state.checkpoint;
+                        state.record.push(Record::SnapshotRequested {
+                            tables: tables.len(),
+                            checkpoint,
+                        });
+                        state.advanced(&Advance::Requested { tables }, 0);
+                    }
+                }
             }
             if state.plan.stop_at == Some(call) {
                 state.stop_requested = true;

@@ -67,7 +67,8 @@ CREATE TABLE IF NOT EXISTS public.row_snapshots(
  schema_name text NOT NULL,
  table_name text NOT NULL,
  -- pending: asked for. copying: SNAPSHOT_BEGIN is stored. done: SNAPSHOT_END is stored.
- state text NOT NULL CHECK (state IN ('pending', 'copying', 'done')),
+ -- withdrawn: asked for, and the publication did not have the table any more.
+ state text NOT NULL CONSTRAINT row_snapshots_state CHECK (state IN ('pending', 'copying', 'done', 'withdrawn')),
  -- The position the snapshot was made at. Once done, the changes of the table that
  -- committed at or after it are delivered, the earlier ones are in the snapshot.
  snapshot_lsn pg_lsn,
@@ -75,6 +76,33 @@ CREATE TABLE IF NOT EXISTS public.row_snapshots(
  chunks jsonb NOT NULL DEFAULT '[]',
  -- The index of the next event of this snapshot.
  next_index bigint,
- CHECK ((state = 'pending') = (snapshot_lsn IS NULL)),
- CHECK ((state = 'pending') = (next_index IS NULL))
+ -- The position the sink had when the snapshot was asked for (0/0: at the first start).
+ -- The changes of the table between it and snapshot_lsn are not delivered; earlier ones
+ -- were, when the table is asked for again.
+ requested_lsn pg_lsn,
+ -- A table that is asked for again keeps both of the snapshot it had, so that the events
+ -- of the next one get other numbers should it be made at the same position.
+ CONSTRAINT row_snapshots_numbered CHECK ((snapshot_lsn IS NULL) = (next_index IS NULL)),
+ CONSTRAINT row_snapshots_made CHECK (state IN ('pending', 'withdrawn') OR snapshot_lsn IS NOT NULL)
 );
+-- A sink that was set up before a table could be asked for again (Step 6): it has no
+-- requested_lsn, a pending table could not keep its numbers and a request could not be
+-- withdrawn. Its checks have the names the server gave them; they are replaced.
+ALTER TABLE public.row_snapshots ADD COLUMN IF NOT EXISTS requested_lsn pg_lsn;
+DO $$
+DECLARE old name;
+BEGIN
+ FOR old IN SELECT conname FROM pg_constraint WHERE conrelid = 'public.row_snapshots'::regclass
+   AND contype = 'c' AND conname NOT IN ('row_snapshots_state', 'row_snapshots_numbered', 'row_snapshots_made') LOOP
+  EXECUTE format('ALTER TABLE public.row_snapshots DROP CONSTRAINT %I', old);
+ END LOOP;
+ IF old IS NOT NULL THEN
+  ALTER TABLE public.row_snapshots
+   DROP CONSTRAINT IF EXISTS row_snapshots_state,
+   DROP CONSTRAINT IF EXISTS row_snapshots_numbered,
+   DROP CONSTRAINT IF EXISTS row_snapshots_made,
+   ADD CONSTRAINT row_snapshots_state CHECK (state IN ('pending', 'copying', 'done', 'withdrawn')),
+   ADD CONSTRAINT row_snapshots_numbered CHECK ((snapshot_lsn IS NULL) = (next_index IS NULL)),
+   ADD CONSTRAINT row_snapshots_made CHECK (state IN ('pending', 'withdrawn') OR snapshot_lsn IS NOT NULL);
+ END IF;
+END $$;
