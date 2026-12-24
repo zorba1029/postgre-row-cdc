@@ -18,7 +18,7 @@
 # generator, the verifier and the script itself connect directly. Uses its own throw-away
 # containers on ports 55461 (source), 55462 (the server that holds the verifier's copy), 55463
 # (proxy of the source), 55464 (Toxiproxy's API), 55465-55467 (broker; 55467 is its proxy);
-# the lab is not touched. About 15 minutes.
+# the lab is not touched. About 30 minutes.
 #   LOAD_SEED=1        seed of the first run of the load; each further run adds one
 #   ONLY="crash net"   parts to run (default: all)
 #   BIG_ROWS=1000000   RSS_LIMIT_MB=200   FREEZE_SECS=40   the large transaction, its bound, the freeze

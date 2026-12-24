@@ -20,7 +20,7 @@
 #             `cdc snapshot` for two tables, with the pipeline ended while it reads them
 #             again; a marker of a snapshot that is not in every partition
 # The first parts read the topics with `cdc inspect`, as a consumer of committed records,
-# and with the tools of the broker's distribution. The last three use `verifier kafka`,
+# and with the tools of the broker's distribution. The last four use `verifier kafka`,
 # which stores a copy of the sink in the database of the throw-away sink server.
 #   LOAD_SEED=1  LOAD_SESSIONS=6  LOAD_TRANSACTIONS=300  LOAD_BIG_ROWS=20000   the workload
 #   NEW_TOPICS=20  NEW_CPUS=0.25   `new`: how many topics, and the broker's share of a CPU

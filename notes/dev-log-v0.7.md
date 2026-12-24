@@ -469,7 +469,7 @@ Step 6 커밋(`4c6a5d1`)의 CI(51613189494)에서 `sim`이 실패했다(시드 2
 
 ## Step 7: Kafka Sink의 스냅샷, `verifier kafka`, `verifier-check` (2026-12-25)
 
-완료 조건 4의 Kafka 쪽과 13의 Step이다. 부하가 계속되는 동안 슬롯 없이 처음 시작한 Kafka Sink에서 `state`, `snapshot`, `events`, `journal`, `schemas`가 통과했고, `verifier-check`가 스냅샷의 손상 열 가지를 검출했다. 엔진과 시뮬레이션은 바꾸지 않았다.
+완료 조건 4의 Kafka 쪽과 13의 Step이다. 부하가 계속되는 동안 슬롯 없이 처음 시작한 Kafka Sink에서 `state`, `snapshot`, `events`, `journal`, `schemas`가 통과했고, `verifier-check`가 스냅샷의 손상 아홉 가지를 검출했다. 엔진과 시뮬레이션은 바꾸지 않았다.
 
 ### 한 것
 
@@ -481,13 +481,13 @@ Step 6 커밋(`4c6a5d1`)의 CI(51613189494)에서 `sim`이 실패했다(시드 2
 - **`verifier kafka`**: 이벤트의 순번을 `u64`로 읽는다(전에는 `u32`여서 스냅샷 이벤트가 모두 `malformed`가 됐을 것이다). 표식이 모든 파티션에 있는지를 `snapshot_copies`로 센다. `ahead`는 스트림 이벤트에만 적용한다. `<접두어>.snapshots`의 테이블별 가장 새 레코드를 사본의 `row_snapshots`로 옮긴다. 읽히지 않는 레코드와 키가 그 테이블의 OID가 아닌 레코드는 `malformed`다. 사본의 `event_index`는 `bigint`다.
 - **`make kafka-sink`의 `snapshot`**: 파티션 3개의 토픽에서 (1) 부하의 실행 1 뒤, 실행 2가 도는 동안 슬롯 없이 처음 시작하고, 실행 3을 기준 슬롯과 건별로 대조한다. (2) 실행 중인 파이프라인이 있을 때 `cdc snapshot public.orders accounts`를 요청하고, 다음 파이프라인을 첫 청크 뒤에 끝내고(`--crash-at after-sink:2`), 그다음 파이프라인이 두 테이블을 다시 읽는다. (3) `SNAPSHOT_END` 하나를 한 파티션에만 더 쓴다.
 - **`make kafka-faults`의 `snapshot`**: 끝의 검사 뒤에 10만 행을 넣고 `cdc snapshot --all`을 요청한다. 브로커로 가는 대역을 100 kB/s로 줄인 채 다시 읽는 도중에 파이프라인을 `kill -9`로 끝내고, 다시 시작한 뒤 읽는 도중에 브로커를 재시작한다. 두 고장 모두 "스냅샷이 아직 끝나지 않았다"를 로그로 확인한 뒤에 일으킨다.
-- **`make verifier-check`의 스냅샷 손상**: 슬롯 없는 원본에서 처음 시작한 개발용 Sink에 열 가지를 만든다. `READ` 삭제(`gaps`, `state`의 `missing=1`), 같은 행 두 번(`repeated`), `SNAPSHOT_END` 삭제(`mismatch`), `SNAPSHOT_BEGIN` 삭제(`unpaired`), 스냅샷보다 앞의 변경 삽입(`early`), 트랜잭션을 가리키는 `READ`(`stray`), 표식 밖의 `READ`(`stray`), 진행 상태를 `copying`으로(`mismatch`), 진행 상태의 위치를 다르게(`mismatch`).
+- **`make verifier-check`의 스냅샷 손상**: 슬롯 없는 원본에서 처음 시작한 개발용 Sink에 아홉 가지를 만든다. `READ` 삭제(`gaps`, `state`의 `missing=1`), 같은 행 두 번(`repeated`), `SNAPSHOT_END` 삭제(`mismatch`), `SNAPSHOT_BEGIN` 삭제(`unpaired`), 스냅샷보다 앞의 변경 삽입(`early`), 트랜잭션을 가리키는 `READ`(`stray`), 표식 밖의 `READ`(`stray`), 진행 상태를 `copying`으로(`mismatch`), 진행 상태의 위치를 다르게(`mismatch`).
 - **포기한 시도의 `READ`**(계획에서 정한 것): Kafka에 남는다. 트랜잭션이 커밋된 레코드는 되돌릴 수 없고 삭제 표식은 Phase 10의 일이다. 유효한 것은 마지막 `SNAPSHOT_BEGIN` 뒤의 것이다. 스펙 6장에 적었다.
 
 ### 스펙이나 계획과 다른 점
 
 - **스냅샷 토픽은 끝에서부터 찾지 않고 전체를 읽는다.** 스펙 3.7은 "위치 레코드와 같은 방식"이라고 했다. 위치 레코드는 키가 하나여서 끝에서 몇 개만 읽으면 되지만, 진행 상태는 테이블마다 가장 새 레코드가 필요하다. 청크마다 레코드 하나가 늘어나므로 위치 토픽처럼 세그먼트를 16MB로 두었다.
-- **`verifier-check`의 손상은 개발용 Sink에서만 만든다.** 계획은 "PostgreSQL Sink와 Kafka 사본"이었다. 사본은 같은 모양의 테이블이고 같은 검사 코드가 읽으므로 같은 열 가지를 반복하지 않았다. Kafka에서만 생기는 손상(표식이 한 파티션에만 있다)은 `make kafka-sink`의 `snapshot`이 만들고, `verifier kafka`(`snapshot_copies=1`)와 사본의 `verifier snapshot`(`unpaired=1 stray=1`)이 모두 보고하는 것을 확인한다.
+- **`verifier-check`의 손상은 개발용 Sink에서만 만든다.** 계획은 "PostgreSQL Sink와 Kafka 사본"이었다. 사본은 같은 모양의 테이블이고 같은 검사 코드가 읽으므로 같은 아홉 가지를 반복하지 않았다. Kafka에서만 생기는 손상(표식이 한 파티션에만 있다)은 `make kafka-sink`의 `snapshot`이 만들고, `verifier kafka`(`snapshot_copies=1`)와 사본의 `verifier snapshot`(`unpaired=1 stray=1`)이 모두 보고하는 것을 확인한다.
 - **시뮬레이션은 바꾸지 않았다.** Kafka와 같은 방식의 메모리 Sink(`TransactionalLog`)는 Step 2부터 스냅샷을, Step 6부터 재요청을 받았다(`mode.atomic()`). 실제 Sink의 `floor` 예외는 브로커에서의 계약 시험이 확인한다.
 - **`SNAPSHOT_END`를 지운 손상은 `gaps`가 아니라 `mismatch`만 낸다.** 지운 표식이 그 위치의 마지막 번호이면 빈 번호가 생기지 않는다. 기록이 `done`인데 끝이 없는 것으로 검출된다.
 
@@ -500,7 +500,7 @@ Step 6 커밋(`4c6a5d1`)의 CI(51613189494)에서 `sim`이 실패했다(시드 2
 - **조건 4(Kafka)**: 실행 1(슬롯 전), 실행 2(스냅샷 도중), 실행 3(뒤). 다섯 번의 실행에서 28개 테이블, 약 24만–39만 행의 `READ`, 테이블 하나가 최대 약 400–560개 청크. `verifier kafka`의 12가지가 모두 0이고 `state`, `snapshot`, `journal`(실행 1과 2는 `--before-snapshot`), `events`, `schemas`가 통과했다. 실행 2의 트랜잭션은 스냅샷의 양쪽에 있었다.
 - **`cdc snapshot`(Kafka)**: 실행 중이던 파이프라인이 `superseded`로 끝났다. 요청 직후 토픽의 두 레코드가 `pending`이고 `requested_lsn`이 그때의 위치다. 첫 청크 뒤에 끝난 파이프라인 뒤의 기록은 `copying` 하나와 `pending` 하나다. 다음 시작이 두 테이블을 읽었다. 요청과 스냅샷 사이의 변경 5건은 `events`가 `before_snapshot=5`로 세고 Sink에 없다. 한 행의 레코드가 그 파티션에서 `INSERT:1 READ:0 UPDATE:9` 순서다(요청 뒤의 변경은 `READ`에만 있다).
 - **고장(Kafka)**: 전체 실행에서 236개 테이블(약 120만 행)을 다시 읽는 도중의 `kill -9`와 브로커 재시작 뒤 `verifier kafka`, `snapshot`(236개 모두 `done`, `reads=1198039`), `state`가 통과했다. 포기한 스냅샷이 1개 남았다(시작만 있고 끝이 없는 표식). 브로커 재시작은 파이프라인의 재시작 없이 지나갔다(클라이언트가 다시 연결했다). 부분만 돌린 실행(12개 테이블)도 같았다.
-- **`verifier-check`**: 스냅샷 손상 열 가지를 모두 검출했고 복원 뒤 통과했다.
+- **`verifier-check`**: 스냅샷 손상 아홉 가지를 모두 검출했고 복원 뒤 통과했다.
 - **회귀**: `make check`, `make sim SEEDS=20000`(실패 0), `make verifier-check`, `make snapshot`, `make kafka-sink`, `make kafka-faults`.
 - **회귀 뒤 `snapshot` 부분의 부하를 줄였다**(세션 6개·300개·2만 행에서 `make snapshot`과 같은 4개·200개·5,000행으로). CI의 `kafka-sink` 작업이 제한(45분)에 가까워지기 때문이다. 줄인 부하로 그 부분만 다시 돌려 통과했다(7분, 20개 테이블, `READ` 32,519건, 테이블 하나가 최대 50개 청크). 두 Kafka 작업의 제한은 60분으로 올렸다. 줄인 뒤의 `make kafka-sink` 전체는 다시 돌리지 않았다.
 
@@ -545,3 +545,83 @@ Step 7의 커밋(`a476d04`)에서 CI의 두 Kafka 작업이 실패했다. 둘 �
 
 - 빼앗긴 파이프라인의 재시작이 요청보다 먼저 Sink를 여는 경우를 만들지 않았다.
 - `make kafka-sink`, `make kafka-faults` 전체는 CI가 돌린다.
+
+## Step 7 뒤: Kafka Sink의 스냅샷 코드 검토 (2026-12-25)
+
+Step 7의 코드와 위의 수정을, 그것을 쓰지 않은 에이전트에게 읽게 했다(읽기만, 실행 없음). 두 가지를 찾았고 둘 다 고쳤다. 나머지 영역(진행 상태의 기록과 이벤트가 한 트랜잭션인지, 메모리의 상태를 커밋 뒤에만 바꾸는지, `floor` 예외가 중복을 만드는지, 토픽의 끝 판정, `verifier kafka`)에서는 찾은 것이 없다.
+
+### 결함: 요청의 커밋이 다시 시도하는 범위 밖에 있었다
+
+위의 수정은 Sink의 열기만 다시 했다. 프로듀서를 빼앗긴 파이프라인은 요청이 커밋되기 전까지 Sink에서 자신의 이름을 보므로 일시 오류로 다시 시작한다. 그 파이프라인이 프로듀서를 얻는 시점이 요청의 열기(소유자 기록)와 요청의 커밋 사이이면, 파이프라인은 다른 소유자를 보고 `superseded`로 끝나고, 요청은 프로듀서를 빼앗겨 커밋에 실패한다. 결과는 요청도 기록되지 않고 실행 중인 파이프라인도 없는 상태다. 위의 "남는 경우"에 적은 것보다 나쁜 결과였다. 다시 실행하면 되지만 운영자는 그 사실을 오류 한 줄로만 안다.
+
+고친 것: 열기와 요청의 기록을 함께 다시 시도한다. 요청이 한 번 연 뒤에는 Sink의 소유자가 요청 자신이므로 다시 여는 것이 허용된다.
+
+### 결함일 수 있는 것: 브로커가 오류와 함께 알려 준 토픽을 없는 토픽으로 읽었다
+
+토픽의 끝을 묻는 함수(`reader.rs`의 `ends`)는 메타데이터에 오류가 붙은 토픽을 "없다"로 답했다. 스냅샷 토픽이 없는 것은 "스냅샷의 기록이 없다"이므로(스냅샷 전에 초기화한 Sink), 브로커가 재시작 직후에 그 토픽에 대해 오류를 답하면 `pending`인 테이블을 읽지 않고 스트림으로 넘어갈 수 있다. 실제 브로커가 있는 토픽에 대해 그런 오류를 답하는지는 확인하지 못했다. "알 수 없는 토픽"이 아닌 오류는 일시 오류로 바꿨다.
+
+### 확인한 것
+
+별도의 작업 트리에서 실행했다(PostgreSQL 버전별 실행이 도는 동안 그 실행 파일을 바꾸지 않으려고).
+
+- `make check`.
+- `make kafka-faults ONLY="snapshot"`: 통과. 요청이 Sink를 2번 열었다.
+- `make kafka-sink ONLY="contract new setup events crash snapshot"`: 통과.
+- CI(임시 브랜치 `v0.7-step7-review`, 실행 51652559743): 여섯 작업 통과.
+
+### 실행하지 않은 것
+
+- 두 경우 모두 그 순서를 만들어 내는 시험은 없다. 첫째는 세 프로세스의 순서에 달려 있고, 둘째는 브로커가 그 오류를 답하게 만드는 방법을 찾지 못했다. 고친 코드는 기존 검사가 지나가는 경로다.
+
+### 실수
+
+- **CI의 실패를 고치면서 같은 경쟁의 다음 단계를 "남는 경우"로 적고 넘어갔다.** 결과를 끝까지 따라가지 않아 "요청이 오류로 끝난다"까지만 적었고, 파이프라인도 함께 끝난다는 것은 검토가 찾았다.
+- **`verifier-check`의 스냅샷 손상을 열 가지로 적었다.** 아홉 가지다(손상하지 않은 확인 둘을 빼지 않고 셌다). Step 7의 커밋 메시지에는 열 가지로 남아 있다. 문서는 고쳤다.
+
+## Step 8: PostgreSQL 15–19, CI, 문서 (2026-12-25)
+
+완료 조건 15와 16의 Step이다. `make versions`가 버전마다 스냅샷 검사도 돌리고, CI에 `snapshot` 작업이 생겼다. 다섯 버전에서 네 검사(20건)가 모두 통과했다. 첫 실행에서 두 버전이 실패했고, 둘 다 검사 스크립트의 잘못이었다.
+
+### 한 것
+
+- `scripts/versions.sh`: 검사 목록에 `snapshot`(`make snapshot`)을 더했다.
+- CI: 일곱 번째 작업 `snapshot`(`make snapshot`, 제한 40분, 실패하면 `target/snapshot-logs`를 남긴다).
+- README, `CLAUDE.md`, 스펙, 계획서를 Phase 7이 끝난 상태로 고쳤다. 문서와 코드의 차이는 에이전트 하나가 찾았다(읽기만). 스펙의 1장 규칙 5와 3.5가 아직 "연결이 살아 있으면 끝난 청크 다음부터"라고 적고 있었다(Step 5에서 바뀐 것).
+
+### 검사의 잘못 둘
+
+- **PostgreSQL 19는 위치 `0/0`을 `0/00000000`으로 적는다.** `snapshot.sh`의 `rows`가 Sink의 위치를 문자열 `0/0`과 비교했다. 서버가 비교하게 바꿨다(`end_lsn = '0/0'`). PostgreSQL 19가 `pg_lsn`의 출력 형식을 바꾼 것이고, 파이프라인은 위치를 숫자로 다루므로 영향이 없다. `kafka-sink.sh`의 같은 비교는 `verifier kafka position`의 출력(파이프라인 쪽 형식)을 읽으므로 그대로다.
+- **`i7`이 첫 시작이 쓴 WAL을 가끔 6,176바이트로 쟀다**(PostgreSQL 16의 첫 실행, 그 뒤 되풀이한 10번 중 3번). 측정의 시작을 `pg_current_wal_lsn()`(기록된 위치)으로 잡았는데, 그 위치가 앞의 문장들이 쓴 레코드의 중간일 수 있다. `pg_waldump`로 그 구간을 읽으니 실제로 쓰인 것은 `RUNNING_XACTS` 두 건(112바이트)이었고, 나머지는 페이지를 넘어 이어진 앞 레코드의 뒷부분이었다(`first record is after 0/21AE000, at 0/21AF7B0, skipping over 6064 bytes`). 시작과 끝을 `pg_current_wal_insert_lsn()`(다음 레코드가 들어갈 위치)으로 바꾸고, 결과 줄에 레코드의 종류와 수를 적게 했다. 조건 9의 측정값(112바이트, 슬롯 둘)은 달라지지 않았다.
+
+### 확인한 것
+
+- `make versions`(전체, 2시간 1분): 15, 16, 17, 18, 19에서 `verifier-check`, 줄인 `verify`, `faults`, `snapshot`이 모두 통과했다. 버전 하나에 약 24분.
+- `i7`만 PostgreSQL 16에서 열 번: 고친 뒤 10번 모두 통과(`112 bytes of WAL (two slots created: Standby:RUNNING_XACTS x2)`). 고치기 전에는 `make versions`의 첫 실행에서, 그리고 `i7`만 되풀이한 10번 중 3번 실패했다.
+- CI: `685a148`과 검토 수정분(`227b063`, 임시 브랜치)에서 여섯 작업 통과. `snapshot` 작업이 든 실행은 이 커밋이 처음이다.
+
+### 완료 조건
+
+| # | 조건 | 확인한 Step |
+|---:|---|---|
+| 1 | 스냅샷을 쓰지 않는 경로 | 매 Step의 회귀와 CI. 줄인 `verify`와 `faults`는 이 Step에서 다섯 버전 |
+| 2 | 시뮬레이션 | 2, 6, 7(20,000개 시드) |
+| 3, 5, 9, 12 | 기존 행, 순서, 원본에 쓰는 것, 스키마 버전 | 3. 이 Step에서 다섯 버전 |
+| 4 | 스냅샷 중의 수정과 삭제, 두 Sink | 5(개발용 Sink), 7(Kafka) |
+| 6, 7, 10 | 중복 없음, 위치, 재개 | 5 |
+| 8, 14 | 메모리, 측정 | 4 |
+| 11 | 재스냅샷 | 6, 7(Kafka) |
+| 13 | 손상 검출 | 7 |
+| 15 | PostgreSQL 15–19 | 8 |
+| 16 | CI | 8 |
+
+### 실행하지 않은 것
+
+- Kafka 경로(`make kafka-sink`, `make kafka-faults`)는 PostgreSQL 17에서만 돌렸다. `make versions`에 Kafka 검사는 없다.
+- `make snapshot-faults`, `make snapshot-bench`는 17에서만, Step 5와 4에서 돌렸다.
+- 전체 길이의 `make verify`(100만 행, 유휴 10분)는 Phase 7에서 돌리지 않았다. 줄인 것을 CI와 이 Step이 돌렸다.
+- 원본과 Sink의 버전이 다른 조합.
+
+### 실수
+
+- **검사가 서버의 출력 형식에 기댔다**(`0/0`). 다섯 버전에서 돌리기 전에는 드러나지 않았다.
+- **측정의 기준점을 잘못 잡은 검사가 Step 3부터 있었다.** 여유(4,096바이트)가 커서 대부분 통과했고, 가끔의 실패는 이 Step에서 여러 버전을 돌릴 때 처음 나왔다. Step 3의 "112바이트"는 맞는 값이었지만 그 검사가 통과한 것이 그 값을 확인한 것은 아니었다.

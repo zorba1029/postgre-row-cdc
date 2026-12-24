@@ -117,7 +117,8 @@ ops() { qs "SELECT count(*) FROM row_events WHERE event->>'op' = '$1'"; }
 # Before the first start: no slot, and a sink without a position.
 unstarted() {
   [ "$(q "SELECT count(*) FROM pg_replication_slots")" = 0 ] || fail "$1: the setup created a slot"
-  [ "$(qs "SELECT end_lsn FROM row_checkpoint")" = 0/0 ] || fail "$1: the sink has a position before the first start"
+  # Compared by the server: PostgreSQL 19 writes this position as 0/00000000.
+  [ "$(qs "SELECT end_lsn = '0/0' FROM row_checkpoint")" = t ] || fail "$1: the sink has a position before the first start"
 }
 # After a snapshot: one slot, which is the pipeline's, and every table recorded as done at
 # the same position.
@@ -733,10 +734,13 @@ ci7() { # condition 9: the first start writes nothing to the source but its slot
   }
   print >"$logs/print.before"
   xid0=$(q "SELECT pg_snapshot_xmax(pg_current_snapshot())")
-  wal0=$(q "SELECT pg_current_wal_lsn()")
+  # Where the next record goes, not how far the WAL is written: that can be in the middle
+  # of a record of the statements above, and the rest of it would be counted here.
+  wal0=$(q "SELECT pg_current_wal_insert_lsn()")
   CDC_SNAPSHOT_CHUNK_BLOCKS=16 "$bin/cdc" --once >"$logs/i7" 2>&1 || fail "i7: the first start failed"
   grep -q "snapshot done" "$logs/i7" || fail "i7: no snapshot was taken"
-  wal=$(q "SELECT pg_current_wal_lsn() - '$wal0'")
+  wal1=$(q "SELECT pg_current_wal_insert_lsn()")
+  wal=$(q "SELECT '$wal1'::pg_lsn - '$wal0'")
   xid1=$(q "SELECT pg_snapshot_xmax(pg_current_snapshot())")
   print >"$logs/print.after"
   snapshot_done i7 7
@@ -747,8 +751,12 @@ ci7() { # condition 9: the first start writes nothing to the source but its slot
   [ "$(q "SELECT count(*) FROM pg_prepared_xacts")" = 0 ] || fail "i7: a prepared transaction is left"
   check state state || fail "i7: the state differs"
   # A slot's creation logs the transactions that are running, twice here; a few hundred bytes.
-  [ "$wal" -lt 4096 ] || fail "i7: the first start made the source write $wal bytes of WAL"
-  pass "i7: tables and catalog of the source are the same before and after the first start; no transaction ID was used; $wal bytes of WAL (two slots created); $(ops READ) rows read; no session left"
+  # What was written, by kind of record, should it be more.
+  docker exec -u postgres "$C" sh -c "pg_waldump -p \"\$PGDATA/pg_wal\" -s $wal0 -e $wal1 2>&1" >"$logs/i7.wal" || :
+  written=$(cut -c1-300 "$logs/i7.wal" |
+    sed -n 's/^rmgr: \([A-Za-z0-9]*\) .* desc: \([A-Z_+0-9]*\).*/\1:\2/p' | sort | uniq -c | awk '{ printf "%s x%s ", $2, $1 }')
+  [ "$wal" -lt 4096 ] || fail "i7: the first start made the source write $wal bytes of WAL: $written"
+  pass "i7: tables and catalog of the source are the same before and after the first start; no transaction ID was used; $wal bytes of WAL (two slots created: $written); $(ops READ) rows read; no session left"
 }
 
 for c in rows never ddl wait i7 crash again; do

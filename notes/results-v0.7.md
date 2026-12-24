@@ -2122,6 +2122,74 @@ PASS  snapshot: run 1 before the slot (639 transactions), run 2 during the snaps
 ALL PASS: snapshot
 ```
 
+## Step 8: PostgreSQL 15–19 (2026-12-25)
+
+`make versions VERSIONS="15 16 18 19" CHECKS="verifier-check snapshot"` (첫 실행: 16과 19에서 **실패**. 둘 다 검사의 잘못)
+
+```text
+PASS  PostgreSQL 15 verifier-check (36 s): ALL PASS
+PASS  PostgreSQL 15 snapshot (263 s): ALL PASS: rows never ddl wait load i7 crash again
+PASS  PostgreSQL 16 verifier-check (35 s): ALL PASS
+FAIL  PostgreSQL 16 snapshot (92 s): FAIL  i7: the first start made the source write 6176 bytes of WAL
+PASS  PostgreSQL 18 verifier-check (34 s): ALL PASS
+PASS  PostgreSQL 18 snapshot (265 s): ALL PASS: rows never ddl wait load i7 crash again
+PASS  PostgreSQL 19 verifier-check (33 s): ALL PASS
+FAIL  PostgreSQL 19 snapshot (6 s): FAIL  rows: the sink has a position before the first start
+```
+
+`PG_VERSION=16 make snapshot ONLY=i7`을 되풀이: 고치기 전 10번 중 3번 **실패**
+
+```text
+FAIL  i7: the first start made the source write 6176 bytes of WAL: Standby:RUNNING_XACTS x2
+first record is after 0/21AE000, at 0/21AF7B0, skipping over 6064 bytes
+```
+
+고친 뒤 10번 모두 통과
+
+```text
+PASS  i7: tables and catalog of the source are the same before and after the first start; no transaction ID was used; 112 bytes of WAL (two slots created: Standby:RUNNING_XACTS x2 ); 18600 rows read; no session left
+```
+
+`make versions VERSIONS="16 19" CHECKS="snapshot"` (고친 뒤)
+
+```text
+PASS  PostgreSQL 16 snapshot (259 s): ALL PASS: rows never ddl wait load i7 crash again
+PASS  PostgreSQL 19 snapshot (256 s): ALL PASS: rows never ddl wait load i7 crash again
+```
+
+`make versions` (전체, 04:06–06:07)
+
+```text
+PASS  PostgreSQL 15 verifier-check (35 s): ALL PASS
+PASS  PostgreSQL 15 verify (626 s): ALL PASS: 4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi ddl load i7
+PASS  PostgreSQL 15 faults (534 s): ALL PASS: crash servers down net
+PASS  PostgreSQL 15 snapshot (259 s): ALL PASS: rows never ddl wait load i7 crash again
+PASS  PostgreSQL 16 verifier-check (31 s): ALL PASS
+PASS  PostgreSQL 16 verify (628 s): ALL PASS: 4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi ddl load i7
+PASS  PostgreSQL 16 faults (527 s): ALL PASS: crash servers down net
+PASS  PostgreSQL 16 snapshot (259 s): ALL PASS: rows never ddl wait load i7 crash again
+PASS  PostgreSQL 17 verifier-check (30 s): ALL PASS
+PASS  PostgreSQL 17 verify (618 s): ALL PASS: 4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi ddl load i7
+PASS  PostgreSQL 17 faults (483 s): ALL PASS: crash servers down net
+PASS  PostgreSQL 17 snapshot (257 s): ALL PASS: rows never ddl wait load i7 crash again
+PASS  PostgreSQL 18 verifier-check (31 s): ALL PASS
+PASS  PostgreSQL 18 verify (630 s): ALL PASS: 4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi ddl load i7
+PASS  PostgreSQL 18 faults (546 s): ALL PASS: crash servers down net
+PASS  PostgreSQL 18 snapshot (263 s): ALL PASS: rows never ddl wait load i7 crash again
+PASS  PostgreSQL 19 verifier-check (30 s): ALL PASS
+PASS  PostgreSQL 19 verify (630 s): ALL PASS: 4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi ddl load i7
+PASS  PostgreSQL 19 faults (524 s): ALL PASS: crash servers down net
+PASS  PostgreSQL 19 snapshot (272 s): ALL PASS: rows never ddl wait load i7 crash again
+```
+
+검토 수정분, 별도의 작업 트리에서: `make kafka-faults ONLY="snapshot"`, `make kafka-sink ONLY="contract new setup events crash snapshot"`
+
+```text
+PASS  snapshot: 12 tables asked for again while the pipeline committed (the request opened the sink 2 time(s)); the pipeline killed and the broker restarted while they were read at 100 kB/s (1 snapshots of a table given up, 0 restarts of the pipeline after the broker's)
+ALL PASS: snapshot
+ALL PASS: contract new setup events crash snapshot
+```
+
 ## CI
 
 | 커밋 | 내용 | 실행 | 결과 |
@@ -2137,3 +2205,5 @@ ALL PASS: snapshot
 | `4c6a5d1` | Step 6 | 51613189494 | **실패**: `sim`(20,000개 시드 중 3개: 1163813 요청과 스냅샷 사이의 이벤트 5건이 Sink에 있다, 1175831과 1179333 `made no progress`). `check`, `verify`, `faults`, `kafka-sink`, `kafka-faults`는 통과 |
 | `37ba1fe` | Step 6 뒤: 시작 검사와 열기 사이의 요청 | 51620696700 | 여섯 작업 통과 |
 | `a476d04` | Step 7 | 51643404810 | **실패**: `kafka-sink`(`snapshot`: 실행 2가 슬롯보다 먼저 끝났다. 검사의 잘못), `kafka-faults`(`snapshot`: 파이프라인이 커밋하는 사이의 요청이 거부됐다. 결함). `check`, `sim`, `verify`, `faults`는 통과 |
+| `685a148` | Step 7 뒤: 파이프라인이 커밋하는 동안의 요청 | 51649718384 | 여섯 작업 통과. `kafka-sink` 24분, `kafka-faults` 27분 |
+| `227b063`(브랜치 `v0.7-step7-review`. `v0.7-snapshot`에는 `d4b72c5`) | Step 7 뒤: 검토에서 찾은 둘 | 51652559743 | 여섯 작업 통과 |

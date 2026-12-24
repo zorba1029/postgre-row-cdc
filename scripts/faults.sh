@@ -1,8 +1,8 @@
 #!/bin/sh
 # Completion condition 8 of notes/v0.4-spec.md, and the proxy part of condition 5: the load
 # generator writes without a break while the pipeline is killed, the servers are restarted and
-# the network between the pipeline and each server is disturbed; afterwards the three
-# comparisons of the verifier must find nothing.
+# the network between the pipeline and each server is disturbed; afterwards the four
+# checks of the verifier must find nothing.
 #
 # The pipeline reaches source and sink through a Toxiproxy container; the load generator, the
 # verifier and the script itself connect directly. Uses its own throw-away containers on ports

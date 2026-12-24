@@ -53,13 +53,13 @@ verifier-check: build
 	sh scripts/verifier-check.sh
 
 # The load generator writes while the pipeline is killed, the servers restart and the network
-# to each server is disturbed through Toxiproxy; then the verifier's three comparisons
+# to each server is disturbed through Toxiproxy; then the verifier's four checks
 # (notes/v0.4-spec.md, conditions 5 and 8). Throw-away containers on ports 55435, 55445,
 # 55455-55457; about 12 minutes.
 faults: build
 	sh scripts/faults.sh
 
-# The initial snapshot (notes/v0.7-spec.md, conditions 3, 5, 9, 12): a first start without a
+# The initial snapshot (notes/v0.7-spec.md, conditions 3-7, 9-12): a first start without a
 # slot reads the tables (every replica identity, every type), then the stream; the seeded
 # workload before, during and after the snapshot; what the first start writes to the source;
 # the first start ended at seven points; tables asked for again with `cdc snapshot`
@@ -89,7 +89,7 @@ snapshot-bench:
 # seeded workload on topics of 1 and of 3 partitions (load), a sink damaged on purpose (damage).
 # Then the initial snapshot into Kafka (notes/v0.7-spec.md, condition 4): a first start
 # without a slot while the workload runs, and tables asked for again with `cdc snapshot`
-# (snapshot). About 17 minutes. ONLY="setup one" runs some.
+# (snapshot). About 20 minutes. ONLY="setup one" runs some.
 kafka-sink:
 	sh scripts/kafka-sink.sh
 
@@ -125,6 +125,9 @@ round-trips:
 	cargo build --release --locked --workspace --bins
 	sh scripts/round-trips.sh
 
+# verifier-check, the shortened verify, faults and snapshot on each of PostgreSQL 15-19
+# (notes/v0.5-spec.md, condition 13; notes/v0.7-spec.md, condition 15). About 24 minutes a
+# version. VERSIONS="15 19" CHECKS="snapshot" runs some.
 versions:
 	sh scripts/versions.sh
 
