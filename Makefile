@@ -1,4 +1,4 @@
-.PHONY: check sim build up smoke live verify verifier-check snapshot faults kafka-sink kafka-faults kafka-contract bench kafka-bench round-trips versions kafka-precheck snapshot-precheck down
+.PHONY: check sim build up smoke live verify verifier-check snapshot snapshot-bench faults kafka-sink kafka-faults kafka-contract bench kafka-bench round-trips versions kafka-precheck snapshot-precheck down
 
 BIG_ROWS ?= 1000000
 ROUNDS ?= 12
@@ -65,6 +65,14 @@ faults: build
 # (rows never ddl load i7).
 snapshot: build
 	sh scripts/snapshot.sh
+
+# Measures the initial snapshot with release binaries: readers 1, 2, 4, 8, chunk sizes, the
+# COPY alone, the WAL kept under a writer, memory with the sink paused. Throw-away
+# containers on ports 55453 and 55454. ROWS=10000000 for the large table of condition 8.
+snapshot-bench:
+	cargo build --release --locked --workspace --bins
+	cargo build --release --locked -p source-postgres --example snapshot_read
+	sh scripts/snapshot-bench.sh
 
 # The Kafka sink on a throw-away source and broker (ports 55439, 55449, 55497-55499): the sink
 # contract on the broker, topics created inside the transaction that writes to them (new),

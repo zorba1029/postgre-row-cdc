@@ -909,6 +909,586 @@ ALL PASS: crash servers down net two big
 
 `make check`: 통과(마지막 코드. 결과 줄이 없는 명령이다).
 
+## Step 4: 병렬 읽기, 런타임, 측정
+
+**런타임을 바꾸기 전의 기준** (`6a11384`의 코드, 단일 스레드 런타임. `make bench`와 `make kafka-bench`를 번갈아 두 번씩)
+
+`make bench, 1회`
+
+```text
+RESULT  added round trip ms  0
+RESULT  pause between transactions ms  50
+RESULT  latency ms p50 / p95 / max  4.6 / 8.6 / 21.0
+RESULT  idle 30s server CPU ms (source + sink)  10
+RESULT  idle 30s consumer CPU ms  0
+RESULT  idle 30s source WAL bytes  19120
+RESULT  20000 single-row transactions: seconds  0.32
+RESULT  20000 single-row transactions: rows/s  62500
+RESULT  20000 single-row transactions: peak RSS MB  11
+RESULT  one transaction of 200000 rows: seconds  2.10
+RESULT  one transaction of 200000 rows: rows/s  95238
+RESULT  one transaction of 200000 rows: peak RSS MB  10
+```
+
+`make kafka-bench, 1회`
+
+```text
+RESULT  CDC_BATCH_ROWS  1000
+RESULT  partitions / queue kbytes  1 / 32768
+RESULT  start and one row: seconds  1.64
+RESULT  start and one row: peak RSS MB  11
+RESULT  pause between transactions ms  50
+RESULT  latency ms p50 / p95 / max, from the answer to COMMIT  9.8 / 16.8 / 28.9
+RESULT  latency ms p50 / p95 / max, from sending the INSERT  13.3 / 21.9 / 39.4
+RESULT  idle 30s source CPU ms  30
+RESULT  idle 30s broker CPU ms  1010
+RESULT  idle 30s pipeline CPU ms  20
+RESULT  idle 30s source WAL bytes  313896
+RESULT  idle 30s broker CPU ms without the pipeline  1020
+RESULT  100000 single-row transactions: seconds  2.55
+RESULT  100000 single-row transactions: rows/s  39215
+RESULT  100000 single-row transactions: rows/s after the start  109890
+RESULT  100000 single-row transactions: peak RSS MB  13
+RESULT  one transaction of 1000000 rows: seconds  5.75
+RESULT  one transaction of 1000000 rows: rows/s  173913
+RESULT  one transaction of 1000000 rows: rows/s after the start  243309
+RESULT  one transaction of 1000000 rows: peak RSS MB  19
+RESULT  events stored  1100201
+```
+
+`make bench, 2회`
+
+```text
+RESULT  added round trip ms  0
+RESULT  pause between transactions ms  50
+RESULT  latency ms p50 / p95 / max  4.7 / 7.4 / 28.7
+RESULT  idle 30s server CPU ms (source + sink)  10
+RESULT  idle 30s consumer CPU ms  0
+RESULT  idle 30s source WAL bytes  19120
+RESULT  20000 single-row transactions: seconds  0.34
+RESULT  20000 single-row transactions: rows/s  58824
+RESULT  20000 single-row transactions: peak RSS MB  11
+RESULT  one transaction of 200000 rows: seconds  2.04
+RESULT  one transaction of 200000 rows: rows/s  98039
+RESULT  one transaction of 200000 rows: peak RSS MB  10
+```
+
+`make kafka-bench, 2회`
+
+```text
+RESULT  CDC_BATCH_ROWS  1000
+RESULT  partitions / queue kbytes  1 / 32768
+RESULT  start and one row: seconds  1.64
+RESULT  start and one row: peak RSS MB  11
+RESULT  pause between transactions ms  50
+RESULT  latency ms p50 / p95 / max, from the answer to COMMIT  11.2 / 17.6 / 25.9
+RESULT  latency ms p50 / p95 / max, from sending the INSERT  15.0 / 23.4 / 33.4
+RESULT  idle 30s source CPU ms  30
+RESULT  idle 30s broker CPU ms  1140
+RESULT  idle 30s pipeline CPU ms  20
+RESULT  idle 30s source WAL bytes  313896
+RESULT  idle 30s broker CPU ms without the pipeline  960
+RESULT  100000 single-row transactions: seconds  3.04
+RESULT  100000 single-row transactions: rows/s  32894
+RESULT  100000 single-row transactions: rows/s after the start  71428
+RESULT  100000 single-row transactions: peak RSS MB  14
+RESULT  one transaction of 1000000 rows: seconds  5.73
+RESULT  one transaction of 1000000 rows: rows/s  174520
+RESULT  one transaction of 1000000 rows: rows/s after the start  244498
+RESULT  one transaction of 1000000 rows: peak RSS MB  18
+RESULT  events stored  1100201
+```
+
+**런타임을 바꾼 뒤** (멀티스레드 런타임, 병렬 읽기를 넣은 코드. 같은 방법)
+
+`make bench, 1회`
+
+```text
+RESULT  added round trip ms  0
+RESULT  pause between transactions ms  50
+RESULT  latency ms p50 / p95 / max  4.9 / 8.3 / 13.2
+RESULT  idle 30s server CPU ms (source + sink)  0
+RESULT  idle 30s consumer CPU ms  0
+RESULT  idle 30s source WAL bytes  19120
+RESULT  20000 single-row transactions: seconds  0.36
+RESULT  20000 single-row transactions: rows/s  55556
+RESULT  20000 single-row transactions: peak RSS MB  12
+RESULT  one transaction of 200000 rows: seconds  2.36
+RESULT  one transaction of 200000 rows: rows/s  84746
+RESULT  one transaction of 200000 rows: peak RSS MB  11
+```
+
+`make kafka-bench, 1회`
+
+```text
+RESULT  CDC_BATCH_ROWS  1000
+RESULT  partitions / queue kbytes  1 / 32768
+RESULT  start and one row: seconds  1.53
+RESULT  start and one row: peak RSS MB  12
+RESULT  pause between transactions ms  50
+RESULT  latency ms p50 / p95 / max, from the answer to COMMIT  11.3 / 16.5 / 21.9
+RESULT  latency ms p50 / p95 / max, from sending the INSERT  15.5 / 22.6 / 32.6
+RESULT  idle 30s source CPU ms  20
+RESULT  idle 30s broker CPU ms  1130
+RESULT  idle 30s pipeline CPU ms  20
+RESULT  idle 30s source WAL bytes  313896
+RESULT  idle 30s broker CPU ms without the pipeline  890
+RESULT  100000 single-row transactions: seconds  2.87
+RESULT  100000 single-row transactions: rows/s  34843
+RESULT  100000 single-row transactions: rows/s after the start  74626
+RESULT  100000 single-row transactions: peak RSS MB  15
+RESULT  one transaction of 1000000 rows: seconds  5.14
+RESULT  one transaction of 1000000 rows: rows/s  194552
+RESULT  one transaction of 1000000 rows: rows/s after the start  277008
+RESULT  one transaction of 1000000 rows: peak RSS MB  21
+RESULT  events stored  1100201
+```
+
+`make bench, 2회`
+
+```text
+RESULT  added round trip ms  0
+RESULT  pause between transactions ms  50
+RESULT  latency ms p50 / p95 / max  4.7 / 7.0 / 15.1
+RESULT  idle 30s server CPU ms (source + sink)  10
+RESULT  idle 30s consumer CPU ms  0
+RESULT  idle 30s source WAL bytes  19120
+RESULT  20000 single-row transactions: seconds  0.32
+RESULT  20000 single-row transactions: rows/s  62500
+RESULT  20000 single-row transactions: peak RSS MB  12
+RESULT  one transaction of 200000 rows: seconds  2.12
+RESULT  one transaction of 200000 rows: rows/s  94340
+RESULT  one transaction of 200000 rows: peak RSS MB  11
+```
+
+`make kafka-bench, 2회`
+
+```text
+RESULT  CDC_BATCH_ROWS  1000
+RESULT  partitions / queue kbytes  1 / 32768
+RESULT  start and one row: seconds  1.63
+RESULT  start and one row: peak RSS MB  12
+RESULT  pause between transactions ms  50
+RESULT  latency ms p50 / p95 / max, from the answer to COMMIT  11.2 / 16.3 / 25.3
+RESULT  latency ms p50 / p95 / max, from sending the INSERT  15.7 / 22.3 / 35.9
+RESULT  idle 30s source CPU ms  10
+RESULT  idle 30s broker CPU ms  1080
+RESULT  idle 30s pipeline CPU ms  30
+RESULT  idle 30s source WAL bytes  313896
+RESULT  idle 30s broker CPU ms without the pipeline  920
+RESULT  100000 single-row transactions: seconds  2.38
+RESULT  100000 single-row transactions: rows/s  42016
+RESULT  100000 single-row transactions: rows/s after the start  133333
+RESULT  100000 single-row transactions: peak RSS MB  15
+RESULT  one transaction of 1000000 rows: seconds  5.19
+RESULT  one transaction of 1000000 rows: rows/s  192678
+RESULT  one transaction of 1000000 rows: rows/s after the start  280898
+RESULT  one transaction of 1000000 rows: peak RSS MB  22
+RESULT  events stored  1100201
+```
+
+**`make snapshot`** (병렬 읽기, 워커의 잠금에 5초 제한을 둔 첫 구현. 워커 4개. `load`에서 실패: 잠금을 기다리는 문장 때문에 스냅샷을 다섯 번 다시 찍고 파이프라인이 다시 시작했다. 앞의 `NOTE`는 Step 3에서 본 원본 서버의 오류다)
+
+```text
+NOTE  load: the source server could not decode the WAL of its slot (attempt 1): was terminated by signal 7: Bus error; the part is run again
+FAIL  load: the pipeline restarted
+```
+
+**`CDC_SNAPSHOT_WORKERS=1 make snapshot`** (같은 코드, 새 부분 `wait` 포함)
+
+```text
+PASS  rows: 18600 rows of 7 tables read; state tables=7 source_rows=18600 events=18614 rebuilt_rows=18600 missing=0 extra=0 different=0
+PASS  rows: snapshot tables=7 done=7 reads=18600 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  rows: 1836 rows sent again by the stream are equal to their READ, value by value, in the same schema version; 7 tables, 7 schema versions
+PASS  rows: one row's events in order (READ UPDATE DELETE); state tables=7 source_rows=18550 events=20459 rebuilt_rows=18550 missing=0 extra=0 different=0
+PASS  rows: snapshot tables=7 done=7 reads=18600 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0; a second start reads nothing
+PASS  never: CDC_SNAPSHOT=never created the slot and delivered what came after it, no row from before
+PASS  ddl: a table rewritten after the snapshot was made and before it was read: the snapshot was taken again, 1000 of 1000 rows read with the new type; state tables=5 source_rows=1000 events=1010 rebuilt_rows=1000 missing=0 extra=0 different=0
+PASS  wait: an ALTER TABLE waited for the locks of the first reader of four: the snapshot was given up once and taken again, the statement went through, 1000 of 1000 rows read with the new type; state tables=5 source_rows=1000 events=1010 rebuilt_rows=1000 missing=0 extra=0 different=0
+PASS  i7: tables and catalog of the source are the same before and after the first start; no transaction ID was used; 112 bytes of WAL (two slots created); 18600 rows read; no session left
+PASS  load: run 1 before the slot (637 transactions), run 2 during the snapshot (441 of 636 in the stream), run 3 after it (643); 29419 READ events of 20 tables
+PASS  load: state tables=28 source_rows=66390 events=68291 rebuilt_rows=66390 missing=0 extra=0 different=0
+PASS  load: snapshot tables=20 done=20 reads=29419 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  load: journal transactions=1484 committed=1273 rolled_back=211 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0 before_snapshot=832
+PASS  load: journal transactions=740 committed=643 rolled_back=97 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  load: events from=0/27EC028 upto=0/2DE0EC8 reference_transactions=643 reference_events=19763 sink_transactions=643 sink_events=19763 missing=0 extra=0 different=0 misordered=0
+PASS  load: schemas tables=28 versions=68 events=68291 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+ALL PASS: rows never ddl wait load i7
+```
+
+**`CDC_SNAPSHOT_CHUNK_BLOCKS=2 make snapshot`** (같은 코드, 워커 4개. 테이블마다 청크가 여럿이 되게 했다)
+
+```text
+PASS  rows: 18600 rows of 7 tables read; state tables=7 source_rows=18600 events=18614 rebuilt_rows=18600 missing=0 extra=0 different=0
+PASS  rows: snapshot tables=7 done=7 reads=18600 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  rows: 1836 rows sent again by the stream are equal to their READ, value by value, in the same schema version; 7 tables, 7 schema versions
+PASS  rows: one row's events in order (READ UPDATE DELETE); state tables=7 source_rows=18550 events=20459 rebuilt_rows=18550 missing=0 extra=0 different=0
+PASS  rows: snapshot tables=7 done=7 reads=18600 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0; a second start reads nothing
+PASS  never: CDC_SNAPSHOT=never created the slot and delivered what came after it, no row from before
+PASS  ddl: a table rewritten after the snapshot was made and before it was read: the snapshot was taken again, 1000 of 1000 rows read with the new type; state tables=5 source_rows=1000 events=1010 rebuilt_rows=1000 missing=0 extra=0 different=0
+PASS  wait: an ALTER TABLE waited for the locks of the first reader of four: the snapshot was given up once and taken again, the statement went through, 1000 of 1000 rows read with the new type; state tables=5 source_rows=1000 events=1010 rebuilt_rows=1000 missing=0 extra=0 different=0
+PASS  i7: tables and catalog of the source are the same before and after the first start; no transaction ID was used; 112 bytes of WAL (two slots created); 18600 rows read; no session left
+PASS  load: run 1 before the slot (643 transactions), run 2 during the snapshot (447 of 636 in the stream), run 3 after it (641); 29411 READ events of 20 tables
+PASS  load: state tables=28 source_rows=66395 events=68291 rebuilt_rows=66395 missing=0 extra=0 different=0
+PASS  load: snapshot tables=20 done=20 reads=29411 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  load: journal transactions=1484 committed=1279 rolled_back=205 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0 before_snapshot=832
+PASS  load: journal transactions=740 committed=641 rolled_back=99 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  load: events from=0/27E6298 upto=0/2DF3938 reference_transactions=641 reference_events=19737 sink_transactions=641 sink_events=19737 missing=0 extra=0 different=0 misordered=0
+PASS  load: schemas tables=28 versions=68 events=68291 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+ALL PASS: rows never ddl wait load i7
+```
+
+**`sh scripts/snapshot.sh` 여섯 번** (나머지 워커가 기다리지 않고 동시에 잠그게 고친 뒤. 워커 4개. 여섯 번의 마지막 줄과 첫 실행의 전체)
+
+```text
+ALL PASS: rows never ddl wait load i7
+ALL PASS: rows never ddl wait load i7
+ALL PASS: rows never ddl wait load i7
+ALL PASS: rows never ddl wait load i7
+ALL PASS: rows never ddl wait load i7
+ALL PASS: rows never ddl wait load i7
+```
+
+```text
+PASS  rows: 18600 rows of 7 tables read; state tables=7 source_rows=18600 events=18614 rebuilt_rows=18600 missing=0 extra=0 different=0
+PASS  rows: snapshot tables=7 done=7 reads=18600 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  rows: 1836 rows sent again by the stream are equal to their READ, value by value, in the same schema version; 7 tables, 7 schema versions
+PASS  rows: one row's events in order (READ UPDATE DELETE); state tables=7 source_rows=18550 events=20459 rebuilt_rows=18550 missing=0 extra=0 different=0
+PASS  rows: snapshot tables=7 done=7 reads=18600 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0; a second start reads nothing
+PASS  never: CDC_SNAPSHOT=never created the slot and delivered what came after it, no row from before
+PASS  ddl: a table rewritten after the snapshot was made and before it was read: the snapshot was taken again, 1000 of 1000 rows read with the new type; state tables=5 source_rows=1000 events=1010 rebuilt_rows=1000 missing=0 extra=0 different=0
+PASS  wait: an ALTER TABLE waited for the locks of the first reader of four: the snapshot was given up once and taken again, the statement went through, 1000 of 1000 rows read with the new type; state tables=5 source_rows=1000 events=1010 rebuilt_rows=1000 missing=0 extra=0 different=0
+PASS  i7: tables and catalog of the source are the same before and after the first start; no transaction ID was used; 112 bytes of WAL (two slots created); 18600 rows read; no session left
+PASS  load: run 1 before the slot (639 transactions), run 2 during the snapshot (447 of 636 in the stream), run 3 after it (641); 29409 READ events of 20 tables
+PASS  load: state tables=28 source_rows=66391 events=68291 rebuilt_rows=66391 missing=0 extra=0 different=0
+PASS  load: snapshot tables=20 done=20 reads=29409 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  load: journal transactions=1484 committed=1275 rolled_back=209 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0 before_snapshot=828
+PASS  load: journal transactions=740 committed=641 rolled_back=99 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  load: events from=0/2800A28 upto=0/2DF2C78 reference_transactions=641 reference_events=19742 sink_transactions=641 sink_events=19742 missing=0 extra=0 different=0 misordered=0
+PASS  load: schemas tables=28 versions=68 events=68291 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+ALL PASS: rows never ddl wait load i7
+```
+
+**변이: 나머지 워커의 잠금을 기다리는 잠금으로 되돌리고 `ONLY=wait sh scripts/snapshot.sh`**
+
+```text
+FAIL  wait: the snapshot was not finished
+```
+
+**`make snapshot-bench`, 첫 실행** (200만 행. 스크립트의 오류로 `wal`과 `frozen`이 청크 4,096블록으로 실행됐다: 그 두 부분의 RSS는 기본 설정의 값이 아니다)
+
+```text
+RESULT  rows  2000000
+RESULT  table: blocks  32787
+RESULT  COPY of the table to /dev/null in the server: seconds  0.43
+RESULT  COPY of the table to /dev/null in the server: seconds  0.39
+RESULT  1 reader(s), chunks of default blocks: seconds  22.808
+RESULT  1 reader(s), chunks of default blocks: rows/s  87688
+RESULT  1 reader(s), chunks of default blocks: peak RSS MB  36
+RESULT  2 reader(s), chunks of default blocks: seconds  23.464
+RESULT  2 reader(s), chunks of default blocks: rows/s  85236
+RESULT  2 reader(s), chunks of default blocks: peak RSS MB  46
+RESULT  4 reader(s), chunks of default blocks: seconds  23.546
+RESULT  4 reader(s), chunks of default blocks: rows/s  84940
+RESULT  4 reader(s), chunks of default blocks: peak RSS MB  61
+RESULT  8 reader(s), chunks of default blocks: seconds  23.87
+RESULT  8 reader(s), chunks of default blocks: rows/s  83787
+RESULT  8 reader(s), chunks of default blocks: peak RSS MB  95
+RESULT  4 readers, chunks of 64 blocks: seconds  24.227
+RESULT  4 readers, chunks of 64 blocks: rows/s  82552
+RESULT  4 readers, chunks of 64 blocks: peak RSS MB  18
+RESULT  4 readers, chunks of 512 blocks: seconds  22.386
+RESULT  4 readers, chunks of 512 blocks: rows/s  89341
+RESULT  4 readers, chunks of 512 blocks: peak RSS MB  64
+RESULT  4 readers, chunks of 4096 blocks: seconds  24.571
+RESULT  4 readers, chunks of 4096 blocks: rows/s  81396
+RESULT  4 readers, chunks of 4096 blocks: peak RSS MB  378
+RESULT  4 readers with a writer (one row each 5 ms): seconds  22.876
+RESULT  4 readers with a writer (one row each 5 ms): rows/s  87427
+RESULT  4 readers with a writer (one row each 5 ms): peak RSS MB  380
+RESULT  4 readers with a writer: WAL the slot kept at the end of the snapshot, bytes  658592
+RESULT  4 readers, the sink paused for 20 s: seconds  46.632
+RESULT  4 readers, the sink paused for 20 s: rows/s  42889
+RESULT  4 readers, the sink paused for 20 s: peak RSS MB  378
+FAIL  frozen: peak RSS 378 MB, the bound is 300 MB
+```
+
+**`make snapshot-bench`** (스크립트를 고친 뒤. 200만 행, 32,787블록)
+
+```text
+RESULT  rows  2000000
+RESULT  table: blocks  32787
+RESULT  COPY of the table to /dev/null in the server: seconds  0.38
+RESULT  read without a sink, 1 reader(s), chunks of 64 blocks: seconds  1.741
+RESULT  read without a sink, 2 reader(s), chunks of 64 blocks: seconds  0.746
+RESULT  read without a sink, 4 reader(s), chunks of 64 blocks: seconds  0.355
+RESULT  read without a sink, 8 reader(s), chunks of 64 blocks: seconds  0.188
+RESULT  read without a sink, 1 reader(s), chunks of 512 blocks: seconds  0.706
+RESULT  read without a sink, 2 reader(s), chunks of 512 blocks: seconds  0.443
+RESULT  read without a sink, 4 reader(s), chunks of 512 blocks: seconds  0.222
+RESULT  read without a sink, 8 reader(s), chunks of 512 blocks: seconds  0.142
+RESULT  read without a sink, 1 reader(s), chunks of 4096 blocks: seconds  0.809
+RESULT  read without a sink, 2 reader(s), chunks of 4096 blocks: seconds  0.469
+RESULT  read without a sink, 4 reader(s), chunks of 4096 blocks: seconds  0.267
+RESULT  read without a sink, 8 reader(s), chunks of 4096 blocks: seconds  0.201
+RESULT  1 reader(s), chunks of 512 blocks: seconds  22.555
+RESULT  1 reader(s), chunks of 512 blocks: rows/s  88672
+RESULT  1 reader(s), chunks of 512 blocks: peak RSS MB  37
+RESULT  2 reader(s), chunks of 512 blocks: seconds  22.655
+RESULT  2 reader(s), chunks of 512 blocks: rows/s  88280
+RESULT  2 reader(s), chunks of 512 blocks: peak RSS MB  45
+RESULT  4 reader(s), chunks of 512 blocks: seconds  22.178
+RESULT  4 reader(s), chunks of 512 blocks: rows/s  90179
+RESULT  4 reader(s), chunks of 512 blocks: peak RSS MB  64
+RESULT  8 reader(s), chunks of 512 blocks: seconds  22.872
+RESULT  8 reader(s), chunks of 512 blocks: rows/s  87443
+RESULT  8 reader(s), chunks of 512 blocks: peak RSS MB  91
+RESULT  4 readers, chunks of 64 blocks: seconds  24.415
+RESULT  4 readers, chunks of 64 blocks: rows/s  81916
+RESULT  4 readers, chunks of 64 blocks: peak RSS MB  18
+RESULT  4 readers, chunks of 512 blocks: seconds  22.82
+RESULT  4 readers, chunks of 512 blocks: rows/s  87642
+RESULT  4 readers, chunks of 512 blocks: peak RSS MB  62
+RESULT  4 readers, chunks of 4096 blocks: seconds  25.434
+RESULT  4 readers, chunks of 4096 blocks: rows/s  78634
+RESULT  4 readers, chunks of 4096 blocks: peak RSS MB  378
+RESULT  4 readers with a writer (one row each 5 ms): seconds  21.928
+RESULT  4 readers with a writer (one row each 5 ms): rows/s  91207
+RESULT  4 readers with a writer (one row each 5 ms): peak RSS MB  61
+RESULT  4 readers with a writer: WAL the slot kept at the end of the snapshot, bytes  633680
+RESULT  4 readers, the sink paused for 20 s: seconds  45.682
+RESULT  4 readers, the sink paused for 20 s: rows/s  43780
+RESULT  4 readers, the sink paused for 20 s: peak RSS MB  62
+PASS  frozen: 2000000 rows with the sink paused for 20 s: peak RSS 62 MB, below 300 MB; no restart
+DONE
+```
+
+**`ROWS=10000000 ONLY="copy frozen" sh scripts/snapshot-bench.sh`** (조건 8)
+
+```text
+RESULT  rows  10000000
+RESULT  table: blocks  163935
+RESULT  COPY of the table to /dev/null in the server: seconds  1.97
+RESULT  COPY of the table to /dev/null in the server: seconds  1.98
+RESULT  4 readers, the sink paused for 20 s: seconds  134.891
+RESULT  4 readers, the sink paused for 20 s: rows/s  74133
+RESULT  4 readers, the sink paused for 20 s: peak RSS MB  63
+PASS  frozen: 10000000 rows with the sink paused for 20 s: peak RSS 63 MB, below 300 MB; no restart
+DONE
+```
+
+**회귀** (Step 4의 마지막 코드. `make sim` 뒤에 `make verify BIG_ROWS=100000 ROUNDS=6 QUIET_SECS=120`과 `make kafka-sink`를 함께, 이어서 `make faults`, `make snapshot`)
+
+`make sim`
+
+```text
+		--test simulation seeds_hold_the_invariants -- --nocapture
+simulation: seeds 1..5001 run, 0 failed
+test seeds_hold_the_invariants ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 3.86s
+```
+
+`make verify …`
+
+```text
+PASS  4 idle advance: slot moved from 0/199C328 to 0/19EA900 with no row events
+PASS  msg: four logical messages, in and outside transactions, were dropped; the row beside them was stored
+PASS  6 reconnect: recovered from walsender, sink connection, source restart and sink restart (4 restarts)
+PASS  5 backpressure: sink blocked 15 s, same connection, 30000 rows stored afterwards
+PASS  graceful stop: exit 0, slot position equals checkpoint
+PASS  3 crash safety: 6 crashes under load, 31410 events, state identical
+PASS  9 large transaction: 100000 rows in 6 s, peak RSS 15 MB
+PASS  separation: no row_events or row_checkpoint in the source
+PASS  schema: 131410 events of format 2, numbers as numbers, all pointing to one version that equals the catalog
+PASS  role: the pipeline ran as cdc_replicator; it may read the published tables; the server refuses it another table, writing and creating objects; the roles own nothing
+PASS  match: refused an empty sink, a sink of another source, another timeline, a source taken back, the source as its own sink, and a source without the publication
+PASS  one: second pipeline ended after 31 s, start right after kill -9, superseded pipeline ended at its commit, and while idle at its restart
+PASS  8 start check: refused, slot ahead of checkpoint
+PASS  7 slot invalidation: running consumer exited with 1, restart refused
+PASS  hang: source frozen, then sink frozen, each until 15 s after the pipeline noticed (limits: 10 s of silence, 30 s for a call); restarted 2 and 2 times, caught up, state identical
+PASS  quiet: 120 s on an idle source with wal_sender_timeout=10s: no restart, same connection
+PASS  multi: 4 rows of 26 typed columns; a transaction over three kinds of identity in order (orders UPDATE, order_items UPDATE, order_items UPDATE, accounts UPDATE, accounts UPDATE, order_items DELETE, accounts DELETE); TRUNCATE of two published tables as two events
+PASS  multi: events from=0/199C328 upto=0/19A1800 reference_transactions=5 reference_events=21 sink_transactions=5 sink_events=21 missing=0 extra=0 different=0 misordered=0
+PASS  multi: state tables=4 source_rows=2 events=21 rebuilt_rows=2 missing=0 extra=0 different=0; schemas tables=4 versions=4 events=21 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  ddl: a crash at each of four points of the transaction that uses a schema first left one version each; 13 versions of one table through added, dropped and re-added columns, a wider type, two identities and a new name; events from=0/19A2D30 upto=0/19B1740 reference_transactions=13 reference_events=17 sink_transactions=13 sink_events=17 missing=0 extra=0 different=0 misordered=0; state tables=5 source_rows=8 events=17 rebuilt_rows=8 missing=0 extra=0 different=0
+PASS  ddl: after ADD COLUMN DEFAULT and RENAME COLUMN the events are still the server's (reference_events=19 sink_transactions=15 sink_events=19 missing=0 extra=0 different=0 misordered=0); the rebuilt state differs, as the spec says
+PASS  load: two runs of seed 1 sent the same SQL; load seed=1 run=1 sessions=6 transactions=1800 committed=1548 rolled_back=252 failed=30 unknown=0 reconnects=0 ddl=55 seconds=9.5; 186842 events, state identical; 415 transactions spilled to disk, 338 long values
+PASS  load: events from=0/199C328 upto=0/456C238 reference_transactions=1422 reference_events=186842 sink_transactions=1422 sink_events=186842 missing=0 extra=0 different=0 misordered=0
+PASS  load: journal transactions=1674 committed=1422 rolled_back=252 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  load: 14 not delivered, 70 changed keys, 47 TRUNCATE, 16 tables, 277 transactions of three tables or more; schemas tables=16 versions=71 events=186842 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  i7 idle source: 0 bytes of WAL in 45 s without the pipeline, 0 with it; the slot advanced meanwhile
+ALL PASS: 4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi ddl load i7
+```
+
+`make kafka-sink` (`make verify`와 함께 돌았다): **실패**
+
+```text
+PASS  contract: 10 scenarios on the broker: commit, what is not committed, a position that moved, one writer, a transaction open for too long, schema versions, partitions and TRUNCATE, a sink that was not set up, a record that is too large, two tables for one topic
+PASS  new: rounds=20 refused=0 written=5220 read=5220 missing=0 missing_first_of_topic=0; topics of 64 partitions created inside the transaction that wrote to them, the broker on 0.25 CPU; it turned down 4266 requests for a partition it had not opened yet, and the client assumed nothing
+PASS  setup: two compacted topics and the first position record at the slot's position 0/1999998; a second setup changes nothing; a sink that was not set up, a prefix with a dot and a broker that does not answer (5 s) are refused
+PASS  events: 46 events of three tables in topics of 3 partitions; no key and partition 0 for identity FULL; 30 keys in the partitions Kafka's Java client chooses; a changed key is one event under the old key; order within each partition; TRUNCATE once in every partition; a changed schema is version 2, once
+FAIL  crash mid-sink: a consumer of everything reads 0 events that were sent, expected 6
+```
+
+`make kafka-sink ONLY="crash"` 다섯 번, 다른 실행 없이
+
+```text
+ALL PASS: crash
+ALL PASS: crash
+ALL PASS: crash
+ALL PASS: crash
+ALL PASS: crash
+```
+
+`make kafka-sink`, 다른 실행 없이
+
+```text
+PASS  contract: 10 scenarios on the broker: commit, what is not committed, a position that moved, one writer, a transaction open for too long, schema versions, partitions and TRUNCATE, a sink that was not set up, a record that is too large, two tables for one topic
+PASS  new: rounds=20 refused=0 written=5220 read=5220 missing=0 missing_first_of_topic=0; topics of 64 partitions created inside the transaction that wrote to them, the broker on 0.25 CPU; it turned down 4656 requests for a partition it had not opened yet, and the client assumed nothing
+PASS  setup: two compacted topics and the first position record at the slot's position 0/1999998; a second setup changes nothing; a sink that was not set up, a prefix with a dot and a broker that does not answer (5 s) are refused
+PASS  events: 46 events of three tables in topics of 3 partitions; no key and partition 0 for identity FULL; 30 keys in the partitions Kafka's Java client chooses; a changed key is one event under the old key; order within each partition; TRUNCATE once in every partition; a changed schema is version 2, once
+PASS  crash: the pipeline ended at each of the four points and the next run went on: 28 events are read, none twice; before the commit none of them was read, after it all; the 6 events of the commit that was interrupted are in the log twice for a consumer that does not ask for committed records; the verifier refuses to read while that transaction is open
+PASS  crash: kafka topics=4 partitions=8 records=28 events=28 schemas=2 position=0/19F91D0 uncommitted=7 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  batch: 40 waiting source transactions of 25 rows were 40 Kafka transactions with CDC_BATCH_ROWS=1 and 1 with the default of 1000; 4000 events are read, none twice; a limit of 0 is refused
+FAIL  one: a superseded pipeline started again 1 times (busy)
+```
+
+`make faults`
+
+```text
+PASS  crash: the pipeline died at four points and by a signal, and went on each time
+PASS  servers: walsender ended, source restarted with 1 transactions open, sink restarted; 3 restarts so far
+PASS  down: sink unreachable for 60 s, the pipeline kept trying; the log reported up to 8659216 bytes of WAL kept
+PASS  net source: silent both ways, one way each, 300 ms late, 20 kB/s, reset; 12 restarts so far
+PASS  net sink: silent both ways, one way each, 300 ms late, 20 kB/s, reset; 16 restarts so far
+PASS  load: 25 runs, 4 reconnects of its sessions, 0 transactions with unknown outcome; the pipeline restarted 16 times
+PASS  state tables=204 source_rows=84537 events=104209 rebuilt_rows=84537 missing=0 extra=0 different=0
+PASS  events from=0/19999D0 upto=0/59E7E68 reference_transactions=11825 reference_events=104209 sink_transactions=11825 sink_events=104209 missing=0 extra=0 different=0 misordered=0
+PASS  journal transactions=13778 committed=11825 rolled_back=1953 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  schemas tables=204 versions=698 events=104209 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+ALL PASS: crash servers down net
+```
+
+`make snapshot`
+
+```text
+PASS  rows: 18600 rows of 7 tables read; state tables=7 source_rows=18600 events=18614 rebuilt_rows=18600 missing=0 extra=0 different=0
+PASS  rows: snapshot tables=7 done=7 reads=18600 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  rows: 1836 rows sent again by the stream are equal to their READ, value by value, in the same schema version; 7 tables, 7 schema versions
+PASS  rows: one row's events in order (READ UPDATE DELETE); state tables=7 source_rows=18550 events=20459 rebuilt_rows=18550 missing=0 extra=0 different=0
+PASS  rows: snapshot tables=7 done=7 reads=18600 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0; a second start reads nothing
+PASS  never: CDC_SNAPSHOT=never created the slot and delivered what came after it, no row from before
+PASS  ddl: a table rewritten after the snapshot was made and before it was read: the snapshot was taken again, 1000 of 1000 rows read with the new type; state tables=5 source_rows=1000 events=1010 rebuilt_rows=1000 missing=0 extra=0 different=0
+PASS  wait: an ALTER TABLE waited for the locks of the first reader of four: the snapshot was given up once and taken again, the statement went through, 1000 of 1000 rows read with the new type; state tables=5 source_rows=1000 events=1010 rebuilt_rows=1000 missing=0 extra=0 different=0
+PASS  i7: tables and catalog of the source are the same before and after the first start; no transaction ID was used; 112 bytes of WAL (two slots created); 18600 rows read; no session left
+PASS  load: run 1 before the slot (639 transactions), run 2 during the snapshot (442 of 634 in the stream), run 3 after it (643); 29413 READ events of 20 tables
+PASS  load: state tables=28 source_rows=66391 events=68287 rebuilt_rows=66391 missing=0 extra=0 different=0
+PASS  load: snapshot tables=20 done=20 reads=29413 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  load: journal transactions=1484 committed=1273 rolled_back=211 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0 before_snapshot=831
+PASS  load: journal transactions=740 committed=643 rolled_back=97 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  load: events from=0/27E95B8 upto=0/2DFB310 reference_transactions=643 reference_events=19751 sink_transactions=643 sink_events=19751 missing=0 extra=0 different=0 misordered=0
+PASS  load: schemas tables=28 versions=68 events=68287 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+ALL PASS: rows never ddl wait load i7
+```
+
+**`make kafka-sink`의 실패의 원인: `new`가 브로커의 CPU 제한을 풀지 않았다**
+
+`make kafka-sink`, 다른 실행 없이 두 번째(멈춘 시간을 스크립트가 재게 한 뒤)
+
+```text
+FAIL  one: the pipeline was stopped for 52 s while another one took the sink; the check needs less than 45 s
+```
+
+`make kafka-sink ONLY="one"` 세 번: 통과(109, 111, 109초)
+
+```text
+ALL PASS: one
+ALL PASS: one
+ALL PASS: one
+```
+
+`make kafka-sink ONLY="new one"` (파이프라인을 멈춘 뒤 각 단계가 끝난 시각)
+
+```text
+FAIL  one: the pipeline was stopped for 47 s while another one took the sink; the check needs less than 45 s
+3 s after the stop: position read
+17 s after the stop: record written
+18 s after the stop: position read again
+32 s after the stop: topic for the other producer
+47 s after the stop: producer with the sink's id
+```
+
+새 브로커에서 `kafka-topics.sh --list` 한 번의 시간, 그리고 `docker update --cpus 0` 뒤의 `docker inspect -f '{{.HostConfig.NanoCpus}} {{.HostConfig.CpuQuota}} {{.HostConfig.CpuPeriod}}'`
+
+```text
+fresh: 1 s
+limited: 15 s
+after --cpus 0: 19 s
+250000000 0 0
+with 1280 partitions: 35 s
+again: 39 s
+```
+
+`make kafka-sink` (제한을 CPU 수로 되돌리고 값을 확인하게 고친 뒤)
+
+```text
+PASS  contract: 10 scenarios on the broker: commit, what is not committed, a position that moved, one writer, a transaction open for too long, schema versions, partitions and TRUNCATE, a sink that was not set up, a record that is too large, two tables for one topic
+PASS  new: rounds=20 refused=0 written=5220 read=5220 missing=0 missing_first_of_topic=0; topics of 64 partitions created inside the transaction that wrote to them, the broker on 0.25 CPU; it turned down 4263 requests for a partition it had not opened yet, and the client assumed nothing
+PASS  setup: two compacted topics and the first position record at the slot's position 0/1999998; a second setup changes nothing; a sink that was not set up, a prefix with a dot and a broker that does not answer (5 s) are refused
+PASS  events: 46 events of three tables in topics of 3 partitions; no key and partition 0 for identity FULL; 30 keys in the partitions Kafka's Java client chooses; a changed key is one event under the old key; order within each partition; TRUNCATE once in every partition; a changed schema is version 2, once
+PASS  crash: the pipeline ended at each of the four points and the next run went on: 28 events are read, none twice; before the commit none of them was read, after it all; the 6 events of the commit that was interrupted are in the log twice for a consumer that does not ask for committed records; the verifier refuses to read while that transaction is open
+PASS  crash: kafka topics=4 partitions=8 records=28 events=28 schemas=2 position=0/19F1808 uncommitted=7 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  batch: 40 waiting source transactions of 25 rows were 40 Kafka transactions with CDC_BATCH_ROWS=1 and 1 with the default of 1000; 4000 events are read, none twice; a limit of 0 is refused
+PASS  one: a pipeline whose sink another pipeline opened ended as superseded at its next commit, at its next idle advance, and at its restart before opening the sink; it did not start again and did not write the position record; the next pipeline went on and no event is read twice
+PASS  multi: 4 rows of 26 typed columns; a transaction over three kinds of identity in order (orders UPDATE, order_items UPDATE, order_items UPDATE, accounts UPDATE, accounts UPDATE, order_items DELETE, accounts DELETE); TRUNCATE of two published tables as two events, each in every partition
+PASS  multi: kafka topics=6 partitions=14 records=27 events=21 schemas=4 position=0/19A1838 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  multi: events from=0/199C328 upto=0/19A1838 reference_transactions=5 reference_events=21 sink_transactions=5 sink_events=21 missing=0 extra=0 different=0 misordered=0
+PASS  multi: state tables=4 source_rows=2 events=21 rebuilt_rows=2 missing=0 extra=0 different=0; schemas tables=4 versions=4 events=21 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  load (1 partition(s)): load seed=1 run=1 sessions=6 transactions=1800 committed=1553 rolled_back=247 failed=24 unknown=0 reconnects=0 ddl=55 seconds=9.1
+PASS  load (1 partition(s)): kafka topics=18 partitions=18 records=186829 events=186829 schemas=71 position=0/452FC60 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  load (1 partition(s)): state tables=16 source_rows=184301 events=186829 rebuilt_rows=184301 missing=0 extra=0 different=0
+PASS  load (1 partition(s)): events from=0/19999D0 upto=0/452FC60 reference_transactions=1427 reference_events=186829 sink_transactions=1427 sink_events=186829 missing=0 extra=0 different=0 misordered=0
+PASS  load (1 partition(s)): journal transactions=1674 committed=1427 rolled_back=247 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  load (1 partition(s)): 14 not delivered, 71 changed keys, 45 TRUNCATE, 16 tables; schemas tables=16 versions=71 events=186829 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  load (3 partition(s)): load seed=1 run=1 sessions=6 transactions=1800 committed=1549 rolled_back=251 failed=26 unknown=0 reconnects=0 ddl=55 seconds=8.3
+PASS  load (3 partition(s)): kafka topics=18 partitions=50 records=186894 events=186800 schemas=71 position=0/4526778 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  load (3 partition(s)): state tables=16 source_rows=184303 events=186800 rebuilt_rows=184303 missing=0 extra=0 different=0
+PASS  load (3 partition(s)): events from=0/19999D0 upto=0/4526778 reference_transactions=1423 reference_events=186800 sink_transactions=1423 sink_events=186800 missing=0 extra=0 different=0 misordered=0
+PASS  load (3 partition(s)): journal transactions=1674 committed=1423 rolled_back=251 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  load (3 partition(s)): 10 not delivered, 70 changed keys, 47 TRUNCATE, 16 tables; schemas tables=16 versions=71 events=186800 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  undamaged: kafka topics=5 partitions=11 records=94 events=92 schemas=3 position=0/199D470 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  an event that is in its partition twice is reported: duplicated=1
+PASS  an event that is also in another partition is reported: misplaced=1 split=1, as read twice, and as out of order behind the later events of that partition
+PASS  an event of an earlier transaction after a later one is reported: misordered=2
+PASS  a record whose key is not the key of its event is reported: malformed=1
+PASS  a TRUNCATE that is not in every partition is reported: truncate_copies=1
+PASS  a copy with another content that was never committed is reported: changed=1 (and not as read twice)
+PASS  a transaction that is open is not read past: exit code 2 until the broker ended it
+PASS  a schema version that is recorded twice is reported: schema_twice=1
+PASS  an event beyond the position the sink recorded is reported: ahead=1
+PASS  a position that moved back is reported: position_back=1
+ALL PASS: contract new setup events crash batch one multi load damage
+```
+
+`make kafka-faults` (런타임을 멀티스레드로 바꾼 뒤의 Kafka 경로, 2026-12-24)
+
+```text
+PASS  crash: the pipeline died at four points and by a signal, and went on each time
+PASS  servers: walsender ended, source restarted with 2 transactions open, broker restarted (0 restarts of the pipeline) and killed (0); 2 restarts so far
+PASS  down: broker unreachable for 60 s, the pipeline stayed and went on afterwards (3 restarts meanwhile)
+PASS  net source: silent both ways, one way each, 300 ms late, 20 kB/s, reset; 9 restarts so far
+PASS  net sink: silent both ways, one way each, 300 ms late, 20 kB/s, reset; 12 restarts so far
+PASS  two: a second pipeline opened the sink of a pipeline that was frozen; when that one woke up it ended as superseded (exit code 1), and the second went on
+PASS  big: 1000000 rows in one transaction while the broker was frozen for 40 s; stored 69 s after the transaction, 3 restarts; peak RSS 87 MB while frozen, 88 MB in all
+PASS  load: 26 runs, 4 reconnects of its sessions, 0 transactions with unknown outcome; the pipeline restarted 16 times
+PASS  kafka topics=214 partitions=638 records=1109685 events=1108747 schemas=723 position=0/1027EB28 uncommitted=21 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  state tables=212 source_rows=1088384 events=1108747 rebuilt_rows=1088384 missing=0 extra=0 different=0
+PASS  events from=0/19999D0 upto=0/1027EB28 reference_transactions=12300 reference_events=1108747 sink_transactions=12300 sink_events=1108747 missing=0 extra=0 different=0 misordered=0
+PASS  journal transactions=14340 committed=12299 rolled_back=2041 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  schemas tables=212 versions=723 events=1108747 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+ALL PASS: crash servers down net two big
+```
+
 ## CI
 
 | 커밋 | 내용 | 실행 | 결과 |
@@ -918,3 +1498,4 @@ ALL PASS: crash servers down net two big
 | `b404170` | Step 2 | 50771112619 | **실패**: `sim`(8개 시드가 제한 시간 안에 끝나지 않았다. 시뮬레이션의 제한이 짧았다). `check`, `verify`, `faults`, `kafka-sink`, `kafka-faults`는 통과 |
 | `554a53f` | Step 2 뒤 | 50936436462 | **실패**: `kafka-sink`(`load (3)`: 이벤트 1건이 Kafka에 없다. 새 토픽의 첫 레코드). `check`, `sim`, `verify`, `faults`, `kafka-faults`는 통과 |
 | `4ce99b6` | Step 3 | 50974722487 | **실패**: `kafka-faults`(이벤트 1건이 Kafka에 없다. 새 토픽의 첫 레코드. 브로커 덤프가 남았다). `check`, `sim`, `verify`, `faults`, `kafka-sink`는 통과 |
+| `db6e406`, `6a11384` | Step 3 뒤: Kafka의 누락을 고침, README | 51023643523 | 여섯 작업 통과. `new`가 CI에서 처음 돌았다: `rounds=20 refused=0 written=5220 read=5220 missing=0`, 브로커의 거절 2,870번. `kafka-sink` 작업은 18분 14초 |

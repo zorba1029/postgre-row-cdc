@@ -9,7 +9,7 @@ mod source;
 pub mod streaming;
 mod types;
 
-pub use snapshot::{PgSnapshot, CHUNK_BLOCKS};
+pub use snapshot::{PgSnapshot, CHUNK_BLOCKS, WORKERS};
 pub use source::PgSource;
 
 use anyhow::{anyhow, Context};

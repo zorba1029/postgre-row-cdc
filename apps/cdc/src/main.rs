@@ -38,8 +38,11 @@ cdc [--once] [--crash-at before-sink|mid-sink|after-sink|after-feedback]
                         tables have; never: it creates the slot and delivers changes only
   CDC_SNAPSHOT_CHUNK_BLOCKS
                         blocks of a table a snapshot reads and stores at a time (default 512)
+  CDC_SNAPSHOT_WORKERS  connections to the source that read a snapshot (default 4)
   CDC_SNAPSHOT_TEST_PAUSE_MS
                         for tests: wait this long between making a snapshot and locking the tables
+  CDC_SNAPSHOT_TEST_LOCK_PAUSE_MS
+                        for tests: wait this long between the locks of the first reader and the next
   CDC_KAFKA_PARTITIONS, CDC_KAFKA_REPLICATION
                         a Kafka sink: of the topics it creates for tables (default 1, 1)
   CDC_KAFKA_TXN_TIMEOUT_MS
@@ -153,6 +156,16 @@ fn chunk_blocks() -> Result<u32> {
     Ok(blocks.unwrap_or(source_postgres::CHUNK_BLOCKS))
 }
 
+/// Connections that read a snapshot.
+fn snapshot_workers() -> Result<u32> {
+    let workers = kafka::var::<u32>("CDC_SNAPSHOT_WORKERS")?;
+    ensure!(
+        workers != Some(0),
+        "CDC_SNAPSHOT_WORKERS must be at least 1"
+    );
+    Ok(workers.unwrap_or(source_postgres::WORKERS))
+}
+
 fn stream(once: bool, crash_at: Option<Point>) -> Result<()> {
     let seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -166,7 +179,10 @@ fn stream(once: bool, crash_at: Option<Point>) -> Result<()> {
     let settings = settings()?;
     // One name per process: start time and process id.
     let owner = format!("{seed:x}-{}", std::process::id());
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    // Several threads: the readers of a snapshot turn the text of the rows into values at
+    // the same time (notes/v0.7-spec.md 3.8). The engine itself does not rely on it; in the
+    // simulation it runs on one thread.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     if sink.starts_with(sink_kafka::SCHEME) {
@@ -182,8 +198,11 @@ fn stream(once: bool, crash_at: Option<Point>) -> Result<()> {
     }
     ensure_separate(&source, &sink)?;
     let pause = kafka::var::<u64>("CDC_SNAPSHOT_TEST_PAUSE_MS")?.unwrap_or(0);
+    let lock_pause = kafka::var::<u64>("CDC_SNAPSHOT_TEST_LOCK_PAUSE_MS")?.unwrap_or(0);
     let mut connector = connector::PgConnector::new(source, sink, probe, owner, chunk_blocks()?)
-        .snapshot_pause(std::time::Duration::from_millis(pause));
+        .snapshot_pause(std::time::Duration::from_millis(pause))
+        .snapshot_workers(snapshot_workers()?)
+        .snapshot_lock_pause(std::time::Duration::from_millis(lock_pause));
     runtime.block_on(supervisor::run(
         &mut connector,
         settings,

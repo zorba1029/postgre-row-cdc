@@ -358,17 +358,30 @@ cbatch() {
 # that the record that is copied is the newest one. It goes on when `resume` is called.
 another() {
   kill -STOP "$cp"
+  stopped_at=$(date +%s)
+  step() { echo "$(($(date +%s) - stopped_at)) s after the stop: $1" >>"$logs/another"; }
   sleep 1
   now=$(position)
+  step "position read"
   taken=$(($(echo "$now" | field generation) + 1))
   printf 'row_lab_slot\t%s\n' "$(echo "$now" | sed "s/\"generation\":[0-9]*/\"generation\":$taken/; s/\"owner\":\"[^\"]*\"/\"owner\":\"another-pipeline\"/")" |
     kafka console-producer --topic "$PREFIX.checkpoint" --reader-property parse.key=true >/dev/null 2>>"$logs/another"
+  step "record written"
   [ "$(position | field owner)" = another-pipeline ] || fail "one: the record of another pipeline was not written"
+  step "position read again"
   kafka topics --create --if-not-exists --topic scratch.fence --partitions 1 --replication-factor 1 >/dev/null 2>&1
+  step "topic for the other producer"
   kafka producer-perf-test --topic scratch.fence --num-records 1 --record-size 16 --throughput -1 \
     --transactional-id "pg-row-cdc.$PREFIX" >>"$logs/another" 2>&1 || fail "one: no producer with the sink's id"
+  step "producer with the sink's id"
 }
-resume() { kill -CONT "$cp"; }
+# A pipeline that was stopped for longer than the source may be silent (60 s) takes the
+# source for dead when it goes on, and starts again: that is not what is checked here.
+resume() {
+  stopped=$(($(date +%s) - stopped_at))
+  kill -CONT "$cp"
+  [ "$stopped" -lt 45 ] || fail "one: the pipeline was stopped for $stopped s while another one took the sink; the check needs less than 45 s"
+}
 # The source writes a record of its own up to 15 s after the last change, and a pipeline
 # that sees its WAL move stores its position. Wait until nothing is due.
 at_rest() {
@@ -742,7 +755,10 @@ cnew() {
   docker update --cpus "$NEW_CPUS" "$K" >/dev/null || fail "new: the broker's CPU could not be limited"
   rc=0
   repro "$NEW_TOPICS" >"$logs/new" 2>&1 || rc=$?
-  docker update --cpus 0 "$K" >/dev/null || fail "new: the limit of the broker's CPU could not be taken away"
+  # `--cpus 0` leaves the limit as it is: the limit is set to all the CPUs there are.
+  docker update --cpus "$(docker info --format '{{.NCPU}}')" "$K" >/dev/null || fail "new: the limit of the broker's CPU could not be taken away"
+  [ "$(docker inspect -f '{{.HostConfig.NanoCpus}}' "$K")" != "$(docker inspect -f '{{.HostConfig.NanoCpus}}' "$K" | awk -v c="$NEW_CPUS" '{ printf "%d", c * 1000000000 }')" ] ||
+    fail "new: the broker's CPU is still limited to $NEW_CPUS"
   result=$(grep '^RESULT ' "$logs/new" || :)
   turned=$(grep -c 'Not leader for partition' "$logs/new" || :)
   assumed=$(grep -c 'IMPLICITACK' "$logs/new" || :)

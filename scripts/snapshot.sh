@@ -8,6 +8,8 @@
 #   never  CDC_SNAPSHOT=never: the slot is created and no table is read
 #   ddl    a table is rewritten between the snapshot and its first read: the snapshot is
 #          taken again, and no row is lost
+#   wait   a statement that rewrites a table waits for the locks of the first reader, and
+#          the next reader would wait behind it for ever: the snapshot is taken again
 #   load   the seeded workload before the slot, while the snapshot is taken, and afterwards
 #   i7     what the first start writes to the source
 # `load` is run again, up to three times, when the source server itself could not decode the
@@ -20,7 +22,7 @@
 #   SNAPSHOT_WAIT=300  seconds the snapshot of `load` may take
 set -eu
 C=pg-row-cdc-snapshot
-ONLY=${ONLY:-"rows never ddl load i7"}
+ONLY=${ONLY:-"rows never ddl wait load i7"}
 LOAD_SEED=${LOAD_SEED:-1}
 LOAD_SESSIONS=${LOAD_SESSIONS:-4}
 LOAD_TRANSACTIONS=${LOAD_TRANSACTIONS:-200}
@@ -285,6 +287,39 @@ cddl() {
   pass "ddl: a table rewritten after the snapshot was made and before it was read: the snapshot was taken again, 1000 of 1000 rows read with the new type; $(line state state)"
 }
 
+cwait() {
+  pair_start || fail "wait: databases did not start"
+  unstarted wait
+  q "CREATE TABLE public.snap_t(id int PRIMARY KEY, v int);
+     INSERT INTO public.snap_t SELECT g, g FROM generate_series(1, 1000) g;
+     ALTER PUBLICATION row_lab_pub ADD TABLE public.snap_t;
+     GRANT SELECT ON public.snap_t TO cdc_replicator, cdc_verifier"
+  # The pipeline waits after its first reader has locked the tables (a setting for this
+  # test). The statement then waits for that lock, and the lock of the next reader would
+  # wait behind the statement: nobody would go on, and the server sees no deadlock.
+  CDC_SNAPSHOT_WORKERS=4 CDC_SNAPSHOT_TEST_LOCK_PAUSE_MS=4000 consumer_start wait
+  said wait "the first reader has its locks" 60 || fail "wait: the pipeline did not make a snapshot"
+  q "ALTER TABLE public.snap_t ALTER COLUMN v TYPE bigint" >"$logs/wait.alter" 2>&1 &
+  alter=$!
+  said wait "snapshot done" 90 || fail "wait: the snapshot was not finished"
+  wait "$alter" || fail "wait: the ALTER TABLE failed: $(cat "$logs/wait.alter")"
+  caught_up 60 || fail "wait: the pipeline did not reach the stream"
+  again=$(grep -c "a statement waits for the tables of the snapshot" "$logs/wait" || :)
+  [ "$again" = 1 ] || fail "wait: the snapshot was given up for a waiting statement $again times, expected once"
+  [ "$(grep -c "another one is taken" "$logs/wait" || :)" = 1 ] || fail "wait: more than one snapshot was taken again"
+  [ "$(restarts wait)" = 0 ] || fail "wait: the pipeline restarted"
+  snapshot_done wait 5
+  got=$(qs "SELECT count(*) FROM row_events e JOIN row_schemas s USING (relation_oid) WHERE s.table_name = 'snap_t' AND e.event->>'op' = 'READ'")
+  [ "$got" = 1000 ] || fail "wait: $got of 1000 rows of the rewritten table were read"
+  type=$(qs "SELECT c->>'type' FROM row_schemas, jsonb_array_elements(columns) c WHERE table_name = 'snap_t' AND c->>'name' = 'v'")
+  [ "$type" = int8 ] || fail "wait: the column is recorded as $type, not as what it is after the ALTER TABLE"
+  check state state || fail "wait: the state differs"
+  check snapshot snapshot || fail "wait: the snapshot is not in order"
+  check schemas schemas || fail "wait: the record of the schemas is not right"
+  consumer_stop wait
+  pass "wait: an ALTER TABLE waited for the locks of the first reader of four: the snapshot was given up once and taken again, the statement went through, 1000 of 1000 rows read with the new type; $(line state state)"
+}
+
 cload() {
   load="load --seed $LOAD_SEED --sessions $LOAD_SESSIONS --transactions $LOAD_TRANSACTIONS --big-rows $LOAD_BIG_ROWS --two-phase"
   pair_start -c logical_decoding_work_mem=64kB -c max_prepared_transactions=20 -c deadlock_timeout=100ms ||
@@ -387,7 +422,7 @@ ci7() { # condition 9: the first start writes nothing to the source but its slot
   pass "i7: tables and catalog of the source are the same before and after the first start; no transaction ID was used; $wal bytes of WAL (two slots created); $(ops READ) rows read; no session left"
 }
 
-for c in rows never ddl i7; do
+for c in rows never ddl wait i7; do
   if wants $c; then c$c; fi
 done
 # `load` again, with a fresh source, when the source server itself ended.

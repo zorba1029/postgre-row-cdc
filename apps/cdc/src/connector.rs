@@ -66,6 +66,10 @@ pub struct PgConnector {
     chunk_blocks: u32,
     /// For tests: see `PgSnapshot::pause_before_lock`.
     snapshot_pause: std::time::Duration,
+    /// Connections that read a snapshot.
+    snapshot_workers: u32,
+    /// For tests: see `PgSnapshot::pause_between_locks`.
+    snapshot_lock_pause: std::time::Duration,
 }
 
 impl PgConnector {
@@ -87,7 +91,20 @@ impl PgConnector {
             publication: None,
             chunk_blocks,
             snapshot_pause: std::time::Duration::ZERO,
+            snapshot_workers: source_postgres::WORKERS,
+            snapshot_lock_pause: std::time::Duration::ZERO,
         }
+    }
+
+    pub fn snapshot_workers(mut self, workers: u32) -> Self {
+        self.snapshot_workers = workers;
+        self
+    }
+
+    /// For tests: see `PgSnapshot::pause_between_locks`.
+    pub fn snapshot_lock_pause(mut self, pause: std::time::Duration) -> Self {
+        self.snapshot_lock_pause = pause;
+        self
     }
 
     /// For tests: see `PgSnapshot::pause_before_lock`.
@@ -181,8 +198,9 @@ impl Connector for PgConnector {
         // As the sink holds it now that no other pipeline can commit.
         let tables = sink.snapshots().to_vec();
         Ok(Opened {
-            snapshot: PgSnapshot::new(&self.source_url, self.chunk_blocks)
-                .pause_before_lock(self.snapshot_pause),
+            snapshot: PgSnapshot::new(&self.source_url, self.chunk_blocks, self.snapshot_workers)
+                .pause_before_lock(self.snapshot_pause)
+                .pause_between_locks(self.snapshot_lock_pause),
             sink,
             tables,
         })

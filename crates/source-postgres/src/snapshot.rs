@@ -19,8 +19,11 @@
 //! - Rows are read as `COPY` text in chunks of blocks (`ctid` ranges), under the session
 //!   settings of the stream: the text of a value is then what the stream would send.
 //!
-//! One connection reads, one chunk at a time, and a run that is interrupted starts its
-//! tables again under a new snapshot.
+//! Several connections read, each in a transaction that has the same snapshot and holds the
+//! same locks. They take the chunks of one table in turn, a table at a time, and hand the
+//! rows over through a channel that holds one chunk: when the pipeline is slow they wait,
+//! and what is in memory is a chunk for each of them and one more. A run that is
+//! interrupted starts its tables again under a new snapshot.
 use crate::{
     classify,
     streaming::{self, replication_config, PUBLICATION, SESSION_OPTIONS},
@@ -35,11 +38,14 @@ use futures_util::StreamExt;
 use pgwire_replication::{Lsn as WireLsn, ReplicationClient};
 use std::{
     collections::{HashMap, VecDeque},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    },
     time::Duration,
 };
-use tokio::task::JoinHandle;
-use tokio_postgres::{Client, NoTls};
+use tokio::{sync::mpsc, task::JoinHandle};
+use tokio_postgres::{error::SqlState, Client, NoTls};
 use tracing::{debug, info};
 
 /// The types the server names in the stream: those it does not have from its own
@@ -93,6 +99,9 @@ ORDER BY a.attnum";
 /// How often a snapshot is taken again because a table was changed while it was made.
 const ATTEMPTS: u32 = 5;
 
+/// The connections that read, unless the caller says otherwise.
+pub const WORKERS: u32 = 4;
+
 /// What decides how the rows of a table are read: where they are stored, the columns, and
 /// how a row is identified. The same query gives the state at the snapshot in the
 /// transaction that has it, and the state now in any other session.
@@ -139,39 +148,75 @@ struct Table {
 
 enum Step {
     Begin,
-    Chunk(u32),
-    End,
+    /// The readers are at work on the first table.
+    Chunks,
+}
+
+/// A connection whose transaction has the snapshot and the locks, and its task.
+struct Reader {
+    db: Arc<Client>,
+    _connection: JoinHandle<()>,
+}
+
+/// The readers at work on one table. Dropping it stops them.
+struct Reading {
+    chunks: mpsc::Receiver<Result<(u32, Vec<Tuple>)>>,
+    /// Chunks handed over so far.
+    handed: u32,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
 }
 
 pub struct PgSnapshot {
     url: String,
     chunk_blocks: u32,
-    /// The connection whose transaction has the snapshot, and its task.
-    reader: Option<(Client, JoinHandle<()>)>,
+    workers: u32,
+    /// Declared before the connections, so that the tasks stop first.
+    reading: Option<Reading>,
+    readers: Vec<Reader>,
     /// The consistent point of the snapshot.
     at: Lsn,
-    tables: VecDeque<Table>,
+    tables: VecDeque<Arc<Table>>,
     step: Step,
     /// Temporary slots this value has created; each has a name of its own.
     slots: u32,
     /// For tests: how long to wait between making a snapshot and locking the tables.
     pause: Duration,
+    /// For tests: how long to wait between the locks of the first reader and the next.
+    pause_between: Duration,
 }
 
 impl PgSnapshot {
     /// Nothing is connected until it is needed. `url`: the source, as the role of the
     /// pipeline, which must be allowed to read the published tables.
-    pub fn new(url: &str, chunk_blocks: u32) -> Self {
+    pub fn new(url: &str, chunk_blocks: u32, workers: u32) -> Self {
         Self {
             url: url.to_owned(),
             chunk_blocks: chunk_blocks.max(1),
-            reader: None,
+            workers: workers.max(1),
+            reading: None,
+            readers: vec![],
             at: 0,
             tables: VecDeque::new(),
             step: Step::Begin,
             slots: 0,
             pause: Duration::ZERO,
+            pause_between: Duration::ZERO,
         }
+    }
+
+    /// For tests: waits this long after the first reader has its locks, so that a
+    /// statement can be made to wait for them before the next reader asks.
+    pub fn pause_between_locks(mut self, pause: Duration) -> Self {
+        self.pause_between = pause;
+        self
     }
 
     /// For tests: waits this long between making a snapshot and locking the tables, so that
@@ -243,7 +288,8 @@ impl PgSnapshot {
     }
 
     async fn begin(&mut self, wanted: Vec<TableProgress>) -> Result<()> {
-        self.reader = None;
+        self.reading = None;
+        self.readers.clear();
         self.tables.clear();
         self.step = Step::Begin;
         let oids: Vec<u32> = wanted.iter().map(|t| t.table.oid).collect();
@@ -297,21 +343,77 @@ impl PgSnapshot {
                 );
                 tokio::time::sleep(self.pause).await;
             }
-            let (reader, reader_task) = self.session("pg-row-cdc-snapshot").await?;
-            reader
-                .batch_execute(&format!(
+            // Every reader takes the snapshot while the session that exported it is there.
+            let mut readers: Vec<Reader> = vec![];
+            for _ in 0..self.workers {
+                let (db, connection) = self.session("pg-row-cdc-snapshot").await?;
+                db.batch_execute(&format!(
                     "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; \
-                     SET TRANSACTION SNAPSHOT '{snapshot}'; \
-                     LOCK TABLE {} IN ACCESS SHARE MODE",
-                    names.join(", ")
+                     SET TRANSACTION SNAPSHOT '{snapshot}'"
                 ))
                 .await?;
-            // The reader has the snapshot now. The slot is not needed any more, and with its
-            // session it stops holding back the WAL.
+                readers.push(Reader {
+                    db: Arc::new(db),
+                    _connection: connection,
+                });
+            }
+            // The first reader waits for its locks: a statement that changes a table may
+            // be at work, and ends.
+            let lock = format!("LOCK TABLE {} IN ACCESS SHARE MODE", names.join(", "));
+            readers[0].db.batch_execute(&lock).await?;
+            if readers.len() > 1 && !self.pause_between.is_zero() {
+                info!(
+                    pause_ms = self.pause_between.as_millis() as u64,
+                    "test: the first reader has its locks, waiting before the next asks"
+                );
+                tokio::time::sleep(self.pause_between).await;
+            }
+            // The others do not wait. The first one holds the locks, so they could wait only
+            // behind a statement that itself waits for the first (`ALTER TABLE`, TRUNCATE):
+            // a request queues behind a waiting one. That statement would wait for as long
+            // as this snapshot is kept, and the server sees no deadlock in it, because what
+            // the first reader waits for is this process. So the snapshot is let go, the
+            // statement goes through, and another snapshot is taken. All ask at once, right
+            // after the first has its locks: there is one round trip for such a statement
+            // to arrive in.
+            let nowait = format!("{lock} NOWAIT");
+            let asked: Vec<_> = readers[1..]
+                .iter()
+                .map(|reader| {
+                    let (db, nowait) = (reader.db.clone(), nowait.clone());
+                    tokio::spawn(async move { db.batch_execute(&nowait).await })
+                })
+                .collect();
+            let mut waited = false;
+            for locked in asked {
+                match locked
+                    .await
+                    .context("a reader ended while it locked the tables")?
+                {
+                    Ok(()) => {}
+                    Err(e) if e.code() == Some(&SqlState::LOCK_NOT_AVAILABLE) => waited = true,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            // The readers have the snapshot now. The slot is not needed any more, and with
+            // its session it stops holding back the WAL.
             drop(session);
+            if waited {
+                changed = names.clone();
+                info!(
+                    at = %lsn(at),
+                    tables = %names.join(", "),
+                    attempt,
+                    "a statement waits for the tables of the snapshot (DDL or TRUNCATE); \
+                     another one is taken"
+                );
+                continue;
+            }
+            // One snapshot, so every reader sees the same catalog: the first one is asked.
+            let reader = &readers[0].db;
 
             // Nothing changes the tables from here on. What did since the snapshot?
-            let then = definitions(&reader, &oids).await?;
+            let then = definitions(reader, &oids).await?;
             let today = definitions(&now, &oids).await?;
             changed = wanted
                 .iter()
@@ -333,21 +435,57 @@ impl PgSnapshot {
             }
 
             for (table, name) in wanted.iter().zip(&names) {
-                let table = describe(&reader, table.table.oid, name, self.chunk_blocks).await?;
+                let table = describe(reader, table.table.oid, name, self.chunk_blocks).await?;
                 debug!(
                     table = %name,
                     columns = table.relation.columns.len(),
                     chunks = table.chunks,
                     "table of the snapshot"
                 );
-                self.tables.push_back(table);
+                self.tables.push_back(Arc::new(table));
             }
-            info!(at = %lsn(at), %snapshot, tables = self.tables.len(), "snapshot taken");
+            info!(
+                at = %lsn(at),
+                %snapshot,
+                tables = self.tables.len(),
+                readers = readers.len(),
+                "snapshot taken"
+            );
             self.at = at;
-            self.reader = Some((reader, reader_task));
+            self.readers = readers;
             return Ok(());
         }
         Err(Changed(changed.join(", ")).into())
+    }
+
+    /// Sets the readers to work on a table. Each takes the next chunk nobody has taken.
+    fn spread(&self, table: Arc<Table>) -> Reading {
+        let (sender, chunks) = mpsc::channel(1);
+        let next = Arc::new(AtomicU32::new(0));
+        let blocks = self.chunk_blocks;
+        let tasks = self.readers.iter().map(|reader| {
+            let (db, table) = (reader.db.clone(), table.clone());
+            let (next, sender) = (next.clone(), sender.clone());
+            tokio::spawn(async move {
+                loop {
+                    let chunk = next.fetch_add(1, Ordering::Relaxed);
+                    if chunk >= table.chunks {
+                        return;
+                    }
+                    let rows = chunk_rows(&db, &table, chunk, blocks).await;
+                    let failed = rows.is_err();
+                    // Nobody listens any more, or this reader cannot go on.
+                    if sender.send(rows.map(|rows| (chunk, rows))).await.is_err() || failed {
+                        return;
+                    }
+                }
+            })
+        });
+        Reading {
+            chunks,
+            handed: 0,
+            tasks: tasks.collect(),
+        }
     }
 
     async fn read(&mut self) -> Result<Option<Piece>> {
@@ -357,29 +495,42 @@ impl PgSnapshot {
         let oid = table.relation.oid;
         Ok(Some(match self.step {
             Step::Begin => {
-                self.step = match table.chunks {
-                    0 => Step::End,
-                    _ => Step::Chunk(0),
-                };
-                Piece::Begin {
+                ensure!(!self.readers.is_empty(), "`next` before `start`");
+                let begin = Piece::Begin {
                     relation: table.relation.clone(),
                     at: self.at,
                     resumed: false,
-                }
-            }
-            Step::Chunk(chunk) => {
-                let (reader, _) = self.reader.as_ref().context("`next` before `start`")?;
-                let rows = chunk_rows(reader, table, chunk, self.chunk_blocks).await?;
-                self.step = match chunk + 1 < table.chunks {
-                    true => Step::Chunk(chunk + 1),
-                    false => Step::End,
                 };
-                Piece::Chunk { oid, chunk, rows }
+                self.reading = Some(self.spread(table.clone()));
+                self.step = Step::Chunks;
+                begin
             }
-            Step::End => {
-                self.tables.pop_front();
-                self.step = Step::Begin;
-                Piece::End { oid }
+            Step::Chunks => {
+                let reading = self.reading.as_mut().context("no reader is at work")?;
+                // `None`: every reader has ended, and what they read was handed over.
+                match reading.chunks.recv().await {
+                    Some(read) => {
+                        let (chunk, rows) = read?;
+                        reading.handed += 1;
+                        Piece::Chunk { oid, chunk, rows }
+                    }
+                    None => {
+                        // A reader that ended without a word (it panicked) took a chunk
+                        // with it: the table must not be called complete.
+                        ensure!(
+                            reading.handed == table.chunks,
+                            "the readers ended after {} of the {} chunks of {}.{}",
+                            reading.handed,
+                            table.chunks,
+                            table.relation.schema,
+                            table.relation.name
+                        );
+                        self.reading = None;
+                        self.tables.pop_front();
+                        self.step = Step::Begin;
+                        Piece::End { oid }
+                    }
+                }
             }
         }))
     }
@@ -641,8 +792,8 @@ impl Snapshot for PgSnapshot {
     }
 
     async fn close(self) -> Result<(), Error> {
-        // The transaction ends with its connection.
-        drop(self.reader);
+        // The transactions end with their connections.
+        drop(self);
         Ok(())
     }
 }
