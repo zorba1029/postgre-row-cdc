@@ -7,10 +7,14 @@ use cdc_core::{NoProbe, Point, Probe, SLOT};
 use cdc_engine::{supervisor, Settings, SnapshotMode};
 use cdc_telemetry as logging;
 use postgres::{config::Host, Client, NoTls};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicU32, Ordering},
+    Arc,
+};
 use std::{
     env,
     process::ExitCode,
+    str::FromStr,
     time::{SystemTime, UNIX_EPOCH},
 };
 use tracing::{error, info, warn};
@@ -25,7 +29,7 @@ cdc setup [source] --no-slot
 cdc inspect           print the events stored in the sink
 cdc inspect --last N  a Kafka sink: the newest N records of each partition (default 20; 0: all)
 cdc tap [--once]      print the replication stream, store nothing
-cdc [--once] [--crash-at before-sink|mid-sink|after-sink|after-feedback]
+cdc [--once] [--crash-at before-sink|mid-sink|after-sink|after-feedback|after-slot[:N]]
 
   CDC_SOURCE_URL        the database changes are read from, as a role that may replicate
                         and nothing else (`setup source` creates cdc_replicator)
@@ -39,6 +43,8 @@ cdc [--once] [--crash-at before-sink|mid-sink|after-sink|after-feedback]
   CDC_SNAPSHOT_CHUNK_BLOCKS
                         blocks of a table a snapshot reads and stores at a time (default 512)
   CDC_SNAPSHOT_WORKERS  connections to the source that read a snapshot (default 4)
+  CDC_SNAPSHOT_START_SECS  how long creating the slot or a snapshot may wait for the
+                        transactions that are open (default 300); then it is tried again
   CDC_SNAPSHOT_TEST_PAUSE_MS
                         for tests: wait this long between making a snapshot and locking the tables
   CDC_SNAPSHOT_TEST_LOCK_PAUSE_MS
@@ -120,14 +126,63 @@ async fn stop_requested() {
 }
 
 /// `--crash-at`: ends the process with code 86 at one point, to test replay.
-struct CrashProbe(Point);
+struct CrashProbe {
+    point: Point,
+    /// How many times the point is still passed before the process ends there.
+    left: AtomicU32,
+}
+
+impl CrashProbe {
+    fn new(at: CrashAt) -> Self {
+        Self {
+            point: at.point,
+            left: AtomicU32::new(at.nth - 1),
+        }
+    }
+
+    /// True when the process is to end at this point now.
+    fn due(&self, point: Point) -> bool {
+        if point != self.point {
+            return false;
+        }
+        // The count only goes down, so what was read may be stale by one at most when two
+        // threads pass the point at once; they do not: a sink is used by one task.
+        let left = self.left.load(Ordering::SeqCst);
+        if left == 0 {
+            return true;
+        }
+        self.left.store(left - 1, Ordering::SeqCst);
+        false
+    }
+}
 
 impl Probe for CrashProbe {
     fn reached(&self, point: Point) {
-        if point == self.0 {
+        if self.due(point) {
             tracing::warn!(?point, "crash injected; exiting with code 86");
             std::process::exit(86)
         }
+    }
+}
+
+/// `--crash-at POINT[:N]`: the point, and which time it is reached (from 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CrashAt {
+    point: Point,
+    nth: u32,
+}
+
+impl FromStr for CrashAt {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let (point, nth) = match s.split_once(':') {
+            Some((point, nth)) => (point, nth.parse::<u32>().ok().filter(|n| *n > 0)),
+            None => (s, Some(1)),
+        };
+        let point: Point = point.parse()?;
+        let nth = nth.ok_or("a point and, after a colon, which time it is reached (1 or more)")?;
+        Ok(Self { point, nth })
     }
 }
 
@@ -143,6 +198,10 @@ fn settings() -> Result<Settings> {
         Some("never") => SnapshotMode::Never,
         Some(other) => bail!("CDC_SNAPSHOT={other}: initial or never"),
     };
+    if let Some(secs) = kafka::var::<u64>("CDC_SNAPSHOT_START_SECS")? {
+        ensure!(secs > 0, "CDC_SNAPSHOT_START_SECS must be at least 1");
+        settings.snapshot_start = std::time::Duration::from_secs(secs);
+    }
     Ok(settings)
 }
 
@@ -166,13 +225,13 @@ fn snapshot_workers() -> Result<u32> {
     Ok(workers.unwrap_or(source_postgres::WORKERS))
 }
 
-fn stream(once: bool, crash_at: Option<Point>) -> Result<()> {
+fn stream(once: bool, crash_at: Option<CrashAt>) -> Result<()> {
     let seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as u64;
     let probe: Arc<dyn Probe> = match crash_at {
-        Some(point) => Arc::new(CrashProbe(point)),
+        Some(at) => Arc::new(CrashProbe::new(at)),
         None => Arc::new(NoProbe),
     };
     let (source, sink) = (source_url(), sink_url());
@@ -382,7 +441,7 @@ fn inspect(db: &mut Client) -> Result<()> {
 #[derive(Debug, PartialEq)]
 struct Options {
     once: bool,
-    crash_at: Option<Point>,
+    crash_at: Option<CrashAt>,
 }
 
 fn parse(args: &[String]) -> Result<Options> {
@@ -547,9 +606,29 @@ mod tests {
             parse(&args("--once --crash-at mid-sink")).unwrap(),
             Options {
                 once: true,
-                crash_at: Some(Point::MidSink)
+                crash_at: Some(CrashAt {
+                    point: Point::MidSink,
+                    nth: 1
+                })
             }
         );
+        assert_eq!(
+            parse(&args("--crash-at after-sink:3")).unwrap().crash_at,
+            Some(CrashAt {
+                point: Point::AfterSink,
+                nth: 3
+            })
+        );
+    }
+
+    #[test]
+    fn a_crash_point_is_due_at_its_turn_only() {
+        let probe = CrashProbe::new("mid-sink:3".parse().unwrap());
+        assert!(!probe.due(Point::MidSink));
+        assert!(!probe.due(Point::AfterSink));
+        assert!(!probe.due(Point::MidSink));
+        assert!(probe.due(Point::MidSink));
+        assert!(CrashProbe::new("after-slot".parse().unwrap()).due(Point::AfterSlot));
     }
 
     #[test]
@@ -575,6 +654,8 @@ mod tests {
             "--crash-after-sink",
             "--crash-at",
             "--crash-at later",
+            "--crash-at mid-sink:0",
+            "--crash-at mid-sink:x",
             "--fast",
             "setup now",
         ] {

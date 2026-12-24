@@ -1489,6 +1489,147 @@ PASS  schemas tables=212 versions=723 events=1108747 repeated=0 gaps=0 unrecorde
 ALL PASS: crash servers down net two big
 ```
 
+## Step 5: 중단과 재개, 고장 주입
+
+`make snapshot ONLY=crash` (첫 실행, 2026-12-24)
+
+```text
+PASS  crash slot (after-slot): the sink had 0 0 7 tables done, copying, pending; the next start read 7 tables and none that was done; 0 changes made meanwhile came from the stream, the others from the snapshot; state tables=7 source_rows=18596 events=18613 rebuilt_rows=18596 missing=0 extra=0 different=0
+PASS  crash slot: snapshot tables=7 done=7 reads=18596 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  crash begun (after-sink:1): the sink had 0 1 6 tables done, copying, pending; the next start read 7 tables and none that was done; 0 changes made meanwhile came from the stream, the others from the snapshot; state tables=7 source_rows=18596 events=18614 rebuilt_rows=18596 missing=0 extra=0 different=0
+PASS  crash begun: snapshot tables=7 done=7 reads=18596 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  crash chunk-open (mid-sink:3): the sink had 0 1 6 tables done, copying, pending; the next start read 7 tables and none that was done; 0 changes made meanwhile came from the stream, the others from the snapshot; state tables=7 source_rows=18596 events=20095 rebuilt_rows=18596 missing=0 extra=0 different=0
+PASS  crash chunk-open: snapshot tables=7 done=7 reads=20077 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  crash chunk-stored (after-sink:3): the sink had 0 1 6 tables done, copying, pending; the next start read 7 tables and none that was done; 0 changes made meanwhile came from the stream, the others from the snapshot; state tables=7 source_rows=18596 events=21576 rebuilt_rows=18596 missing=0 extra=0 different=0
+PASS  crash chunk-stored: snapshot tables=7 done=7 reads=21558 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  crash between (after-sink:13): the sink had 1 0 6 tables done, copying, pending; the next start read 6 tables and none that was done; 5 changes made meanwhile came from the stream, the others from the snapshot; state tables=7 source_rows=18596 events=18618 rebuilt_rows=18596 missing=0 extra=0 different=0
+PASS  crash between: snapshot tables=7 done=7 reads=18596 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  crash end-open (mid-sink:30): the sink had 6 1 0 tables done, copying, pending; the next start read 1 tables and none that was done; 13 changes made meanwhile came from the stream, the others from the snapshot; state tables=7 source_rows=18596 events=18632 rebuilt_rows=18596 missing=0 extra=0 different=0
+PASS  crash end-open: snapshot tables=7 done=7 reads=18601 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  crash end-stored (after-sink:30): the sink had 7 0 0 tables done, copying, pending; the next start read 0 tables and none that was done; 14 changes made meanwhile came from the stream, the others from the snapshot; state tables=7 source_rows=18596 events=18631 rebuilt_rows=18596 missing=0 extra=0 different=0
+PASS  crash end-stored: snapshot tables=7 done=7 reads=18600 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+ALL PASS: crash
+```
+
+`make snapshot-faults` (첫 전체 실행. `net`의 실패는 시험의 시간 문제였다: 지연을 준 10초 동안 스냅샷이 끝났다)
+
+```text
+PASS  reader: a reading connection ended by the server: 1 restarts; snap_a was not read again (20001 rows); snap_b was begun 2 times and has 28351 READ events for 20018 rows; state tables=6 source_rows=40431 events=49254 rebuilt_rows=40431 missing=0 extra=0 different=0
+PASS  reader: snapshot tables=6 done=6 reads=48654 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  source: the source restarted: 1 restarts; snap_a was not read again (20001 rows); snap_b was begun 2 times and has 28368 READ events for 20018 rows; state tables=6 source_rows=40433 events=49291 rebuilt_rows=40433 missing=0 extra=0 different=0
+PASS  source: snapshot tables=6 done=6 reads=48671 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  down: sink unreachable for 20 s: 5 restarts; snap_a was not read again (19998 rows); snap_b was begun 2 times and has 22787 READ events for 20001 rows; state tables=6 source_rows=40515 events=43997 rebuilt_rows=40515 missing=0 extra=0 different=0
+PASS  down: snapshot tables=6 done=6 reads=43087 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  two: a second pipeline during the snapshot: the first ended as superseded (exit code 1); snap_a was not read again (19999 rows); snap_b was begun 2 times and has 22799 READ events for 20021 rows; state tables=6 source_rows=40436 events=43651 rebuilt_rows=40436 missing=0 extra=0 different=0
+PASS  two: snapshot tables=6 done=6 reads=43100 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+FAIL  net: snap_b was begun 1 times, expected 2 or more
+```
+
+`make snapshot-faults ONLY="net long"` (`net`의 순서와 속도 제한을 고친 뒤. 이때의 `long`은 트랜잭션 25초였다)
+
+```text
+PASS  net: source and sink 300 ms late, then reset: 2 restarts; snap_a was not read again (19998 rows); snap_b was begun 3 times and has 33892 READ events for 19993 rows; state tables=6 source_rows=40571 events=55543 rebuilt_rows=40571 missing=0 extra=0 different=0
+PASS  net: snapshot tables=6 done=6 reads=54192 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  long: a transaction open for 25 s at the start: creating the slot was given up 1 times and tried again (1 restarts); state tables=6 source_rows=40504 events=41038 rebuilt_rows=40504 missing=0 extra=0 different=0
+PASS  long: snapshot tables=6 done=6 reads=40391 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+ALL PASS: net long
+```
+
+`ONLY=long sh scripts/snapshot-faults.sh` (트랜잭션을 60초로 늘린 뒤, 고치기 전)
+
+```text
+FAIL  long: the pipeline ended while a transaction was open: 2026-12-24 22:20:50.314 ERROR cdc: replication slot row_lab_slot is in use by another connection (server process 146) after 30 s: another pipeline is running on this slot
+```
+
+같은 명령 (포기한 슬롯 생성의 서버 프로세스를 끝내게 고친 뒤, 임시 슬롯의 경우를 더한 뒤)
+
+```text
+PASS  long: a transaction open for 60 s: creating the replication slot was given up 6 times and tried again, 1 slots at most meanwhile; state tables=6 source_rows=40616 events=41181 rebuilt_rows=40616 missing=0 extra=0 different=0
+PASS  long: snapshot tables=6 done=6 reads=40534 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  long.snapshot: a transaction open for 60 s: starting the snapshot was given up 6 times and tried again, 2 slots at most meanwhile; state tables=6 source_rows=40689 events=41284 rebuilt_rows=40689 missing=0 extra=0 different=0
+PASS  long.snapshot: snapshot tables=6 done=6 reads=40598 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+ALL PASS: long
+```
+
+같은 명령, 고친 것을 끄고 임시 슬롯의 경우만 (변이)
+
+```text
+FAIL  long.snapshot: 7 slots at a time while the pipeline waited
+```
+
+`make snapshot` (마지막 코드. `load`의 청크를 8블록으로 줄인 뒤)
+
+```text
+PASS  rows: 18600 rows of 7 tables read; state tables=7 source_rows=18600 events=18614 rebuilt_rows=18600 missing=0 extra=0 different=0
+PASS  rows: snapshot tables=7 done=7 reads=18600 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  rows: 1836 rows sent again by the stream are equal to their READ, value by value, in the same schema version; 7 tables, 7 schema versions
+PASS  rows: one row's events in order (READ UPDATE DELETE); state tables=7 source_rows=18550 events=20459 rebuilt_rows=18550 missing=0 extra=0 different=0
+PASS  rows: snapshot tables=7 done=7 reads=18600 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0; a second start reads nothing
+PASS  never: CDC_SNAPSHOT=never created the slot and delivered what came after it, no row from before
+PASS  ddl: a table rewritten after the snapshot was made and before it was read: the snapshot was taken again, 1000 of 1000 rows read with the new type; state tables=5 source_rows=1000 events=1010 rebuilt_rows=1000 missing=0 extra=0 different=0
+PASS  wait: an ALTER TABLE waited for the locks of the first reader of four: the snapshot was given up once and taken again, the statement went through, 1000 of 1000 rows read with the new type; state tables=5 source_rows=1000 events=1010 rebuilt_rows=1000 missing=0 extra=0 different=0
+PASS  i7: tables and catalog of the source are the same before and after the first start; no transaction ID was used; 112 bytes of WAL (two slots created); 18600 rows read; no session left
+PASS  crash slot (after-slot): the sink had 0 0 7 tables done, copying, pending; the next start read 7 tables and none that was done; 0 changes made meanwhile came from the stream, the others from the snapshot; state tables=7 source_rows=18596 events=18613 rebuilt_rows=18596 missing=0 extra=0 different=0
+PASS  crash slot: snapshot tables=7 done=7 reads=18596 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  crash begun (after-sink:1): the sink had 0 1 6 tables done, copying, pending; the next start read 7 tables and none that was done; 0 changes made meanwhile came from the stream, the others from the snapshot; state tables=7 source_rows=18596 events=18614 rebuilt_rows=18596 missing=0 extra=0 different=0
+PASS  crash begun: snapshot tables=7 done=7 reads=18596 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  crash chunk-open (mid-sink:3): the sink had 0 1 6 tables done, copying, pending; the next start read 7 tables and none that was done; 0 changes made meanwhile came from the stream, the others from the snapshot; state tables=7 source_rows=18596 events=20096 rebuilt_rows=18596 missing=0 extra=0 different=0
+PASS  crash chunk-open: snapshot tables=7 done=7 reads=20078 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  crash chunk-stored (after-sink:3): the sink had 0 1 6 tables done, copying, pending; the next start read 7 tables and none that was done; 0 changes made meanwhile came from the stream, the others from the snapshot; state tables=7 source_rows=18596 events=21576 rebuilt_rows=18596 missing=0 extra=0 different=0
+PASS  crash chunk-stored: snapshot tables=7 done=7 reads=21558 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  crash between (after-sink:13): the sink had 1 0 6 tables done, copying, pending; the next start read 6 tables and none that was done; 5 changes made meanwhile came from the stream, the others from the snapshot; state tables=7 source_rows=18596 events=18618 rebuilt_rows=18596 missing=0 extra=0 different=0
+PASS  crash between: snapshot tables=7 done=7 reads=18596 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  crash end-open (mid-sink:30): the sink had 6 1 0 tables done, copying, pending; the next start read 1 tables and none that was done; 13 changes made meanwhile came from the stream, the others from the snapshot; state tables=7 source_rows=18596 events=18632 rebuilt_rows=18596 missing=0 extra=0 different=0
+PASS  crash end-open: snapshot tables=7 done=7 reads=18601 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  crash end-stored (after-sink:30): the sink had 7 0 0 tables done, copying, pending; the next start read 0 tables and none that was done; 14 changes made meanwhile came from the stream, the others from the snapshot; state tables=7 source_rows=18596 events=18631 rebuilt_rows=18596 missing=0 extra=0 different=0
+PASS  crash end-stored: snapshot tables=7 done=7 reads=18600 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  load: run 1 before the slot (640 transactions), run 2 during the snapshot (445 of 636 in the stream), run 3 after it (642); 29408 READ events of 20 tables, up to 46 chunks a table
+PASS  load: state tables=28 source_rows=66383 events=68279 rebuilt_rows=66383 missing=0 extra=0 different=0
+PASS  load: snapshot tables=20 done=20 reads=29408 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  load: journal transactions=1484 committed=1276 rolled_back=208 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0 before_snapshot=831
+PASS  load: journal transactions=740 committed=642 rolled_back=98 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  load: events from=0/27824C0 upto=0/2D96060 reference_transactions=642 reference_events=19745 sink_transactions=642 sink_events=19745 missing=0 extra=0 different=0 misordered=0
+PASS  load: schemas tables=28 versions=68 events=68279 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+ALL PASS: rows never ddl wait load i7 crash
+```
+
+`make snapshot-faults` (마지막 코드)
+
+```text
+PASS  reader: a reading connection ended by the server: 1 restarts; snap_a was not read again (20000 rows); snap_b was begun 2 times and has 28360 READ events for 20008 rows; state tables=6 source_rows=40433 events=49294 rebuilt_rows=40433 missing=0 extra=0 different=0
+PASS  reader: snapshot tables=6 done=6 reads=48662 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  source: the source restarted: 1 restarts; snap_a was not read again (20000 rows); snap_b was begun 2 times and has 28346 READ events for 19986 rows; state tables=6 source_rows=40404 events=49281 rebuilt_rows=40404 missing=0 extra=0 different=0
+PASS  source: snapshot tables=6 done=6 reads=48648 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  down: sink unreachable for 20 s: 5 restarts; snap_a was not read again (20001 rows); snap_b was begun 2 times and has 22785 READ events for 19986 rows; state tables=6 source_rows=40468 events=44040 rebuilt_rows=40468 missing=0 extra=0 different=0
+PASS  down: snapshot tables=6 done=6 reads=43088 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  two: a second pipeline during the snapshot: the first ended as superseded (exit code 1); snap_a was not read again (19998 rows); snap_b was begun 2 times and has 22789 READ events for 20007 rows; state tables=6 source_rows=40421 events=43667 rebuilt_rows=40421 missing=0 extra=0 different=0
+PASS  two: snapshot tables=6 done=6 reads=43089 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  net: source and sink 300 ms late, then reset: 2 restarts; snap_a was not read again (20002 rows); snap_b was begun 3 times and has 33862 READ events for 19958 rows; state tables=6 source_rows=40536 events=55499 rebuilt_rows=40536 missing=0 extra=0 different=0
+PASS  net: snapshot tables=6 done=6 reads=54166 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  long: a transaction open for 60 s: creating the replication slot was given up 6 times and tried again, 1 slots at most meanwhile; state tables=6 source_rows=40677 events=41245 rebuilt_rows=40677 missing=0 extra=0 different=0
+PASS  long: snapshot tables=6 done=6 reads=40579 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  long.snapshot: a transaction open for 60 s: starting the snapshot was given up 6 times and tried again, 2 slots at most meanwhile; state tables=6 source_rows=40663 events=41251 rebuilt_rows=40663 missing=0 extra=0 different=0
+PASS  long.snapshot: snapshot tables=6 done=6 reads=40578 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+ALL PASS: reader source down two net long
+```
+
+`make check`: 통과.
+
+`make faults ONLY=crash`, 이어서 `make kafka-sink ONLY=crash` (`--crash-at`을 바꾼 뒤의 회귀)
+
+```text
+PASS  crash: the pipeline died at four points and by a signal, and went on each time
+PASS  load: 1 runs, 0 reconnects of its sessions, 0 transactions with unknown outcome; the pipeline restarted 0 times
+PASS  state tables=12 source_rows=2634 events=3476 rebuilt_rows=2634 missing=0 extra=0 different=0
+PASS  events from=0/19999D0 upto=0/1BF90B8 reference_transactions=494 reference_events=3476 sink_transactions=494 sink_events=3476 missing=0 extra=0 different=0 misordered=0
+PASS  journal transactions=563 committed=494 rolled_back=69 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  schemas tables=12 versions=28 events=3476 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+ALL PASS: crash
+PASS  crash: the pipeline ended at each of the four points and the next run went on: 28 events are read, none twice; before the commit none of them was read, after it all; the 6 events of the commit that was interrupted are in the log twice for a consumer that does not ask for committed records; the verifier refuses to read while that transaction is open
+PASS  crash: kafka topics=4 partitions=8 records=28 events=28 schemas=2 position=0/19E2948 uncommitted=7 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+ALL PASS: crash
+```
+
 ## CI
 
 | 커밋 | 내용 | 실행 | 결과 |
@@ -1499,3 +1640,4 @@ ALL PASS: crash servers down net two big
 | `554a53f` | Step 2 뒤 | 50936436462 | **실패**: `kafka-sink`(`load (3)`: 이벤트 1건이 Kafka에 없다. 새 토픽의 첫 레코드). `check`, `sim`, `verify`, `faults`, `kafka-faults`는 통과 |
 | `4ce99b6` | Step 3 | 50974722487 | **실패**: `kafka-faults`(이벤트 1건이 Kafka에 없다. 새 토픽의 첫 레코드. 브로커 덤프가 남았다). `check`, `sim`, `verify`, `faults`, `kafka-sink`는 통과 |
 | `db6e406`, `6a11384` | Step 3 뒤: Kafka의 누락을 고침, README | 51023643523 | 여섯 작업 통과. `new`가 CI에서 처음 돌았다: `rounds=20 refused=0 written=5220 read=5220 missing=0`, 브로커의 거절 2,870번. `kafka-sink` 작업은 18분 14초 |
+| `011e21c` | Step 4 | 51590233090 | 여섯 작업 통과 |

@@ -200,7 +200,8 @@ impl Connector for PgConnector {
         Ok(Opened {
             snapshot: PgSnapshot::new(&self.source_url, self.chunk_blocks, self.snapshot_workers)
                 .pause_before_lock(self.snapshot_pause)
-                .pause_between_locks(self.snapshot_lock_pause),
+                .pause_between_locks(self.snapshot_lock_pause)
+                .probe(self.probe.clone()),
             sink,
             tables,
         })

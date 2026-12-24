@@ -31,8 +31,8 @@ use crate::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use cdc_core::{
-    lsn, parse_lsn, Column, Error, Lsn, Piece, Relation, Snapshot, TableId, TableProgress, Tuple,
-    Value, SLOT,
+    lsn, parse_lsn, Column, Error, Lsn, NoProbe, Piece, Point, Probe, Relation, Snapshot, TableId,
+    TableProgress, Tuple, Value, SLOT,
 };
 use futures_util::StreamExt;
 use pgwire_replication::{Lsn as WireLsn, ReplicationClient};
@@ -46,7 +46,7 @@ use std::{
 };
 use tokio::{sync::mpsc, task::JoinHandle};
 use tokio_postgres::{error::SqlState, Client, NoTls};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 /// The types the server names in the stream: those it does not have from its own
 /// installation (`FirstGenbkiObjectId`). The others are named by the table in `types`.
@@ -185,12 +185,11 @@ pub struct PgSnapshot {
     at: Lsn,
     tables: VecDeque<Arc<Table>>,
     step: Step,
-    /// Temporary slots this value has created; each has a name of its own.
-    slots: u32,
     /// For tests: how long to wait between making a snapshot and locking the tables.
     pause: Duration,
     /// For tests: how long to wait between the locks of the first reader and the next.
     pause_between: Duration,
+    probe: Arc<dyn Probe>,
 }
 
 impl PgSnapshot {
@@ -206,10 +205,16 @@ impl PgSnapshot {
             at: 0,
             tables: VecDeque::new(),
             step: Step::Begin,
-            slots: 0,
             pause: Duration::ZERO,
             pause_between: Duration::ZERO,
+            probe: Arc::new(NoProbe),
         }
+    }
+
+    /// Is told when the slot of the pipeline was created.
+    pub fn probe(mut self, probe: Arc<dyn Probe>) -> Self {
+        self.probe = probe;
+        self
     }
 
     /// For tests: waits this long after the first reader has its locks, so that a
@@ -253,6 +258,37 @@ impl PgSnapshot {
         Ok(ReplicationClient::connect_gated(config).await?)
     }
 
+    /// Creates a slot in a replication session. The server waits for every transaction that
+    /// is open, and it goes on waiting when the session is closed: a creation that the
+    /// caller gives up (by dropping this future) would be finished later by a server
+    /// process nobody listens to, and the slot would be in use until then. So that process
+    /// is ended.
+    async fn create(
+        &self,
+        session: &mut ReplicationClient,
+        command: &str,
+    ) -> Result<(Lsn, Option<String>)> {
+        let rows = session.simple_query("SELECT pg_backend_pid()").await?;
+        let pid = rows
+            .first()
+            .and_then(|row| row.first())
+            .and_then(|value| value.as_ref())
+            .and_then(|value| {
+                std::str::from_utf8(value.as_ref())
+                    .ok()?
+                    .parse::<i32>()
+                    .ok()
+            })
+            .context("the server did not say which process serves the session")?;
+        let mut given_up = GivenUp {
+            url: self.url.clone(),
+            pid: Some(pid),
+        };
+        let rows = session.simple_query(command).await;
+        given_up.pid = None;
+        created(&rows?)
+    }
+
     async fn published(&self) -> Result<Vec<TableId>> {
         let (db, _task) = self.session("pg-row-cdc-snapshot").await?;
         let rows = db
@@ -282,8 +318,8 @@ impl PgSnapshot {
         // Nothing is exported: the snapshots of the tables come from slots of their own.
         let command =
             format!("CREATE_REPLICATION_SLOT {SLOT} LOGICAL pgoutput (SNAPSHOT 'nothing')");
-        let rows = session.simple_query(&command).await?;
-        let (at, _) = created(&rows)?;
+        let (at, _) = self.create(&mut session, &command).await?;
+        self.probe.reached(Point::AfterSlot);
         Ok(at)
     }
 
@@ -320,13 +356,17 @@ impl PgSnapshot {
 
             let mut session = self.commands().await?;
             // The server drops the slot when the session ends.
-            self.slots += 1;
-            let slot = format!("{SLOT}_snapshot_{}_{}", std::process::id(), self.slots);
+            // A name of its own within the process: the slot of a creation that was given up
+            // may still be there for a moment.
+            let slot = format!(
+                "{SLOT}_snapshot_{}_{}",
+                std::process::id(),
+                SLOTS.fetch_add(1, Ordering::Relaxed)
+            );
             let command = format!(
                 "CREATE_REPLICATION_SLOT {slot} TEMPORARY LOGICAL pgoutput (SNAPSHOT 'export')"
             );
-            let rows = session.simple_query(&command).await?;
-            let (at, snapshot) = created(&rows)?;
+            let (at, snapshot) = self.create(&mut session, &command).await?;
             let snapshot = snapshot.context("the server exported no snapshot")?;
             ensure!(
                 snapshot
@@ -535,6 +575,57 @@ impl PgSnapshot {
         }))
     }
 }
+
+/// Ends the server process of a slot's creation that was given up (see `PgSnapshot::create`).
+struct GivenUp {
+    url: String,
+    /// `None` once the server has answered.
+    pid: Option<i32>,
+}
+
+impl Drop for GivenUp {
+    fn drop(&mut self) {
+        let (Some(pid), Ok(runtime)) = (self.pid, tokio::runtime::Handle::try_current()) else {
+            return;
+        };
+        let url = std::mem::take(&mut self.url);
+        runtime.spawn(async move {
+            let end = async {
+                let (db, connection) = tokio_postgres::connect(&url, NoTls).await?;
+                tokio::spawn(async move {
+                    let _ = connection.await;
+                });
+                // Only a process of this role that still serves a replication session.
+                let ended = db
+                    .query(
+                        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                         WHERE pid = $1 AND backend_type = 'walsender' AND usename = current_user",
+                        &[&pid],
+                    )
+                    .await?;
+                anyhow::Ok(ended.len())
+            };
+            match tokio::time::timeout(Duration::from_secs(10), end).await {
+                Ok(Ok(ended)) => info!(
+                    pid,
+                    ended, "the creation of a slot was given up; its server process is ended"
+                ),
+                Ok(Err(e)) => warn!(
+                    pid,
+                    error = %format!("{e:#}"),
+                    "the creation of a slot was given up; its server process could not be ended"
+                ),
+                Err(_) => warn!(
+                    pid,
+                    "the creation of a slot was given up; ending its server process took too long"
+                ),
+            }
+        });
+    }
+}
+
+/// Numbers the temporary slots of this process.
+static SLOTS: AtomicU32 = AtomicU32::new(1);
 
 /// The answer to `CREATE_REPLICATION_SLOT`: slot name, consistent point, snapshot name,
 /// output plugin.

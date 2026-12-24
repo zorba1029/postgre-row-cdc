@@ -1,4 +1,4 @@
-.PHONY: check sim build up smoke live verify verifier-check snapshot snapshot-bench faults kafka-sink kafka-faults kafka-contract bench kafka-bench round-trips versions kafka-precheck snapshot-precheck down
+.PHONY: check sim build up smoke live verify verifier-check snapshot snapshot-faults snapshot-bench faults kafka-sink kafka-faults kafka-contract bench kafka-bench round-trips versions kafka-precheck snapshot-precheck down
 
 BIG_ROWS ?= 1000000
 ROUNDS ?= 12
@@ -65,6 +65,13 @@ faults: build
 # (rows never ddl load i7).
 snapshot: build
 	sh scripts/snapshot.sh
+
+# Faults while the initial snapshot is taken, through Toxiproxy: a reading connection ended,
+# the source restarted, the sink away, a second pipeline, slow and reset connections, a
+# transaction open at the start. Throw-away containers on ports 55511-55515.
+# ONLY="reader two" runs some (reader source down two net long).
+snapshot-faults: build
+	sh scripts/snapshot-faults.sh
 
 # Measures the initial snapshot with release binaries: readers 1, 2, 4, 8, chunk sizes, the
 # COPY alone, the WAL kept under a writer, memory with the sink paused. Throw-away

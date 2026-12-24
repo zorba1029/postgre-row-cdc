@@ -206,6 +206,8 @@ pub enum Point {
     AfterSink,
     /// Position reported to the server.
     AfterFeedback,
+    /// The replication slot created by the pipeline, its position not yet in the sink.
+    AfterSlot,
 }
 
 /// Observes the points a source and a sink pass. Fault injection is an implementation of
@@ -231,7 +233,12 @@ impl FromStr for Point {
             "mid-sink" => Self::MidSink,
             "after-sink" => Self::AfterSink,
             "after-feedback" => Self::AfterFeedback,
-            _ => return Err("before-sink | mid-sink | after-sink | after-feedback".into()),
+            "after-slot" => Self::AfterSlot,
+            _ => {
+                return Err(
+                    "before-sink | mid-sink | after-sink | after-feedback | after-slot".into(),
+                )
+            }
         })
     }
 }
@@ -275,6 +282,7 @@ mod tests {
     #[test]
     fn parses_crash_points() {
         assert_eq!("mid-sink".parse::<Point>().unwrap(), Point::MidSink);
+        assert_eq!("after-slot".parse::<Point>().unwrap(), Point::AfterSlot);
         assert!("later".parse::<Point>().is_err());
     }
 }

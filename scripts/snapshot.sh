@@ -12,6 +12,11 @@
 #          the next reader would wait behind it for ever: the snapshot is taken again
 #   load   the seeded workload before the slot, while the snapshot is taken, and afterwards
 #   i7     what the first start writes to the source
+#   crash  the pipeline ends at seven points of the first start (the slot created, after
+#          SNAPSHOT_BEGIN, before and after a chunk is committed, between two tables,
+#          before and after the last SNAPSHOT_END), the tables change, and it is started
+#          again: tables that were done are not read again, the others are read under a
+#          new snapshot (conditions 6, 7 and 10)
 # `load` is run again, up to three times, when the source server itself could not decode the
 # WAL of the slot; each time is reported in a line that begins with NOTE.
 # Uses its own throw-away containers on ports 55451 (source) and 55452 (sink); the lab is
@@ -22,7 +27,7 @@
 #   SNAPSHOT_WAIT=300  seconds the snapshot of `load` may take
 set -eu
 C=pg-row-cdc-snapshot
-ONLY=${ONLY:-"rows never ddl wait load i7"}
+ONLY=${ONLY:-"rows never ddl wait load i7 crash"}
 LOAD_SEED=${LOAD_SEED:-1}
 LOAD_SESSIONS=${LOAD_SESSIONS:-4}
 LOAD_TRANSACTIONS=${LOAD_TRANSACTIONS:-200}
@@ -335,8 +340,11 @@ cload() {
   lp=$!
   pids="$pids $lp"
   sleep 2
-  CDC_SNAPSHOT_CHUNK_BLOCKS=64 consumer_start load
+  # Small chunks: the tables of the load are read in several, by several readers.
+  RUST_LOG=info,cdc_engine=debug CDC_SNAPSHOT_CHUNK_BLOCKS=8 consumer_start load
   said load "snapshot done" "$SNAPSHOT_WAIT" || fail "load: the snapshot was not finished"
+  most=$(grep "chunk stored" "$logs/load" | sed -n 's/.* table=\([^ ]*\) chunk=.*/\1/p' | sort | uniq -c | sort -rn | awk 'NR == 1 { print $1 }')
+  [ "${most:-0}" -ge 4 ] || fail "load: no table was read in four chunks or more (${most:-0} at most)"
   wait "$lp" || fail "load: run 2 failed"
   caught_up 300 || {
     # PostgreSQL 17.12 has failed here to decode the WAL of a slot that was created under
@@ -376,13 +384,103 @@ cload() {
     fail "load: run 2 was not on both sides of the snapshot: $in2 of $(committed 2) transactions in the stream"
   [ "$(q "SELECT count(*) FROM pg_replication_slots")" = 1 ] || fail "load: a slot is left"
   consumer_stop load
-  pass "load: run 1 before the slot ($(committed 1) transactions), run 2 during the snapshot ($in2 of $(committed 2) in the stream), run 3 after it ($(committed 3)); $(ops READ) READ events of $tables tables"
+  pass "load: run 1 before the slot ($(committed 1) transactions), run 2 during the snapshot ($in2 of $(committed 2) in the stream), run 3 after it ($(committed 3)); $(ops READ) READ events of $tables tables, up to $most chunks a table"
   pass "load: $(line state3 state)"
   pass "load: $(line snapshot snapshot)"
   pass "load: $(line journal12 journal)"
   pass "load: $(line journal3 journal)"
   pass "load: $(line events events)"
   pass "load: $(line schemas schemas)"
+}
+
+# The first start ends at one point; what the sink holds then, and what the next start does.
+crash_once() { # name point committed: the sink transactions with events that were committed
+  name=crash.$1
+  pair_start || fail "$name: databases did not start"
+  unstarted "$name"
+  fill
+  rc=0
+  CDC_SNAPSHOT_CHUNK_BLOCKS=16 "$bin/cdc" --crash-at "$2" >"$logs/$name.1" 2>&1 || rc=$?
+  [ "$rc" = 86 ] || fail "$name: the pipeline did not end at $2 (exit code $rc)"
+  want=$(head -n "$3" "$logs/crash.seq" | awk -v t="$tables" '$1 == "B" { b++ } $1 == "E" { e++ } END { print e + 0, b - e, t - b }')
+  record() { qs "SELECT count(*) FILTER (WHERE state = 'done') || ' ' || count(*) FILTER (WHERE state = 'copying')
+    || ' ' || count(*) FILTER (WHERE state = 'pending') FROM row_snapshots"; }
+  [ "$(record)" = "$want" ] || fail "$name: the record after the crash (done, copying, pending) is $(record), expected $want"
+  # The temporary slot goes with its session; the slot of the pipeline stays.
+  for _ in $(seq 1 15); do
+    slots=$(q "SELECT string_agg(slot_name, ',' ORDER BY slot_name) FROM pg_replication_slots")
+    [ "$slots" = row_lab_slot ] && break
+    sleep 1
+  done
+  [ "$slots" = row_lab_slot ] || fail "$name: the slots after the crash are: $slots"
+  finished=$(qs "SELECT coalesce(string_agg(table_name, ',' ORDER BY table_name), '') FROM row_snapshots WHERE state = 'done'")
+  nfinished=${want%% *}
+  # per WHAT: the events of each table that was done at the crash, counted.
+  per() { qs "SELECT coalesce(string_agg(s.table_name || '=' || x.n, ',' ORDER BY s.table_name), '')
+    FROM row_snapshots s, LATERAL (SELECT count(*) n FROM row_events e WHERE e.relation_oid = s.relation_oid AND $1) x
+    WHERE s.table_name = ANY(string_to_array('$finished', ',')) AND x.n > 0"; }
+  reads=$(per "e.event->>'op' = 'READ'")
+  # Every table changes while no pipeline runs. For a table that was done this is in the
+  # stream, for the others in the snapshot that is taken next.
+  q "UPDATE orders SET status = 'crash' WHERE id IN (1, 3, 4); DELETE FROM orders WHERE id = 5;
+     INSERT INTO orders(customer, total_cents) VALUES ('between', 1);
+     DELETE FROM accounts WHERE code IN ('a2', 'a3'); DELETE FROM order_items WHERE order_id = 2;
+     UPDATE type_lab SET t = 'between' WHERE id = 4; INSERT INTO snap_nothing VALUES (9, 'between');
+     INSERT INTO snap_empty VALUES (1, 'between'); DELETE FROM \"Snap Odd\" WHERE id = 1001"
+  changes=$(qs "SELECT coalesce(string_agg(v.t || '=' || v.n, ',' ORDER BY v.t), '')
+    FROM (VALUES ('Snap Odd', 1), ('accounts', 2), ('order_items', 3), ('orders', 5), ('snap_empty', 1), ('snap_nothing', 1), ('type_lab', 1)) v(t, n)
+    WHERE v.t = ANY(string_to_array('$finished', ','))")
+  CDC_SNAPSHOT_CHUNK_BLOCKS=16 consumer_start "$name.2"
+  caught_up 120 || fail "$name: the pipeline that was started again did not reach the stream"
+  [ "$(record)" = "$tables 0 0" ] || fail "$name: the record after the next start (done, copying, pending) is $(record)"
+  [ "$(q "SELECT string_agg(slot_name, ',') FROM pg_replication_slots")" = row_lab_slot ] || fail "$name: a slot is left"
+  begun=$(grep -c "snapshot of a table begins" "$logs/$name.2" || :)
+  [ "$begun" = $((tables - nfinished)) ] || fail "$name: $nfinished of $tables tables were done, and the next start read $begun"
+  [ "$(per "e.event->>'op' = 'READ'")" = "$reads" ] || fail "$name: a table that was done was read again: $reads before, $(per "e.event->>'op' = 'READ'") after"
+  [ "$(per "e.xid IS NOT NULL")" = "$changes" ] || fail "$name: the changes of the tables that were done ($changes) are in the stream as: $(per "e.xid IS NOT NULL")"
+  streamed=$(qs "SELECT count(*) FROM row_events WHERE xid IS NOT NULL")
+  check "$name.state" state || fail "$name: the state differs"
+  # And what changes afterwards.
+  q "UPDATE orders SET status = 'later' WHERE id = 1; INSERT INTO snap_empty VALUES (2, 'later'); DELETE FROM accounts WHERE code = 'a4'"
+  caught_up 60 || fail "$name: the pipeline did not catch up"
+  [ "$(qs "SELECT count(*) FROM row_events WHERE xid IS NOT NULL")" = $((streamed + 3)) ] || fail "$name: three changes after the snapshot are not three events"
+  check "$name.state2" state || fail "$name: the state differs after later changes"
+  check "$name.snapshot" snapshot || fail "$name: the snapshot is not in order"
+  check "$name.schemas" schemas || fail "$name: the record of the schemas is not right"
+  [ "$(restarts "$name.2")" = 0 ] || fail "$name: the pipeline restarted"
+  consumer_stop "$name"
+  pass "crash $1 ($2): the sink had $want tables done, copying, pending; the next start read $begun tables and none that was done; $streamed changes made meanwhile came from the stream, the others from the snapshot; $(line "$name.state2" state)"
+  pass "crash $1: $(line "$name.snapshot" snapshot)"
+}
+
+ccrash() {
+  # A first start that is not disturbed: the sink transactions with events, in their order.
+  pair_start || fail "crash: databases did not start"
+  unstarted crash
+  fill
+  RUST_LOG=info,cdc_engine=debug CDC_SNAPSHOT_CHUNK_BLOCKS=16 "$bin/cdc" --once >"$logs/crash.ref" 2>&1 || fail "crash: the first start failed"
+  # B, C or E (a marker, a chunk with rows, a marker) and the table. One table at a time.
+  awk '
+    /snapshot of a table begins/ { for (i = 1; i <= NF; i++) if ($i ~ /^relation=/) t = substr($i, 10); print "B", t }
+    /chunk stored/ { for (i = 1; i <= NF; i++) if ($i ~ /^rows=/ && substr($i, 6) + 0 > 0) print "C", t }
+    /snapshot of a table is done/ { print "E", t }' "$logs/crash.ref" >"$logs/crash.seq"
+  total=$(wc -l <"$logs/crash.seq" | tr -d ' ')
+  tables=$(grep -c '^E' "$logs/crash.seq" || :)
+  [ "$tables" = 7 ] || fail "crash: the undisturbed start read $tables tables, expected 7"
+  # A table of three chunks or more that is not the last one: its second chunk and its end.
+  at=$(awk -v total="$total" '
+    $1 == "C" { n[$2]++; if (n[$2] == 2) second[$2] = NR }
+    $1 == "E" && n[$2] >= 3 && NR < total && !found { print second[$2], NR; found = 1 }' "$logs/crash.seq")
+  [ -n "$at" ] || fail "crash: no table of three chunks before the last table: $(tr '\n' ' ' <"$logs/crash.seq" | cut -c1-300)"
+  chunk=${at% *}
+  end=${at#* }
+  crash_once slot after-slot 0
+  crash_once begun after-sink:1 1
+  crash_once chunk-open "mid-sink:$chunk" $((chunk - 1))
+  crash_once chunk-stored "after-sink:$chunk" "$chunk"
+  crash_once between "after-sink:$end" "$end"
+  crash_once end-open "mid-sink:$total" $((total - 1))
+  crash_once end-stored "after-sink:$total" "$total"
 }
 
 ci7() { # condition 9: the first start writes nothing to the source but its slot
@@ -422,7 +520,7 @@ ci7() { # condition 9: the first start writes nothing to the source but its slot
   pass "i7: tables and catalog of the source are the same before and after the first start; no transaction ID was used; $wal bytes of WAL (two slots created); $(ops READ) rows read; no session left"
 }
 
-for c in rows never ddl wait i7; do
+for c in rows never ddl wait i7 crash; do
   if wants $c; then c$c; fi
 done
 # `load` again, with a fresh source, when the source server itself ended.
