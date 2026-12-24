@@ -349,7 +349,10 @@ cload() {
   "$bin/producer" $load --run 2 --pause-ms 20 --journal "$logs/journal2" >"$logs/load2" 2>"$logs/load2.err" &
   lp=$!
   pids="$pids $lp"
-  sleep 2
+  # Later with each attempt (see the end of this script): the workload is the same every
+  # time, and on a slow machine a start at the same moment met the same failure of the
+  # server four times in a row.
+  sleep $((1 + ${attempt:-1}))
   # Small chunks: the tables of the load are read in several, by several readers.
   RUST_LOG=info,cdc_engine=debug CDC_SNAPSHOT_CHUNK_BLOCKS=8 consumer_start load
   said load "snapshot done" "$SNAPSHOT_WAIT" || fail "load: the snapshot was not finished"

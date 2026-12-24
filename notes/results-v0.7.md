@@ -2216,6 +2216,31 @@ ALL PASS: again
 FAIL  again: the slots of the source are: row_lab_slot false,row_lab_slot_snapshot_36417_1 true
 ```
 
+## Phase 7의 PR 뒤: 같은 커밋(`0455842`)의 두 CI 실행 (2026-12-25)
+
+실행 51676351211(pull_request): 일곱 작업 통과. 실행 51676295041(push): `kafka-faults`, `snapshot` **실패**.
+
+```text
+FAIL  the verifier reports the Kafka sink (exit code 1): kafka topics=271 partitions=807 records=237748 events=236554 schemas=911 position=0/7FFEB30 uncommitted=643 duplicated=22 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 ahead=0 position_back=1 schema_twice=0 changed=0 unknown_topics=0
+position_back: offset 344: 0/1FC5400 generation 8 after 0/1FC60A8 generation 7
+duplicated: faults.public.load_r3_s1 [1] offset 5: 0/1FC6070#1 again
+```
+
+브로커의 로그(같은 실행)
+
+```text
+[2026-12-24 22:15:44,615] INFO [Transaction Marker Channel Manager 1]: Couldn't find leader endpoint for partitions Set(faults.public.load_r3_s1-1, faults.public.orders-0, faults.checkpoint-0) while trying to send transaction markers for pg-row-cdc.faults, these partitions are likely deleted already and hence can be skipped (kafka.coordinator.transaction.TransactionMarkerChannelManager)
+```
+
+`snapshot` 작업
+
+```text
+NOTE  load: the source server could not decode the WAL of its slot (attempt 1): could not map filenumber "base/16384/16947" to relation OID; the part is run again
+NOTE  load: the source server could not decode the WAL of its slot (attempt 2): could not map filenumber "base/16384/16946" to relation OID; the part is run again
+NOTE  load: the source server could not decode the WAL of its slot (attempt 3): could not map filenumber "base/16384/16943" to relation OID; the part is run again
+FAIL  load: the source server could not decode the WAL of its slot, 4 times
+```
+
 ## CI
 
 | 커밋 | 내용 | 실행 | 결과 |
@@ -2235,3 +2260,4 @@ FAIL  again: the slots of the source are: row_lab_slot false,row_lab_slot_snapsh
 | `227b063`(브랜치 `v0.7-step7-review`. `v0.7-snapshot`에는 `d4b72c5`) | Step 7 뒤: 검토에서 찾은 둘 | 51652559743 | 여섯 작업 통과 |
 | `e9a2c9c` | Step 8 | 51667543874 | **실패**: `snapshot`(새 작업의 첫 실행. `again`이 스냅샷 도중에 기록을 읽었다. 검사의 잘못). 다른 여섯 작업은 통과 |
 | `11d8e86` | Step 8 뒤: `caught_up`이 테이블도 기다린다 | 51672403399 | 일곱 작업 통과. `snapshot` 작업은 6분, `kafka-sink` 24분, `kafka-faults` 27분 |
+| `0455842` | CI 결과 한 줄 | 51676351211(pull_request), 51676295041(push) | pull_request: 일곱 작업 통과. push: **실패**: `kafka-faults`(브로커가 강제 종료 뒤 트랜잭션을 표식 없이 완료했다: 이벤트 22건이 두 번, 위치 레코드가 뒤로), `snapshot`(`load`: 원본 서버가 슬롯의 WAL을 디코딩하지 못했다, 네 번 연속) |
