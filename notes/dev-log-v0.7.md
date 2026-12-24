@@ -597,7 +597,7 @@ Step 7의 코드와 위의 수정을, 그것을 쓰지 않은 에이전트에게
 
 - `make versions`(전체, 2시간 1분): 15, 16, 17, 18, 19에서 `verifier-check`, 줄인 `verify`, `faults`, `snapshot`이 모두 통과했다. 버전 하나에 약 24분.
 - `i7`만 PostgreSQL 16에서 열 번: 고친 뒤 10번 모두 통과(`112 bytes of WAL (two slots created: Standby:RUNNING_XACTS x2)`). 고치기 전에는 `make versions`의 첫 실행에서, 그리고 `i7`만 되풀이한 10번 중 3번 실패했다.
-- CI: `685a148`과 검토 수정분(`227b063`, 임시 브랜치)에서 여섯 작업 통과. `snapshot` 작업이 든 실행은 이 커밋이 처음이다.
+- CI: `685a148`과 검토 수정분(`227b063`, 임시 브랜치)에서 여섯 작업 통과. `snapshot` 작업이 든 첫 실행(이 Step의 커밋)은 그 작업에서 실패했고(아래 "Step 8 뒤"), 고친 `11d8e86`에서 일곱 작업이 통과했다.
 
 ### 완료 조건
 

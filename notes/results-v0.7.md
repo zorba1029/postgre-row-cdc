@@ -2234,3 +2234,4 @@ FAIL  again: the slots of the source are: row_lab_slot false,row_lab_slot_snapsh
 | `685a148` | Step 7 뒤: 파이프라인이 커밋하는 동안의 요청 | 51649718384 | 여섯 작업 통과. `kafka-sink` 24분, `kafka-faults` 27분 |
 | `227b063`(브랜치 `v0.7-step7-review`. `v0.7-snapshot`에는 `d4b72c5`) | Step 7 뒤: 검토에서 찾은 둘 | 51652559743 | 여섯 작업 통과 |
 | `e9a2c9c` | Step 8 | 51667543874 | **실패**: `snapshot`(새 작업의 첫 실행. `again`이 스냅샷 도중에 기록을 읽었다. 검사의 잘못). 다른 여섯 작업은 통과 |
+| `11d8e86` | Step 8 뒤: `caught_up`이 테이블도 기다린다 | 51672403399 | 일곱 작업 통과. `snapshot` 작업은 6분, `kafka-sink` 24분, `kafka-faults` 27분 |
