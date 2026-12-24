@@ -1841,6 +1841,87 @@ PASS  i7 idle source: 0 bytes of WAL in 45 s without the pipeline, 0 with it; th
 ALL PASS: 4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi ddl load i7
 ```
 
+## Step 6 뒤: CI의 `sim` 실패와 재현 (2026-12-25)
+
+CI 51613189494의 `sim` (`make sim SEEDS=20000 START=1160000`)
+
+```text
+simulation: seeds 1160000..1180000 run, 3 failed
+  seed 1163813 (Transactional, Ready, batch of 4000 rows, ...): [Unknown { key: (17123735, 5) }, Unknown { key: (17123735, 6) }, Unknown { key: (17123735, 7) }, Unknown { key: (17123735, 10) }, Unknown { key: (17123735, 11) }]
+  seed 1175831 (Transactional, SlotOnly, batch of 3 rows, ...): life 0 made no progress
+  seed 1179333 (TransactionalLog, SlotOnly, batch of 1 rows, ...): life 3 made no progress
+```
+
+(고장의 설정 `Faults { … }`는 줄였다.) 세 시드 모두 로컬에서 같은 결과로 재현됐다.
+
+고친 뒤 `make sim SEEDS=20000 START=1160000`, `START=1`, `START=2000000`
+
+```text
+simulation: seeds 1160000..1180000 run, 0 failed
+simulation: seeds 1..20001 run, 0 failed
+simulation: seeds 2000000..2020000 run, 0 failed
+```
+
+같은 변경 뒤 `cargo test --workspace`: **실패 하나**(`the_batch_limit_closes_a_commit_at_a_transaction_boundary`, `Transactional [39, 10, 10]`). 시험의 가운데 한도를 30에서 8로 바꾼 뒤 통과(`dev-log-v0.7.md`).
+
+시험 `a_sink_that_does_not_compare_its_position_is_caught`도 같은 변경 뒤 `make check`에서 **실패**했다.
+
+```text
+careless sink: an event stored twice in 1 of 300 seeds
+test result: FAILED. 6 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 33.73s
+```
+
+그 시험의 포기되는 커밋을 4번에 한 번으로 올린 뒤: `careless sink: an event stored twice in 30 of 300 seeds`.
+
+두 시험을 고친 뒤의 회귀 (`make check && make snapshot ONLY="rows again crash" && make faults ONLY=crash && make kafka-sink ONLY="crash one"`): `make check` 통과, 이어서
+
+```text
+PASS  rows: 18600 rows of 7 tables read; state tables=7 source_rows=18600 events=18614 rebuilt_rows=18600 missing=0 extra=0 different=0
+PASS  rows: snapshot tables=7 done=7 reads=18600 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  rows: 1836 rows sent again by the stream are equal to their READ, value by value, in the same schema version; 7 tables, 7 schema versions
+PASS  rows: one row's events in order (READ UPDATE DELETE); state tables=7 source_rows=18550 events=20459 rebuilt_rows=18550 missing=0 extra=0 different=0
+PASS  rows: snapshot tables=7 done=7 reads=18600 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0; a second start reads nothing
+PASS  crash slot (after-slot): the sink had 0 0 7 tables done, copying, pending; the next start read 7 tables and none that was done; 0 changes made meanwhile came from the stream, the others from the snapshot; state tables=7 source_rows=18596 events=18613 rebuilt_rows=18596 missing=0 extra=0 different=0
+PASS  crash slot: snapshot tables=7 done=7 reads=18596 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  crash begun (after-sink:1): the sink had 0 1 6 tables done, copying, pending; the next start read 7 tables and none that was done; 0 changes made meanwhile came from the stream, the others from the snapshot; state tables=7 source_rows=18596 events=18614 rebuilt_rows=18596 missing=0 extra=0 different=0
+PASS  crash begun: snapshot tables=7 done=7 reads=18596 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  crash chunk-open (mid-sink:3): the sink had 0 1 6 tables done, copying, pending; the next start read 7 tables and none that was done; 0 changes made meanwhile came from the stream, the others from the snapshot; state tables=7 source_rows=18596 events=20095 rebuilt_rows=18596 missing=0 extra=0 different=0
+PASS  crash chunk-open: snapshot tables=7 done=7 reads=20077 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  crash chunk-stored (after-sink:3): the sink had 0 1 6 tables done, copying, pending; the next start read 7 tables and none that was done; 0 changes made meanwhile came from the stream, the others from the snapshot; state tables=7 source_rows=18596 events=21577 rebuilt_rows=18596 missing=0 extra=0 different=0
+PASS  crash chunk-stored: snapshot tables=7 done=7 reads=21559 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  crash between (after-sink:13): the sink had 1 0 6 tables done, copying, pending; the next start read 6 tables and none that was done; 5 changes made meanwhile came from the stream, the others from the snapshot; state tables=7 source_rows=18596 events=18618 rebuilt_rows=18596 missing=0 extra=0 different=0
+PASS  crash between: snapshot tables=7 done=7 reads=18596 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  crash end-open (mid-sink:30): the sink had 6 1 0 tables done, copying, pending; the next start read 1 tables and none that was done; 13 changes made meanwhile came from the stream, the others from the snapshot; state tables=7 source_rows=18596 events=18632 rebuilt_rows=18596 missing=0 extra=0 different=0
+PASS  crash end-open: snapshot tables=7 done=7 reads=18601 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  crash end-stored (after-sink:30): the sink had 7 0 0 tables done, copying, pending; the next start read 0 tables and none that was done; 14 changes made meanwhile came from the stream, the others from the snapshot; state tables=7 source_rows=18596 events=18631 rebuilt_rows=18596 missing=0 extra=0 different=0
+PASS  crash end-stored: snapshot tables=7 done=7 reads=18600 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  again: sql/sink.sql, run twice on a sink as Step 5 created it, keeps the record of 3 tables and replaces its checks (row_snapshots_made,row_snapshots_numbered,row_snapshots_state); a table asked for again and a withdrawn request are taken, three records that make no sense are not
+PASS  again: refused, with the pipeline left running: before the first start, no table, an unknown flag, --all with a table, a table that does not exist, one of another schema, one that is not published, a Kafka sink
+PASS  again: after ADD COLUMN with a default and RENAME COLUMN the events did not give the rows (state tables=7 source_rows=18600 events=18617 rebuilt_rows=18600 missing=0 extra=0 different=17640)
+PASS  again: `cdc snapshot public.orders accounts` ended the pipeline as superseded; the next start read 2 of 7 tables; state tables=7 source_rows=18600 events=36268 rebuilt_rows=18600 missing=0 extra=0 different=0
+PASS  again: one row's events (READ:created UPDATE:a READ:b UPDATE:c): the change before the request is kept, the one between request and snapshot is in the rows only, the one after the snapshot came from the stream; events from=0/20E2668 upto=0/20E3D58 reference_transactions=3 reference_events=13 sink_transactions=3 sink_events=8 missing=0 extra=0 different=0 misordered=0 before_snapshot=5
+PASS  again: snapshot tables=7 done=7 reads=36242 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  again: a table published later: 2 changes delivered and one warning, the state wrong; after `cdc snapshot public.snap_late` 103 rows read; state tables=8 source_rows=18703 events=36375 rebuilt_rows=18703 missing=0 extra=0 different=0
+PASS  again: the pipeline ended after the first chunk of a table that was asked for again; the next start read it from its beginning (4 SNAPSHOT_BEGIN, 3 SNAPSHOT_END in all); state tables=8 source_rows=18702 events=55000 rebuilt_rows=18702 missing=0 extra=0 different=0
+PASS  again: `cdc snapshot --all` named 8 tables and the next start read them; state tables=8 source_rows=18703 events=73719 rebuilt_rows=18703 missing=0 extra=0 different=0
+PASS  again: a table dropped while its request was open: the request is withdrawn with a warning, the other table of the request is read and the pipeline goes on; state tables=7 source_rows=18602 events=90866 rebuilt_rows=18602 missing=0 extra=0 different=0
+PASS  again: snapshot tables=8 done=7 reads=90812 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+ALL PASS: rows again crash
+PASS  crash: the pipeline died at four points and by a signal, and went on each time
+PASS  load: 1 runs, 0 reconnects of its sessions, 0 transactions with unknown outcome; the pipeline restarted 0 times
+PASS  state tables=12 source_rows=2634 events=3476 rebuilt_rows=2634 missing=0 extra=0 different=0
+PASS  events from=0/19999D0 upto=0/1BF7300 reference_transactions=494 reference_events=3476 sink_transactions=494 sink_events=3476 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  journal transactions=563 committed=494 rolled_back=69 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  schemas tables=12 versions=28 events=3476 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+ALL PASS: crash
+PASS  crash: the pipeline ended at each of the four points and the next run went on: 28 events are read, none twice; before the commit none of them was read, after it all; the 6 events of the commit that was interrupted are in the log twice for a consumer that does not ask for committed records; the verifier refuses to read while that transaction is open
+PASS  crash: kafka topics=4 partitions=8 records=28 events=28 schemas=2 position=0/19E6240 uncommitted=7 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  one: a pipeline whose sink another pipeline opened ended as superseded at its next commit, at its next idle advance, and at its restart before opening the sink; it did not start again and did not write the position record; the next pipeline went on and no event is read twice
+ALL PASS: crash one
+```
+
+끝으로 `make sim SEEDS=20000 START=1160000`을 한 번 더: `simulation: seeds 1160000..1180000 run, 0 failed`.
+
 ## CI
 
 | 커밋 | 내용 | 실행 | 결과 |
@@ -1853,3 +1934,4 @@ ALL PASS: 4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi ddl load i7
 | `db6e406`, `6a11384` | Step 3 뒤: Kafka의 누락을 고침, README | 51023643523 | 여섯 작업 통과. `new`가 CI에서 처음 돌았다: `rounds=20 refused=0 written=5220 read=5220 missing=0`, 브로커의 거절 2,870번. `kafka-sink` 작업은 18분 14초 |
 | `011e21c` | Step 4 | 51590233090 | 여섯 작업 통과 |
 | `8dcb89f` | Step 5 | 51599609621 | 여섯 작업 통과 |
+| `4c6a5d1` | Step 6 | 51613189494 | **실패**: `sim`(20,000개 시드 중 3개: 1163813 요청과 스냅샷 사이의 이벤트 5건이 Sink에 있다, 1175831과 1179333 `made no progress`). `check`, `verify`, `faults`, `kafka-sink`, `kafka-faults`는 통과 |

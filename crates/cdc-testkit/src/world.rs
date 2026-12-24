@@ -710,6 +710,12 @@ impl World {
         state.slot && state.confirmed >= state.script.last_end() && state.snapshots.iter().all(done)
     }
 
+    /// Everything the source has is stored and confirmed: no commit is due.
+    pub fn idle(&self) -> bool {
+        let state = self.state();
+        state.slot && state.confirmed >= state.script.last_end()
+    }
+
     /// Starts a new life of the process: counts calls from zero and follows `plan`.
     pub fn arm(&self, plan: Plan) {
         let mut state = self.state();

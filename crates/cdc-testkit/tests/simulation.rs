@@ -271,7 +271,9 @@ fn run_as(seed: u64, careless: Option<()>) -> (World, Result<(), String>) {
         scenario.mode = SinkMode::TransactionalLog;
         // What makes the rule necessary: a commit the pipeline gave up is stored after the
         // pipeline has read where to start.
-        scenario.faults.commit_hangs = 20;
+        // Often: with one in twenty the seeds that reach it were four of 300, and one
+        // after the order of the random numbers changed.
+        scenario.faults.commit_hangs = 4;
         scenario.first = First::Ready;
     }
     let world = World::new(script, scenario.mode, seed);
@@ -320,6 +322,9 @@ fn play(world: &World, scenario: &Scenario, seed: u64) -> Result<(), String> {
             End::Fatal(e) if plan.rival_at.is_some() && e.contains("superseded") => {}
             End::Fatal(e) if struck.is_some_and(|d| e.contains(d.refusal())) => break,
             End::Fatal(e) => return fail(format!("life {n} failed: {e}")),
+            // Tables were asked for while this pipeline had nothing left to commit: it
+            // learns that it was superseded at its next commit only, and none comes.
+            End::Stuck if plan.rival_requests != 0 && world.idle() => {}
             End::Stuck => return fail(format!("life {n} made no progress")),
         }
     }
@@ -458,7 +463,7 @@ fn a_sink_that_does_not_compare_its_position_is_caught() {
         .count();
     println!("careless sink: an event stored twice in {caught} of 300 seeds");
     assert!(
-        caught >= 3,
+        caught >= 10,
         "an event was stored twice in only {caught} of 300 seeds"
     );
 }

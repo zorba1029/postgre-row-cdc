@@ -246,6 +246,14 @@ async fn inspect_when_free<C: Connector>(
     }
 }
 
+/// The record of snapshots a sink holds.
+fn recorded(sink: &SinkState) -> &[cdc_core::TableProgress] {
+    match sink {
+        SinkState::Uninitialised => &[],
+        SinkState::Initialised { snapshots, .. } => snapshots,
+    }
+}
+
 /// One life of the two actors. `Ok` means a clean stop: `until` was reached or a stop was
 /// requested.
 async fn pipeline<S: Source, K: Sink>(
@@ -384,6 +392,14 @@ async fn life<C: Connector>(
         }
         let opened = bounded("opening the source and the sink", connector.open(start));
         let (source, sink) = opened.await?;
+        // The record of snapshots was read before the sink was opened, and a table may
+        // have been asked for in between (`cdc snapshot`): its changes would be delivered
+        // now, and its rows read later. From here on nobody else can change the record.
+        let now = bounded("reading the start state again", connector.inspect()).await?;
+        if recorded(&now.sink) != recorded(&state.sink) {
+            let changed = "the record of snapshots changed before the sink was opened";
+            return Err(cdc_core::Error::transient(changed).into());
+        }
         return pipeline(source, sink, settings, start, from, until, stop).await;
     }
 }

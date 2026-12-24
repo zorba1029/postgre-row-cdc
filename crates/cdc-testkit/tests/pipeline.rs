@@ -122,7 +122,9 @@ async fn the_batch_limit_closes_a_commit_at_a_transaction_boundary() {
             .filter(|events| *events > 0)
             .collect();
         let mut counts = vec![];
-        for batch_rows in [1, 30, 1000] {
+        // The middle limit must be below what the slow sink lets pile up (about ten
+        // rows with this seed), or it closes nothing and counts as the largest one does.
+        for batch_rows in [1, 8, 1000] {
             let world = world(seed, mode);
             // A sink that is slower than the source, so that there is something to batch.
             world.set_faults(Faults {
