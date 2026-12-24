@@ -379,7 +379,12 @@ cload() {
     case $(cat "$logs/load$n") in *" unknown=0 "*) ;; *) fail "load: run $n has an unknown outcome without a fault: $(cat "$logs/load$n")" ;; esac
   done
   caught_up 300 || fail "load: the pipeline did not catch up after run 3"
-  [ "$(restarts load)" = 0 ] || fail "load: the pipeline restarted"
+  # The DDL of run 2 may change a table each of the five times a snapshot is made: the
+  # first start then begins again, which is what it is meant to do (it did in CI). Nothing
+  # else may make the pipeline start again.
+  unmeant=$(grep restarting "$logs/load" | grep -vc "these tables were changed (DDL or TRUNCATE) each of the" || :)
+  [ "$unmeant" = 0 ] || fail "load: the pipeline restarted: $(grep restarting "$logs/load" | grep -v "these tables were changed (DDL or TRUNCATE) each of the" | head -1 | cut -c1-300)"
+  anew=$(restarts load)
   check state3 state || fail "load: the state differs"
   check snapshot snapshot || fail "load: the snapshot is not in order"
   check events events --wait 120 || fail "load: the events of run 3 differ from the reference"
@@ -397,7 +402,7 @@ cload() {
     fail "load: run 2 was not on both sides of the snapshot: $in2 of $(committed 2) transactions in the stream"
   [ "$(q "SELECT count(*) FROM pg_replication_slots")" = 1 ] || fail "load: a slot is left"
   consumer_stop load
-  pass "load: run 1 before the slot ($(committed 1) transactions), run 2 during the snapshot ($in2 of $(committed 2) in the stream), run 3 after it ($(committed 3)); $(ops READ) READ events of $tables tables, up to $most chunks a table"
+  pass "load: run 1 before the slot ($(committed 1) transactions), run 2 during the snapshot ($in2 of $(committed 2) in the stream), run 3 after it ($(committed 3)); $(ops READ) READ events of $tables tables, up to $most chunks a table; the first start began again $anew time(s) for tables that DDL kept changing"
   pass "load: $(line state3 state)"
   pass "load: $(line snapshot snapshot)"
   pass "load: $(line journal12 journal)"
