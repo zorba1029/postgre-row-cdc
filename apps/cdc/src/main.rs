@@ -249,9 +249,15 @@ fn stream(once: bool, crash_at: Option<CrashAt>) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
+    let pause = kafka::var::<u64>("CDC_SNAPSHOT_TEST_PAUSE_MS")?.unwrap_or(0);
+    let lock_pause = kafka::var::<u64>("CDC_SNAPSHOT_TEST_LOCK_PAUSE_MS")?.unwrap_or(0);
+    let pause = std::time::Duration::from_millis(pause);
+    let lock_pause = std::time::Duration::from_millis(lock_pause);
     if sink.starts_with(sink_kafka::SCHEME) {
         let mut connector =
-            kafka::KafkaConnector::new(source, kafka::config(&sink)?, probe, owner)?;
+            kafka::KafkaConnector::new(source, kafka::config(&sink)?, probe, owner)?
+                .snapshot(chunk_blocks()?, snapshot_workers()?)
+                .snapshot_pauses(pause, lock_pause);
         return runtime.block_on(supervisor::run(
             &mut connector,
             settings,
@@ -261,12 +267,10 @@ fn stream(once: bool, crash_at: Option<CrashAt>) -> Result<()> {
         ));
     }
     ensure_separate(&source, &sink)?;
-    let pause = kafka::var::<u64>("CDC_SNAPSHOT_TEST_PAUSE_MS")?.unwrap_or(0);
-    let lock_pause = kafka::var::<u64>("CDC_SNAPSHOT_TEST_LOCK_PAUSE_MS")?.unwrap_or(0);
     let mut connector = connector::PgConnector::new(source, sink, probe, owner, chunk_blocks()?)
-        .snapshot_pause(std::time::Duration::from_millis(pause))
+        .snapshot_pause(pause)
         .snapshot_workers(snapshot_workers()?)
-        .snapshot_lock_pause(std::time::Duration::from_millis(lock_pause));
+        .snapshot_lock_pause(lock_pause);
     runtime.block_on(supervisor::run(
         &mut connector,
         settings,
@@ -569,22 +573,25 @@ fn execute(command: Command) -> Result<()> {
 /// `cdc snapshot`: records the request in the sink and prints the tables.
 fn request(tables: Option<&[String]>) -> Result<()> {
     let (source, sink) = (source_url(), sink_url());
-    ensure!(
-        !sink.starts_with(sink_kafka::SCHEME),
-        "a Kafka sink does not take snapshots yet"
-    );
-    ensure_separate(&source, &sink)?;
     let started = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as u64;
     let owner = format!("{started:x}-{}-snapshot", std::process::id());
-    let mut connector =
-        connector::PgConnector::new(source, sink, Arc::new(NoProbe), owner, chunk_blocks()?);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let tables = runtime.block_on(connector.request(tables))?;
+    let probe: Arc<dyn Probe> = Arc::new(NoProbe);
+    let tables = if sink.starts_with(sink_kafka::SCHEME) {
+        let mut connector =
+            kafka::KafkaConnector::new(source, kafka::config(&sink)?, probe, owner)?;
+        runtime.block_on(connector.request(tables))?
+    } else {
+        ensure_separate(&source, &sink)?;
+        let mut connector =
+            connector::PgConnector::new(source, sink, probe, owner, chunk_blocks()?);
+        runtime.block_on(connector.request(tables))?
+    };
     for table in &tables {
         println!("{table}");
     }

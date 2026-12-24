@@ -1,7 +1,7 @@
 //! The position record: the one value of `<prefix>.checkpoint` that says where the sink
 //! is, which source it belongs to and who holds it (notes/v0.6-spec.md 3.5).
 use anyhow::{Context, Result};
-use cdc_core::{lsn, parse_lsn, Lsn, SinkState, SourceId};
+use cdc_core::{lsn, parse_lsn, Lsn, SinkState, SourceId, TableProgress};
 use serde_json::{json, Value};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,8 +53,9 @@ impl Position {
         })
     }
 
-    /// What the start check compares with the source.
-    pub fn state(&self) -> Result<SinkState> {
+    /// What the start check compares with the source. `snapshots`: the record of
+    /// snapshots, which has a topic of its own.
+    pub fn state(&self, snapshots: Vec<TableProgress>) -> Result<SinkState> {
         // The system identifier is a number, so the first slash ends it.
         let (system, database) = self
             .source
@@ -64,8 +65,7 @@ impl Position {
             source: SourceId::new(system, database),
             timeline: self.timeline,
             checkpoint: self.lsn,
-            // Not stored yet (notes/v0.7-spec.md 9, Step 7).
-            snapshots: vec![],
+            snapshots,
         })
     }
 }
@@ -86,7 +86,7 @@ mod tests {
         record.generation = 8;
         assert_eq!(Position::from_bytes(&record.to_bytes()).unwrap(), record);
         assert_eq!(
-            record.state().unwrap(),
+            record.state(vec![]).unwrap(),
             SinkState::Initialised {
                 source,
                 timeline: 3,

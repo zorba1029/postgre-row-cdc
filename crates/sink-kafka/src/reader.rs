@@ -8,6 +8,7 @@
 use crate::{
     config::Config,
     position::Position,
+    progress::Recorded,
     sink::{failed, failed_for_listed},
 };
 use cdc_core::{Error, SLOT};
@@ -215,6 +216,47 @@ pub(crate) async fn schema_records(config: Arc<Config>) -> Result<Vec<Vec<u8>>, 
     spawn_blocking(reading)
         .await
         .map_err(|e| Error::transient(format!("reading the schema versions: {e}")))?
+}
+
+/// The record of snapshots, by table. A sink that was set up before there were snapshots
+/// has no such topic and no snapshot.
+pub async fn snapshots(config: Arc<Config>) -> Result<Vec<Recorded>, Error> {
+    let reading = move || {
+        let topic = config.snapshots_topic();
+        let consumer = consumer(&config)?;
+        let Some(ends) = ends(&consumer, &topic)? else {
+            return Ok(vec![]);
+        };
+        let ranges: Vec<_> = (0i32..)
+            .zip(&ends)
+            .map(|(p, (low, end))| (p, *low, *end))
+            .collect();
+        // The newest record of each table holds.
+        let mut newest: std::collections::BTreeMap<u32, Recorded> = Default::default();
+        read(
+            consumer,
+            &topic,
+            &ranges,
+            Instant::now() + READ_LIMIT,
+            |message| {
+                let Some(value) = message.payload() else {
+                    return Ok(());
+                };
+                let record = Recorded::from_bytes(value).map_err(|e| {
+                    Error::fatal(format!(
+                        "a record of {topic} cannot be read (offset {}): {e:#}",
+                        message.offset()
+                    ))
+                })?;
+                newest.insert(record.table.table.oid, record);
+                Ok(())
+            },
+        )?;
+        Ok(newest.into_values().collect())
+    };
+    spawn_blocking(reading)
+        .await
+        .map_err(|e| Error::transient(format!("reading the record of snapshots: {e}")))?
 }
 
 /// One committed record of one of the sink's topics.

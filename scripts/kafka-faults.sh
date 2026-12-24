@@ -11,6 +11,8 @@
 #   net      silence, delay, little bandwidth and resets, on each side
 #   two      a second pipeline opens the sink of one that is frozen: that one ends as superseded
 #   big      BIG_ROWS rows in one transaction that arrives while the broker is frozen
+#   snapshot every table is asked for again (`cdc snapshot --all`); while they are read the
+#            pipeline is killed, and the broker restarted (notes/v0.7-spec.md, condition 4)
 #
 # The pipeline reaches the source and the broker through a Toxiproxy container; the load
 # generator, the verifier and the script itself connect directly. Uses its own throw-away
@@ -20,6 +22,9 @@
 #   LOAD_SEED=1        seed of the first run of the load; each further run adds one
 #   ONLY="crash net"   parts to run (default: all)
 #   BIG_ROWS=1000000   RSS_LIMIT_MB=200   FREEZE_SECS=40   the large transaction, its bound, the freeze
+#   SNAP_ROWS=100000   SNAP_RATE=100   `snapshot`: rows added before the tables are asked for, and
+#                      the kB/s the broker is sent while the faults are made, so that the
+#                      tables are still being read then on any machine
 # A failed run leaves its logs in target/kafka-faults-logs.
 set -eu
 C=pg-row-cdc-kfaults
@@ -30,7 +35,9 @@ PROXY_SOURCE_PORT=55463
 API_PORT=55464
 KAFKA_PORT=55465
 LOAD_SEED=${LOAD_SEED:-1}
-ONLY=${ONLY:-"crash servers down net two big"}
+ONLY=${ONLY:-"crash servers down net two big snapshot"}
+SNAP_ROWS=${SNAP_ROWS:-100000}
+SNAP_RATE=${SNAP_RATE:-100}
 BIG_ROWS=${BIG_ROWS:-1000000}
 RSS_LIMIT_MB=${RSS_LIMIT_MB:-200}
 FREEZE_SECS=${FREEZE_SECS:-40}
@@ -57,7 +64,7 @@ fail() {
     "$logs/events" 2>/dev/null | sort -u | head -n 20)
   rm -rf target/kafka-faults-logs
   cp -R "$logs" target/kafka-faults-logs 2>/dev/null && echo "logs kept in target/kafka-faults-logs"
-  for f in "$logs"/main "$logs"/second "$logs"/loads "$logs"/loads.err "$logs"/kafka "$logs"/kafka.err \
+  for f in "$logs"/main "$logs"/second "$logs"/snap "$logs"/loads "$logs"/loads.err "$logs"/kafka "$logs"/kafka.err \
     "$logs"/state "$logs"/events "$logs"/journal.out "$logs"/schemas; do
     [ -e "$f" ] || continue
     echo "--- $f"
@@ -355,4 +362,72 @@ pass "$(grep '^state ' "$logs/state")"
 pass "$(grep '^events ' "$logs/events")"
 pass "$(grep '^journal ' "$logs/journal.out")"
 pass "$(grep '^schemas ' "$logs/schemas")"
+
+if wants snapshot; then
+  # Every table is read again into a sink that is in use, in small chunks and through a
+  # narrow connection to the broker, so that the faults come while tables are being read.
+  begun() { grep -c "snapshot of a table begins" "$logs/snap" || :; }
+  # reading LABEL COUNT SECONDS: more tables than COUNT were begun, and the snapshot is not done.
+  reading() {
+    for _ in $(seq 1 "$3"); do
+      alive || fail "snapshot, $1: the pipeline ended"
+      [ "$(begun)" -gt "$2" ] && break
+      sleep 1
+    done
+    [ "$(begun)" -gt "$2" ] || fail "snapshot, $1: no table was begun within $3 s"
+    sleep 3
+    if grep -q "snapshot done" "$logs/snap"; then fail "snapshot, $1: the tables were read before the fault; a lower SNAP_RATE or more SNAP_ROWS make it last"; fi
+  }
+  q "INSERT INTO orders(customer,total_cents) SELECT 'again', g FROM generate_series(1,$SNAP_ROWS) g"
+  CDC_SNAPSHOT_CHUNK_BLOCKS=8 consumer_start snap
+  recovered "snapshot, before the request" 300
+  "$bin/cdc" snapshot --all >"$logs/ask.out" 2>"$logs/ask" || fail "snapshot: the request was refused: $(tail -n 1 "$logs/ask" | cut -c1-300)"
+  asked=$(wc -l <"$logs/ask.out" | tr -d ' ')
+  # The pipeline that runs learns of the request at its next commit.
+  q "INSERT INTO orders(customer,total_cents) VALUES ('after-request', 1)"
+  for _ in $(seq 1 60); do
+    alive || break
+    sleep 1
+  done
+  if alive; then fail "snapshot: the pipeline that ran did not end"; fi
+  wait "$cp" 2>/dev/null || :
+  grep -q "superseded: another pipeline" "$logs/snap" || fail "snapshot: the pipeline that ran did not end as superseded"
+  toxic sink slow bandwidth upstream "{\"rate\":$SNAP_RATE}"
+  CDC_SNAPSHOT_CHUNK_BLOCKS=8 consumer_start snap
+  reading "kill" 0 120
+  kill -9 "$cp"
+  wait "$cp" 2>/dev/null || :
+  killed_at=$(begun)
+  CDC_SNAPSHOT_CHUNK_BLOCKS=8 consumer_start snap
+  reading "broker restart" "$killed_at" 180
+  n=$(grep -c restarting "$logs/snap" || :)
+  docker restart -t 20 "$K" >/dev/null
+  broker_wait || fail "snapshot: the broker did not come back"
+  if grep -q "snapshot done" "$logs/snap"; then fail "snapshot: the tables were read before the broker was back"; fi
+  heal sink slow
+  for _ in $(seq 1 900); do
+    alive || fail "snapshot: the pipeline ended after the broker was restarted"
+    grep -q "snapshot done" "$logs/snap" && break
+    sleep 1
+  done
+  grep -q "snapshot done" "$logs/snap" || fail "snapshot: the tables were not read within 900 s"
+  recovered "snapshot" 300
+  kill -TERM "$cp"
+  wait "$cp" || fail "snapshot: the pipeline did not stop cleanly"
+  rc=0
+  "$bin/verifier" kafka >"$logs/kafka2" 2>"$logs/kafka2.err" || rc=$?
+  [ "$rc" = 0 ] || fail "snapshot: the verifier reports the Kafka sink (exit code $rc): $(grep '^kafka ' "$logs/kafka2" || tail -1 "$logs/kafka2.err")"
+  "$bin/verifier" snapshot >"$logs/snapshot" 2>&1 || fail "snapshot: the snapshots are not in order: $(grep '^snapshot ' "$logs/snapshot")"
+  case "$(grep '^snapshot ' "$logs/snapshot") " in
+  *" tables=$asked done=$asked "*) ;;
+  *) fail "snapshot: $asked tables were asked for: $(grep '^snapshot ' "$logs/snapshot")" ;;
+  esac
+  "$bin/verifier" state >"$logs/state2" 2>&1 || fail "snapshot: the state differs after the tables were read again"
+  given_up=$(qs "SELECT count(*) FILTER (WHERE event->>'op' = 'SNAPSHOT_BEGIN') - count(*) FILTER (WHERE event->>'op' = 'SNAPSHOT_END') FROM row_events")
+  [ "$given_up" -ge 1 ] || fail "snapshot: no table was being read when the pipeline was killed or the broker restarted ($given_up beginnings without an end)"
+  pass "snapshot: $asked tables asked for again; the pipeline killed and the broker restarted while they were read at $SNAP_RATE kB/s ($given_up snapshots of a table given up, $(($(grep -c restarting "$logs/snap" || :) - n)) restarts of the pipeline after the broker's)"
+  pass "$(grep '^kafka ' "$logs/kafka2")"
+  pass "$(grep '^snapshot ' "$logs/snapshot")"
+  pass "$(grep '^state ' "$logs/state2")"
+fi
 echo "ALL PASS: $ONLY"

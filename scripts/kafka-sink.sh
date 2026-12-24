@@ -15,11 +15,20 @@
 #   load      the seeded workload with DDL, on topics of 1 and of 3 partitions: the four
 #             comparisons of the verifier and what only Kafka can get wrong
 #   damage    a Kafka sink damaged on purpose: the verifier must report each damage
+#   snapshot  the initial snapshot into Kafka (notes/v0.7-spec.md, condition 4): a first
+#             start without a slot while the workload runs, on topics of 3 partitions; then
+#             `cdc snapshot` for two tables, with the pipeline ended while it reads them
+#             again; a marker of a snapshot that is not in every partition
 # The first parts read the topics with `cdc inspect`, as a consumer of committed records,
 # and with the tools of the broker's distribution. The last three use `verifier kafka`,
 # which stores a copy of the sink in the database of the throw-away sink server.
 #   LOAD_SEED=1  LOAD_SESSIONS=6  LOAD_TRANSACTIONS=300  LOAD_BIG_ROWS=20000   the workload
 #   NEW_TOPICS=20  NEW_CPUS=0.25   `new`: how many topics, and the broker's share of a CPU
+#   SNAPSHOT_WAIT=300   seconds the snapshot of `snapshot` may take
+#   SNAP_SESSIONS=4  SNAP_TRANSACTIONS=200  SNAP_BIG_ROWS=5000   its workload (as `make snapshot`)
+# `snapshot` is run again, up to three times, when the source server itself could not decode
+# the WAL of the slot (scripts/snapshot.sh); each time is reported in a line that begins
+# with NOTE.
 # Uses its own containers on ports 55439 (source), 55449 and 55497-55499 (broker).
 #   ONLY="setup one"   run only these
 # A failed run leaves its logs in target/kafka-sink-logs.
@@ -29,7 +38,12 @@ K=$C-broker
 SOURCE_PORT=55439
 SINK_PORT=55449
 KAFKA_PORT=55497
-ONLY=${ONLY:-"contract new setup events crash batch one multi load damage"}
+ONLY=${ONLY:-"contract new setup events crash batch one multi load damage snapshot"}
+SNAPSHOT_WAIT=${SNAPSHOT_WAIT:-300}
+SNAP_SESSIONS=${SNAP_SESSIONS:-4}
+SNAP_TRANSACTIONS=${SNAP_TRANSACTIONS:-200}
+SNAP_BIG_ROWS=${SNAP_BIG_ROWS:-5000}
+UNDECODABLE="was terminated by signal|could not map filenumber"
 NEW_TOPICS=${NEW_TOPICS:-20}
 NEW_CPUS=${NEW_CPUS:-0.25}
 LOAD_SEED=${LOAD_SEED:-1}
@@ -140,6 +154,22 @@ consumer_start() { # name
   pids="$pids $cp"
 }
 alive() { kill -0 "$cp" 2>/dev/null; }
+said() { # name text seconds: the text appears in the log within that time
+  for _ in $(seq 1 "$3"); do
+    grep -q "$2" "$logs/$1" && return 0
+    sleep 1
+  done
+  return 1
+}
+gave_way() { # name seconds: the pipeline ended, as superseded
+  for _ in $(seq 1 "$2"); do
+    alive || break
+    sleep 1
+  done
+  if alive; then return 1; fi
+  wait "$cp" 2>/dev/null || :
+  grep -q superseded "$logs/$1"
+}
 restarts() { grep -c restarting "$logs/$1" || :; }
 # Every committed record of the sink: topic, partition, offset, key, value.
 records() { "$bin/cdc" inspect --last 0 2>>"$logs/inspect"; }
@@ -171,8 +201,8 @@ ccontract() {
     >"$logs/contract" 2>&1 || fail "contract: $(grep -E 'panicked|FAILED' "$logs/contract" | head -3)"
   ran=$(grep -c '^RAN ' "$logs/contract" || :)
   skipped=$(grep -c '^SKIPPED ' "$logs/contract" || :)
-  [ "$ran" = 10 ] && [ "$skipped" = 0 ] || fail "contract: $ran scenarios ran, $skipped were skipped"
-  pass "contract: $ran scenarios on the broker: commit, what is not committed, a position that moved, one writer, a transaction open for too long, schema versions, partitions and TRUNCATE, a sink that was not set up, a record that is too large, two tables for one topic"
+  [ "$ran" = 11 ] && [ "$skipped" = 0 ] || fail "contract: $ran scenarios ran, $skipped were skipped"
+  pass "contract: $ran scenarios on the broker: commit, what is not committed, a position that moved, one writer, a transaction open for too long, schema versions, partitions and TRUNCATE, a sink that was not set up, a record that is too large, two tables for one topic, the record of snapshots"
 }
 
 csetup() {
@@ -615,7 +645,7 @@ expect() {
   copy damage.kafka
   [ "$rc" = "$want" ] || fail "damage, $label: exit code $rc, expected $want: $(kafka_line damage.kafka || tail -1 "$logs/damage.kafka.err")"
   line=$(kafka_line damage.kafka)
-  for kind in duplicated misordered misplaced split truncate_copies malformed ahead position_back schema_twice changed unknown_topics; do
+  for kind in duplicated misordered misplaced split truncate_copies snapshot_copies malformed ahead position_back schema_twice changed unknown_topics; do
     count=0
     for given in "$@"; do
       case $given in "$kind="*) count=${given#*=} ;; esac
@@ -739,6 +769,190 @@ cdamage() { # condition 13: the verifier reports a Kafka sink that was damaged
   pass "a position that moved back is reported: position_back=1"
 }
 
+# The record of snapshots as the sink's topic has it: the newest record of each table that
+# is among the last 50 of the topic.
+snapshot_records() {
+  "$bin/cdc" inspect --last 50 2>>"$logs/inspect" | awk -F"$TAB" -v t="$PREFIX.snapshots" '$1 == t { last[$4] = $5 } END { for (k in last) print last[k] }'
+}
+# markers TABLES: SNAPSHOT_BEGIN and SNAPSHOT_END of these tables in the copy, counted.
+markers() {
+  qs "SELECT count(*) FILTER (WHERE e.event->>'op' = 'SNAPSHOT_BEGIN') || ' ' || count(*) FILTER (WHERE e.event->>'op' = 'SNAPSHOT_END')
+    FROM row_events e WHERE e.relation_oid IN (SELECT relation_oid FROM row_snapshots WHERE table_name = ANY(string_to_array('$1', ',')))"
+}
+
+csnapshot() { # notes/v0.7-spec.md, condition 4 on Kafka, and tables asked for again
+  load="load --seed $LOAD_SEED --sessions $SNAP_SESSIONS --transactions $SNAP_TRANSACTIONS --big-rows $SNAP_BIG_ROWS --two-phase"
+  # No slot: the pipeline creates it at its first start.
+  PAIR_SETUP="setup --no-slot"
+  fresh snap 3 -c logical_decoding_work_mem=64kB -c max_prepared_transactions=20 -c deadlock_timeout=100ms
+  PAIR_SETUP=
+  [ "$(q "SELECT count(*) FROM pg_replication_slots")" = 0 ] || fail "snapshot: the setup created a slot"
+  [ "$(position_now)" = 0/0 ] || fail "snapshot: the sink has a position before the first start: $(position_now)"
+  if "$bin/cdc" snapshot public.orders >"$logs/snap.early.out" 2>"$logs/snap.early"; then fail "snapshot: a request before the first start was not refused"; fi
+  grep -q "no pipeline has started on this sink yet" "$logs/snap.early" || fail "snapshot: a request before the first start was refused with: $(tail -n 1 "$logs/snap.early" | cut -c1-300)"
+
+  # Run 1: before there is a slot. Run 2: while the slot is created and the tables are read.
+  # shellcheck disable=SC2086
+  "$bin/producer" $load --run 1 --journal "$logs/sjournal1" >"$logs/sload1" 2>"$logs/sload1.err" || fail "snapshot: run 1 failed"
+  # shellcheck disable=SC2086
+  "$bin/producer" $load --run 2 --pause-ms 20 --journal "$logs/sjournal2" >"$logs/sload2" 2>"$logs/sload2.err" &
+  lp=$!
+  pids="$pids $lp"
+  sleep 2
+  # Small chunks: the tables of the load are read in several, by several readers.
+  RUST_LOG=info,cdc_engine=debug CDC_SNAPSHOT_CHUNK_BLOCKS=8 consumer_start snap.1
+  said snap.1 "snapshot done" "$SNAPSHOT_WAIT" || fail "snapshot: the snapshot was not finished"
+  most=$(grep "chunk stored" "$logs/snap.1" | sed -n 's/.* table=\([^ ]*\) chunk=.*/\1/p' | sort | uniq -c | sort -rn | awk 'NR == 1 { print $1 }')
+  [ "${most:-0}" -ge 4 ] || fail "snapshot: no table was read in four chunks or more (${most:-0} at most)"
+  wait "$lp" || fail "snapshot: run 2 failed"
+  caught_up 300 || {
+    # See scripts/snapshot.sh: such a slot cannot be read by anyone.
+    if docker logs "$C" 2>&1 | grep -Eq "$UNDECODABLE"; then return 75; fi
+    fail "snapshot: the pipeline did not catch up after run 2"
+  }
+  # The DDL of run 2 may change a table each of the five times a snapshot is made: the
+  # first start then begins again, which is what it is meant to do. Nothing else may.
+  other=$(grep restarting "$logs/snap.1" | grep -vc "these tables were changed (DDL or TRUNCATE) each of the" || :)
+  [ "$other" = 0 ] || fail "snapshot: the pipeline restarted: $(grep restarting "$logs/snap.1" | grep -v "these tables were changed (DDL or TRUNCATE) each of the" | head -1 | cut -c1-300)"
+  again=$(restarts snap.1)
+  kill -TERM "$cp"
+  wait "$cp" || fail "snapshot: the pipeline did not stop cleanly"
+  slots=$(q "SELECT string_agg(slot_name || ' ' || temporary::text, ',') FROM pg_replication_slots")
+  [ "$slots" = "row_lab_slot false" ] || fail "snapshot: the slots of the source are: $slots"
+  copy snap.kafka1
+  [ "$rc" = 0 ] || fail "snapshot: after the snapshot the verifier reports $(kafka_line snap.kafka1 || tail -1 "$logs/snap.kafka1.err")"
+  tables=$(qs "SELECT count(*) FROM row_snapshots")
+  record=$(qs "SELECT count(*) FILTER (WHERE state = 'done') || ' ' || count(DISTINCT snapshot_lsn) || ' ' || count(*) FILTER (WHERE requested_lsn = '0/0') FROM row_snapshots")
+  [ "$tables" -ge 4 ] && [ "$record" = "$tables 1 $tables" ] || fail "snapshot: the record of $tables tables (done, positions, asked for at the start) is: $record"
+  compare snap.state1 state || fail "snapshot: after the snapshot and run 2 the state differs"
+
+  # Run 3: after the snapshot, compared change by change with what the server decodes.
+  "$bin/verifier" reference start >"$logs/snap.reference" 2>&1 || fail "snapshot: the reference slot was not created"
+  consumer_start snap.2
+  sleep 3
+  alive || fail "snapshot: the pipeline did not start again"
+  # shellcheck disable=SC2086
+  "$bin/producer" $load --run 3 --journal "$logs/sjournal3" >"$logs/sload3" 2>"$logs/sload3.err" || fail "snapshot: run 3 failed"
+  for n in 1 2 3; do
+    case $(cat "$logs/sload$n") in *" unknown=0 "*) ;; *) fail "snapshot: run $n has an unknown outcome without a fault: $(cat "$logs/sload$n")" ;; esac
+  done
+  wal=$(q "SELECT pg_current_wal_lsn()")
+  settle snap.2 300
+  if grep -q "snapshot of a table begins" "$logs/snap.2"; then fail "snapshot: the second start read a table"; fi
+  copy snap.kafka
+  first=$(kafka_line snap.kafka || :)
+  [ "$rc" = 0 ] || fail "snapshot: the verifier reports ${first:-nothing} $(tail -1 "$logs/snap.kafka.err")"
+  compare snap.state state || fail "snapshot: the state differs"
+  compare snap.snapshot snapshot || fail "snapshot: the snapshot is not in order: $(grep '^snapshot ' "$logs/snap.snapshot")"
+  compare snap.events events --wait 0 || fail "snapshot: the events of run 3 differ from the reference"
+  upto=$(sed -n 's/^events .* upto=\([^ ]*\) .*/\1/p' "$logs/snap.events")
+  [ "$(q "SELECT '$upto'::pg_lsn >= '$wal'::pg_lsn")" = t ] || fail "snapshot: compared up to $upto, the workload ended at $wal"
+  compare snap.journal12 journal --before-snapshot "$logs/sjournal1" "$logs/sjournal2" || fail "snapshot: runs 1 and 2 differ from their journals"
+  compare snap.journal3 journal "$logs/sjournal3" || fail "snapshot: run 3 differs from its journal"
+  compare snap.schemas schemas "$logs/sjournal3" || fail "snapshot: the record of the schemas is not right"
+  # Run 1 is in the snapshot only, and run 2 on both sides of it.
+  streamed() { qs "SELECT count(DISTINCT event->'after'->>'origin') FROM row_events
+    WHERE event->>'op' = 'INSERT' AND event->'after'->>'customer' = 'marker' AND event->'after'->>'origin' LIKE 'r$1.%'"; }
+  committed() { grep '"outcome":"committed"' "$logs/sjournal$1" | grep -vc '"marker":null' || :; }
+  [ "$(streamed 1)" = 0 ] || fail "snapshot: $(streamed 1) transactions of run 1 are in the stream"
+  [ "$(streamed 3)" = "$(committed 3)" ] || fail "snapshot: run 3 committed $(committed 3) transactions, the stream has $(streamed 3)"
+  in2=$(streamed 2)
+  [ "$in2" -gt 0 ] && [ "$in2" -lt "$(committed 2)" ] ||
+    fail "snapshot: run 2 was not on both sides of the snapshot: $in2 of $(committed 2) transactions in the stream"
+  # A marker and a TRUNCATE are one event and a record in each of the three partitions;
+  # the rows of the snapshot are spread over all of them.
+  shape=$(qs "SELECT count(*) || ' ' || 2 * count(*) FILTER (WHERE event->>'op' IN ('SNAPSHOT_BEGIN', 'SNAPSHOT_END', 'TRUNCATE'))
+      || ' ' || count(*) FILTER (WHERE event->>'op' = 'READ') FROM row_events")
+  reads=${shape##* }
+  shape=${shape% *}
+  case "$first " in
+  *" records=$((${shape% *} + ${shape#* })) events=${shape% *} "*) ;;
+  *) fail "snapshot: $shape events and copies of them expected: $first" ;;
+  esac
+  [ "$(markers "$(qs "SELECT string_agg(table_name, ',') FROM row_snapshots")")" = "$tables $tables" ] || fail "snapshot: the markers of $tables tables (begin, end) are: $(markers "$(qs "SELECT string_agg(table_name, ',') FROM row_snapshots")")"
+  used=$(records | awk -F"$TAB" '$5 ~ /"op":"READ"/ { print $2 }' | sort -u | wc -l | tr -d ' ')
+  [ "$used" = 3 ] || fail "snapshot: the rows of the snapshot are in $used partitions"
+  pass "snapshot: run 1 before the slot ($(committed 1) transactions), run 2 during the snapshot ($in2 of $(committed 2) in the stream), run 3 after it ($(committed 3)); $reads READ events of $tables tables in 3 partitions, up to $most chunks a table; the first start began again $again time(s) for tables that DDL kept changing"
+  pass "snapshot: $first"
+  pass "snapshot: $(grep '^state ' "$logs/snap.state")"
+  pass "snapshot: $(grep '^snapshot ' "$logs/snap.snapshot")"
+  pass "snapshot: $(grep '^journal ' "$logs/snap.journal12")"
+  pass "snapshot: $(grep '^journal ' "$logs/snap.journal3")"
+  pass "snapshot: $(grep '^events ' "$logs/snap.events")"
+  pass "snapshot: $(grep '^schemas ' "$logs/snap.schemas")"
+
+  # Two tables are asked for again while a pipeline runs.
+  "$bin/verifier" reference start >"$logs/snap.reference2" 2>&1 || fail "snapshot: the second reference slot was not created"
+  consumer_start snap.3
+  sleep 3
+  alive || fail "snapshot: the pipeline did not start a third time"
+  # Stored before the request: these stay.
+  q "INSERT INTO accounts(code, balance) SELECT 'k-' || n, n FROM generate_series(1, 50) n"
+  caught_up 60 || fail "snapshot: the pipeline did not catch up before the request"
+  "$bin/cdc" snapshot public.orders accounts >"$logs/snap.ask.out" 2>"$logs/snap.ask" || fail "snapshot: the request was refused: $(tail -n 1 "$logs/snap.ask" | cut -c1-300)"
+  asked=$(sort "$logs/snap.ask.out" | tr '\n' ' ' | sed 's/ $//')
+  [ "$asked" = "public.accounts public.orders" ] || fail "snapshot: asked for orders and accounts, the command names: $asked"
+  asked_at=$(position_now)
+  pending=$(snapshot_records | grep -c "\"requested_lsn\":\"$asked_at\",.*\"state\":\"pending\"" || :)
+  [ "$pending" = 2 ] || fail "snapshot: after the request at $asked_at the record is: $(snapshot_records | grep -v '"state":"done"' | cut -c1-400)"
+  # After the request and before the snapshot: in the rows of the snapshot only.
+  q "BEGIN; UPDATE accounts SET balance = 0 WHERE code IN ('k-1', 'k-2'); DELETE FROM accounts WHERE code = 'k-3';
+     INSERT INTO orders(customer, total_cents) VALUES ('between', 1); COMMIT"
+  gave_way snap.3 60 || fail "snapshot: the pipeline that ran did not end as superseded"
+  # The next one ends after the first chunk of the first of the two tables.
+  rc=0
+  "$bin/cdc" --crash-at after-sink:2 >"$logs/snap.crash" 2>&1 || rc=$?
+  [ "$rc" = 86 ] || fail "snapshot: the pipeline did not end at after-sink:2 (exit code $rc)"
+  states=$(snapshot_records | sed -n 's/.*"state":"\([a-z]*\)".*/\1/p' | grep -v done | sort | tr '\n' ' ')
+  [ "$states" = "copying pending " ] || fail "snapshot: the record after the crash is: $states"
+  q "UPDATE accounts SET balance = 7 WHERE code = 'k-4'"
+  CDC_SNAPSHOT_TEST_PAUSE_MS=3000 consumer_start snap.4
+  said snap.4 "waiting before the tables are locked" 60 || fail "snapshot: the start after the crash made no snapshot"
+  # After the snapshot was made: from the stream.
+  q "UPDATE accounts SET balance = 9 WHERE code = 'k-1'; INSERT INTO accounts(code, balance) VALUES ('late', 5)"
+  caught_up 120 || fail "snapshot: the start after the crash did not reach the stream"
+  kill -TERM "$cp"
+  wait "$cp" || fail "snapshot: the pipeline did not stop cleanly after the tables were read again"
+  [ "$(grep -c "snapshot of a table begins" "$logs/snap.4" || :)" = 2 ] || fail "snapshot: two tables were asked for, $(grep -c "snapshot of a table begins" "$logs/snap.4" || :) were read"
+  copy snap.kafka2
+  second=$(kafka_line snap.kafka2 || :)
+  [ "$rc" = 0 ] || fail "snapshot: after the tables were read again the verifier reports ${second:-nothing} $(tail -1 "$logs/snap.kafka2.err")"
+  record=$(qs "SELECT count(*) FILTER (WHERE state = 'done') || ' ' || count(DISTINCT snapshot_lsn) || ' ' || count(*) FILTER (WHERE requested_lsn = '$asked_at') FROM row_snapshots")
+  [ "$record" = "$tables 2 2" ] || fail "snapshot: the record (done, positions, asked for at $asked_at) is: $record"
+  # What the attempt that was given up wrote stays: a beginning without an end.
+  [ "$(markers orders,accounts)" = "5 4" ] || fail "snapshot: the markers of the two tables (begin, end) are: $(markers orders,accounts)"
+  compare snap.state2 state || fail "snapshot: the state differs after the tables were read again"
+  compare snap.snapshot2 snapshot || fail "snapshot: the snapshot is not in order after the tables were read again: $(grep '^snapshot ' "$logs/snap.snapshot2")"
+  compare snap.events2 events --wait 0 || fail "snapshot: the events differ from the reference: $(grep '^events ' "$logs/snap.events2")"
+  left=$(sed -n 's/^events .* before_snapshot=\([0-9]*\).*/\1/p' "$logs/snap.events2")
+  [ "$left" = 5 ] || fail "snapshot: 5 changes were made between the request and the snapshot, the comparison counts $left"
+  compare snap.schemas2 schemas || fail "snapshot: the record of the schemas is not right after the tables were read again"
+  # In the partition of its key, in the order a consumer reads them: the row as the stream
+  # gave it, as the snapshots found it (once more if the attempt that was given up read
+  # this table), and what happened to it afterwards.
+  of accounts >"$logs/snap.accounts"
+  order=$(awk -F"$TAB" '$4 == "{\"code\":\"k-1\"}" { s = $5; sub(/.*"op":"/, "", s); sub(/".*/, "", s); b = $5; sub(/.*"balance":/, "", b); sub(/[,}].*/, "", b); printf "%s:%s ", s, b }' "$logs/snap.accounts")
+  case $order in
+  "INSERT:1 READ:0 UPDATE:9 " | "INSERT:1 READ:0 READ:0 UPDATE:9 ") ;;
+  *) fail "snapshot: the events of one row in its partition: $order" ;;
+  esac
+  pass "snapshot: \`cdc snapshot public.orders accounts\` on a Kafka sink: the running pipeline ended as superseded, the next one ended after the first chunk, the third read both tables again (5 SNAPSHOT_BEGIN, 4 SNAPSHOT_END in all); one row in its partition: $order"
+  pass "snapshot: $second"
+  pass "snapshot: $(grep '^state ' "$logs/snap.state2")"
+  pass "snapshot: $(grep '^snapshot ' "$logs/snap.snapshot2")"
+  pass "snapshot: $(grep '^events ' "$logs/snap.events2")"
+
+  # A marker that one partition holds and the others do not.
+  cargo build --locked -q -p verifier --example kafka_put
+  awk -F"$TAB" '$5 ~ /"op":"SNAPSHOT_END"/' "$logs/snap.accounts" | tail -1 | as_records | renumbered 0 "FFFF/0" | put snap.public.accounts 1
+  label="a marker in one partition"
+  copy damage.kafka
+  [ "$rc" = 1 ] || fail "snapshot, $label: exit code $rc: $(kafka_line damage.kafka || tail -1 "$logs/damage.kafka.err")"
+  case "$(kafka_line damage.kafka) " in *" snapshot_copies=1 "*) ;; *) fail "snapshot, $label: $(kafka_line damage.kafka)" ;; esac
+  if compare snap.damaged snapshot; then fail "snapshot, $label: the copy's snapshots are in order: $(grep '^snapshot ' "$logs/snap.damaged")"; fi
+  pass "snapshot: a SNAPSHOT_END that is in one partition only is reported: snapshot_copies=1, and by \`verifier snapshot\` on the copy: $(grep '^snapshot ' "$logs/snap.damaged")"
+}
+
 # A record was lost without an error when the first request to a partition met a broker that
 # had listed the partition and not opened it yet (notes/dev-log-v0.7.md). Many partitions
 # and a slow broker make that moment long. The client's own log says how often a request was
@@ -779,4 +993,18 @@ pair_start || fail "databases did not start"
 for part in contract new setup events crash batch one multi load damage; do
   if wants "$part"; then "c$part"; fi
 done
+# `snapshot` again, with a fresh source, when the source server itself ended.
+if wants snapshot; then
+  for attempt in 1 2 3 4; do
+    # A name of its own: the part sets rc.
+    again=0
+    csnapshot || again=$?
+    [ "$again" = 0 ] && break
+    [ "$again" = 75 ] && [ "$attempt" -lt 4 ] || fail "snapshot: the source server could not decode the WAL of its slot, $attempt times"
+    echo "NOTE  snapshot: the source server could not decode the WAL of its slot (attempt $attempt): $(docker logs "$C" 2>&1 | grep -m1 -Eo "($UNDECODABLE).*" | cut -c1-120); the part is run again"
+    kill -9 "$cp" 2>/dev/null || :
+    wait "$cp" 2>/dev/null || :
+    pair_stop
+  done
+fi
 echo "ALL PASS: $ONLY"

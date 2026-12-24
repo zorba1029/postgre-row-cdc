@@ -18,11 +18,12 @@ use crate::{
     names,
     partition::partition_of,
     position::Position,
-    reader::{schema_records, stored},
+    progress::{self, Recorded},
+    reader::{schema_records, snapshots, stored},
 };
 use cdc_core::{
-    lsn, superseded, Claim, Encoder, Error, Lsn, Op, Point, Probe, Relation, RowEvent, Sink,
-    SourceId, Versions, SLOT,
+    lsn, superseded, Advance, Claim, Encoder, Error, Lsn, Op, Point, Probe, Relation, RowEvent,
+    Sink, SourceId, TableProgress, Versions, SLOT,
 };
 use rdkafka::{
     admin::{AdminClient, AdminOptions, NewTopic, TopicReplication},
@@ -441,7 +442,19 @@ pub struct KafkaSink {
     /// transaction of the same producer is refused for skipping them (librdkafka 2.16.0,
     /// notes/dev-log-v0.7.md).
     spent: bool,
+    /// The record of snapshots as the topic holds it, and the position the sink had when
+    /// each table was asked for.
+    snapshots: Vec<TableProgress>,
+    requested: HashMap<u32, Lsn>,
+    /// The topic of that record is there: a sink that was set up before there were
+    /// snapshots gets it with the first record.
+    recording: bool,
 }
+
+/// What a topic the sink keeps for itself is created with: the newest record of a key is
+/// kept for good. The newest segment of a topic is never compacted, so a topic that grows
+/// by a record with every commit, or with every chunk of a snapshot, gets small ones.
+const COMPACT: [(&str, &str); 2] = [("cleanup.policy", "compact"), ("segment.bytes", "16777216")];
 
 impl KafkaSink {
     /// Opens the sink and makes it the only one that may commit. If the sink has an owner
@@ -461,8 +474,13 @@ impl KafkaSink {
         start: Lsn,
     ) -> Result<Self, Error> {
         let mut writer = Writer::connect(&config, OPEN_STEP).await?;
-        let (found, versions) =
-            tokio::join!(stored(config.clone()), schema_records(config.clone()));
+        // After the producer above: no other writer can change what is read here.
+        let (found, versions, recorded) = tokio::join!(
+            stored(config.clone()),
+            schema_records(config.clone()),
+            snapshots(config.clone())
+        );
+        let recorded = recorded?;
         let Some(found) = found? else {
             return Err(Error::fatal("the sink is not initialised; run `cdc setup`"));
         };
@@ -528,7 +546,19 @@ impl KafkaSink {
             last: None,
             sources: vec![],
             spent: false,
+            requested: recorded
+                .iter()
+                .filter_map(|r| Some((r.table.table.oid, r.requested?)))
+                .collect(),
+            snapshots: recorded.into_iter().map(|r| r.table).collect(),
+            recording: false,
         })
+    }
+
+    /// The record of snapshots as it was when this sink became the only writer, and as
+    /// this sink has changed it since.
+    pub fn snapshots(&self) -> &[TableProgress] {
+        &self.snapshots
     }
 
     /// The error to report for a failed call.
@@ -599,10 +629,23 @@ impl KafkaSink {
         }
     }
 
-    /// The partitions of a topic, which is created if it does not exist.
-    async fn ensure(&self, topic: &str) -> Result<i32, Error> {
-        let wanted = self.config.partitions;
-        if create(&self.admin, topic, wanted, self.config.replication, &[]).await? {
+    /// The partitions of a topic, which is created with `wanted` of them and `settings` if
+    /// it does not exist.
+    async fn ensure(
+        &self,
+        topic: &str,
+        wanted: i32,
+        settings: &[(&str, &str)],
+    ) -> Result<i32, Error> {
+        if create(
+            &self.admin,
+            topic,
+            wanted,
+            self.config.replication,
+            settings,
+        )
+        .await?
+        {
             info!(%topic, partitions = wanted, "topic created");
         }
         // A topic that was there is used as it is. One that was just created may not be
@@ -663,7 +706,7 @@ impl KafkaSink {
         let partitions = match self.topics.get(&topic) {
             Some(partitions) => *partitions,
             None => {
-                let partitions = self.ensure(&topic).await?;
+                let partitions = self.ensure(&topic, self.config.partitions, &[]).await?;
                 self.topics.insert(topic.clone(), partitions);
                 partitions
             }
@@ -691,8 +734,11 @@ impl KafkaSink {
             source.events += 1;
         }
         // `position` is where the commit record starts and `floor` where one ended: a
-        // transaction that committed before the floor starts before it.
-        if row.position < self.floor {
+        // transaction that committed before the floor starts before it. The events of a
+        // snapshot are not sent again by anyone, and a table that is asked for again is
+        // read at a position that can be before the floor.
+        let of_snapshot = matches!(row.op, Op::Read | Op::SnapshotBegin | Op::SnapshotEnd);
+        if !of_snapshot && row.position < self.floor {
             trace!(commit = %lsn(row.position), index = row.index, "committed before this sink was opened");
             return Ok(());
         }
@@ -722,8 +768,9 @@ impl KafkaSink {
         let headers = [("lsn", position.as_str()), ("index", index.as_str())];
         let partition = match (row.op, record.key.as_deref()) {
             // Every partition gets one: whichever a consumer reads, the table was emptied
-            // between the changes before and the changes after.
-            (Op::Truncate { .. }, _) => {
+            // between the changes before and the changes after, or what it holds of the
+            // table is to be dropped (`SNAPSHOT_BEGIN`) and is complete (`SNAPSHOT_END`).
+            (Op::Truncate { .. } | Op::SnapshotBegin | Op::SnapshotEnd, _) => {
                 for partition in 0..partitions {
                     self.send(&topic, partition, None, &record.value, &headers)
                         .await?;
@@ -794,6 +841,53 @@ impl KafkaSink {
         Ok(())
     }
 
+    /// Writes the change of the record of snapshots and commits it with the events written
+    /// so far. The position stays.
+    async fn record(&mut self, advance: Advance) -> Result<(), Error> {
+        let mut after = self.snapshots.clone();
+        cdc_core::advance(&mut after, &advance)?;
+        let topic = self.config.snapshots_topic();
+        if !self.recording {
+            self.ensure(&topic, 1, &COMPACT).await?;
+            self.recording = true;
+        }
+        self.begin().await?;
+        let mut requested = self.requested.clone();
+        // The position the sink has when a table is asked for is recorded with it, also
+        // for a table that was asked for before and is not read yet.
+        let asked: Vec<u32> = match &advance {
+            Advance::Requested { tables } => tables.iter().map(|t| t.oid).collect(),
+            _ => vec![],
+        };
+        let changed: Vec<TableProgress> = after
+            .iter()
+            .filter(|t| asked.contains(&t.table.oid) || !self.snapshots.contains(t))
+            .cloned()
+            .collect();
+        for table in &changed {
+            let oid = table.table.oid;
+            if asked.contains(&oid) {
+                requested.insert(oid, self.record.lsn);
+            }
+            let record = Recorded {
+                table: table.clone(),
+                requested: requested.get(&oid).copied(),
+            };
+            self.send(
+                &topic,
+                0,
+                Some(&progress::key(oid)),
+                &record.to_bytes(),
+                &[],
+            )
+            .await?;
+        }
+        self.store(self.record.lsn).await?;
+        self.snapshots = after;
+        self.requested = requested;
+        Ok(())
+    }
+
     async fn roll_back(&mut self) -> Result<(), Error> {
         self.sources.clear();
         self.versions.rolled_back();
@@ -815,18 +909,23 @@ impl Sink for KafkaSink {
         self.roll_back().await
     }
 
+    async fn advance(&mut self, advance: Advance) -> Result<(), Error> {
+        self.record(advance).await
+    }
+
     async fn close(mut self) -> Result<(), Error> {
         self.roll_back().await
     }
 }
 
-/// What `cdc setup sink` does: creates the two topics the sink keeps for itself and
+/// What `cdc setup sink` does: creates the three topics the sink keeps for itself and
 /// records which source it belongs to and where it starts. A sink that is initialised is
 /// left as it is, whatever it says: only the start check decides whether it fits the
 /// source. `true`: it was initialised now.
 ///
-/// Both topics are compacted. The position record always has the same key, so the topic
-/// keeps the newest one; a schema version has a key of its own and is kept for good. With
+/// The topics are compacted. The position record always has the same key, so the topic
+/// keeps the newest one, and so does the record of a table's snapshot; a schema version
+/// has a key of its own and is kept for good. With
 /// the broker's default, records older than a week would be deleted: a pipeline that was
 /// stopped for longer would find its sink not initialised, and events would point to
 /// schema versions that are gone.
@@ -838,10 +937,12 @@ pub async fn initialise(
 ) -> Result<bool, Error> {
     let admin = admin(&config)?;
     let (checkpoint, schemas) = (config.checkpoint_topic(), config.schemas_topic());
-    // The newest segment of a topic is never compacted, so the position topic gets small
-    // ones: it grows by a record with every commit.
-    let small = [("cleanup.policy", "compact"), ("segment.bytes", "16777216")];
-    for (topic, settings) in [(&checkpoint, &small[..]), (&schemas, &small[..1])] {
+    let snapshots = config.snapshots_topic();
+    for (topic, settings) in [
+        (&checkpoint, &COMPACT[..]),
+        (&schemas, &COMPACT[..1]),
+        (&snapshots, &COMPACT[..]),
+    ] {
         if create(&admin, topic, 1, config.replication, settings).await? {
             info!(%topic, "topic created");
         }

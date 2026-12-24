@@ -1,11 +1,14 @@
 //! The PostgreSQL source with the Kafka sink (notes/v0.6-spec.md): the connector of the
 //! pipeline, and what `setup sink` and `inspect` do when the sink is Kafka.
-use crate::connector::{publication, report_kept, say_publication};
+use crate::connector::{asked, may_ask, publication, report_kept, say_publication};
 use anyhow::{anyhow, ensure, Context, Result};
-use cdc_core::{Claim, Connector, Error, Lsn, Probe, SinkState, SourceId, StartState};
+use cdc_core::{
+    Advance, Claim, Connector, Error, Lsn, Opened, Probe, Sink, SinkState, SourceId, StartState,
+    TableId,
+};
 use cdc_json::{JsonEncoder, Options};
 use sink_kafka::{Config, KafkaSink};
-use source_postgres::PgSource;
+use source_postgres::{PgSnapshot, PgSource};
 use std::{env, str::FromStr, sync::Arc};
 use tokio_postgres::Client;
 use tracing::{debug, info};
@@ -77,6 +80,13 @@ pub struct KafkaConnector {
     seen: String,
     /// What the publication publishes and how many tables it has, as the start check saw it.
     publication: Option<(String, i64)>,
+    /// The position the last start check found in the position record.
+    checkpoint: Lsn,
+    /// How a snapshot is read: see `PgConnector`.
+    chunk_blocks: u32,
+    snapshot_workers: u32,
+    snapshot_pause: std::time::Duration,
+    snapshot_lock_pause: std::time::Duration,
 }
 
 impl KafkaConnector {
@@ -96,15 +106,71 @@ impl KafkaConnector {
             claim: Claim::new(owner),
             seen: String::new(),
             publication: None,
+            checkpoint: 0,
+            chunk_blocks: source_postgres::CHUNK_BLOCKS,
+            snapshot_workers: source_postgres::WORKERS,
+            snapshot_pause: std::time::Duration::ZERO,
+            snapshot_lock_pause: std::time::Duration::ZERO,
         })
+    }
+
+    /// Blocks of a table a snapshot reads as one chunk, and the connections that read.
+    pub fn snapshot(mut self, chunk_blocks: u32, workers: u32) -> Self {
+        self.chunk_blocks = chunk_blocks;
+        self.snapshot_workers = workers;
+        self
+    }
+
+    /// For tests: see `PgSnapshot::pause_before_lock` and `pause_between_locks`.
+    pub fn snapshot_pauses(
+        mut self,
+        before_lock: std::time::Duration,
+        between_locks: std::time::Duration,
+    ) -> Self {
+        self.snapshot_pause = before_lock;
+        self.snapshot_lock_pause = between_locks;
+        self
+    }
+
+    /// Opens the sink for this process at the position the start check found. From then
+    /// on nobody else may have it.
+    async fn open_sink(&mut self, start: Lsn) -> Result<KafkaSink, Error> {
+        // Before the sink is opened: the opening may succeed without this process learning
+        // it, and must then not be taken for another pipeline's.
+        self.claim.attempting(&self.seen);
+        say_publication(self.publication.as_ref());
+        let sink = KafkaSink::open(
+            self.config.clone(),
+            Box::new(self.encoder),
+            self.probe.clone(),
+            &self.claim,
+            start,
+        )
+        .await?;
+        // The sink is opened even if what is opened after it fails.
+        self.claim.opened();
+        Ok(sink)
+    }
+
+    /// `cdc snapshot`: as `PgConnector::request`.
+    pub async fn request(&mut self, wanted: Option<&[String]>) -> Result<Vec<TableId>> {
+        let state = self.inspect().await?;
+        may_ask(&state)?;
+        let tables = asked(&self.source_url, wanted).await?;
+        let mut sink = self.open_sink(self.checkpoint).await?;
+        let asked = Advance::Requested {
+            tables: tables.clone(),
+        };
+        sink.advance(asked).await?;
+        sink.close().await?;
+        Ok(tables)
     }
 }
 
 impl Connector for KafkaConnector {
     type Source = PgSource;
     type Sink = KafkaSink;
-    // Not built yet (notes/v0.7-spec.md 9, Step 7).
-    type Snapshot = cdc_core::NoSnapshot;
+    type Snapshot = PgSnapshot;
 
     async fn inspect(&mut self) -> Result<StartState, Error> {
         if self.source.as_ref().is_none_or(Client::is_closed) {
@@ -112,7 +178,16 @@ impl Connector for KafkaConnector {
             debug!("control connection to the source opened");
         }
         // The sink first: what it recorded is then never newer than the WAL end read after it.
-        let found = match sink_kafka::stored(self.config.clone()).await {
+        // Two reads, not one: the opening compares the position again, and takes the
+        // record of snapshots as it is when nobody else can write.
+        let read = async {
+            let (found, recorded) = tokio::join!(
+                sink_kafka::stored(self.config.clone()),
+                sink_kafka::snapshots(self.config.clone())
+            );
+            Ok::<_, Error>((found?, recorded?))
+        };
+        let (found, recorded) = match read.await {
             Ok(found) => found,
             Err(e) => {
                 if e.is_transient() {
@@ -132,7 +207,9 @@ impl Connector for KafkaConnector {
                 // and by that turns the newer pipeline's down.
                 self.claim.check(&record.owner)?;
                 self.seen = record.owner.clone();
-                record.state().map_err(Error::fatal)?
+                self.checkpoint = record.lsn;
+                let snapshots = recorded.into_iter().map(|r| r.table).collect();
+                record.state(snapshots).map_err(Error::fatal)?
             }
         };
         Ok(StartState {
@@ -149,23 +226,24 @@ impl Connector for KafkaConnector {
             return Err(Error::transient(anyhow!("`open` before `inspect`")));
         };
         let server_timeout = source_postgres::wal_sender_timeout(source).await?;
-        // Before the sink is opened: the opening may succeed without this process learning
-        // it, and must then not be taken for another pipeline's.
-        self.claim.attempting(&self.seen);
-        say_publication(self.publication.as_ref());
-        let sink = KafkaSink::open(
-            self.config.clone(),
-            Box::new(self.encoder),
-            self.probe.clone(),
-            &self.claim,
-            start,
-        )
-        .await?;
-        // From here on nobody else may have it. The sink is opened even if the source fails.
-        self.claim.opened();
+        let sink = self.open_sink(start).await?;
         let source =
             PgSource::connect(&self.source_url, start, self.probe.clone(), server_timeout).await?;
         Ok((source, sink))
+    }
+
+    async fn open_snapshot(&mut self) -> Result<Opened<PgSnapshot, KafkaSink>, Error> {
+        let sink = self.open_sink(self.checkpoint).await?;
+        // As the sink holds it now that no other pipeline can commit.
+        let tables = sink.snapshots().to_vec();
+        Ok(Opened {
+            snapshot: PgSnapshot::new(&self.source_url, self.chunk_blocks, self.snapshot_workers)
+                .pause_before_lock(self.snapshot_pause)
+                .pause_between_locks(self.snapshot_lock_pause)
+                .probe(self.probe.clone()),
+            sink,
+            tables,
+        })
     }
 }
 

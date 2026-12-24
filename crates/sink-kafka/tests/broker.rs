@@ -6,11 +6,11 @@
 //! doing anything, so that `cargo test` needs no broker; `make kafka-sink` starts one and
 //! checks that none was skipped. Each test has topics of its own.
 use cdc_core::{
-    Claim, Column, Error, NoProbe, Old, Op, Relation, RowEvent, Sink, SinkState, SourceId, TxInfo,
-    Value,
+    Advance, Claim, Column, Error, NoProbe, Old, Op, Progress, Relation, RowEvent, Sink, SinkState,
+    SourceId, TableId, TxInfo, Value, SNAPSHOT_INDEX,
 };
 use cdc_json::{JsonEncoder, Options};
-use sink_kafka::{initialise, partition_of, stored, tail, Config, KafkaSink, Record};
+use sink_kafka::{initialise, partition_of, snapshots, stored, tail, Config, KafkaSink, Record};
 use std::{sync::Arc, time::Duration};
 
 const START: u64 = 0x100;
@@ -227,7 +227,7 @@ async fn a_commit_makes_events_schema_and_position_readable_together() {
         (0x300, "a", 1)
     );
     assert_eq!(
-        record.state().unwrap(),
+        record.state(vec![]).unwrap(),
         SinkState::Initialised {
             source: source(),
             timeline: 1,
@@ -582,6 +582,147 @@ async fn a_key_has_one_partition_and_truncate_reaches_all() {
     let full = topic(&config, "public.orders").await;
     assert_eq!(full.len(), 3 * 40);
     assert!(full.iter().all(|r| r.partition == 0 && r.key.is_none()));
+}
+
+/// The record of snapshots (notes/v0.7-spec.md 3.7): stored with the events it speaks of
+/// or not at all, read again by the next sink, and the events of a snapshot are written
+/// although they lie before the position.
+#[tokio::test]
+async fn the_record_of_snapshots_is_stored_with_its_events() {
+    let Some(mut config) = config("snapshots") else {
+        return;
+    };
+    config.partitions = 3;
+    let config = set_up(&config).await;
+    let items = items();
+    let id = TableId::of(&items);
+    let state = |sink: &KafkaSink| sink.snapshots()[0].progress.clone();
+    let read = |position: u64, index: u64, op: Op, row: i64| RowEvent {
+        tx: None,
+        ..event(&items, position, index, op, row)
+    };
+    let first = SNAPSHOT_INDEX;
+
+    // The stream first: a sink that is in use, at 0x480.
+    let mut sink = open(&config, "a", None, START).await.unwrap();
+    assert!(sink.snapshots().is_empty());
+    for row in 0..10 {
+        sink.write(event(&items, 0x400, row as u64, Op::Insert, row))
+            .await
+            .unwrap();
+    }
+    sink.commit(0x480).await.unwrap();
+    // The table is asked for: recorded with the position the sink has.
+    let asked = Advance::Requested {
+        tables: vec![id.clone()],
+    };
+    sink.advance(asked).await.unwrap();
+    assert_eq!(state(&sink), Progress::PENDING);
+    let recorded = snapshots(config.clone()).await.unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].requested, Some(0x480));
+    assert_eq!(position(&config).await, 0x480);
+
+    // A snapshot made at 0x300, before the position: its events are written all the same.
+    // The marker and its record are one transaction; what is rolled back leaves neither.
+    let at = 0x300;
+    sink.write(read(at - 1, first, Op::SnapshotBegin, 0))
+        .await
+        .unwrap();
+    sink.discard().await.unwrap();
+    assert_eq!(events(&config, "items").await.len(), 10);
+    let begun = |next_index| Advance::Begun {
+        table: id.clone(),
+        at,
+        next_index,
+    };
+    sink.write(read(at - 1, first, Op::SnapshotBegin, 0))
+        .await
+        .unwrap();
+    sink.advance(begun(first + 1)).await.unwrap();
+    for row in 0..20 {
+        sink.write(read(at - 1, first + 1 + row as u64, Op::Read, row))
+            .await
+            .unwrap();
+    }
+    let chunk = Advance::Chunk {
+        oid: id.oid,
+        chunk: 0,
+        next_index: first + 21,
+    };
+    sink.advance(chunk).await.unwrap();
+    // A change that does not follow from the record is refused, not transiently.
+    let again = Advance::Chunk {
+        oid: id.oid,
+        chunk: 0,
+        next_index: first + 21,
+    };
+    assert!(!sink.advance(again).await.unwrap_err().is_transient());
+    drop(sink);
+
+    // The next sink finds what the first one recorded, and finishes.
+    let mut sink = open(&config, "b", Some(&["b", "a"]), 0x480).await.unwrap();
+    match state(&sink) {
+        Progress::Copying {
+            at: found,
+            chunks,
+            next_index,
+        } => {
+            assert_eq!((found, next_index), (at, first + 21));
+            assert!(chunks.contains(0) && chunks.len() == 1);
+        }
+        other => panic!("{other:?}"),
+    }
+    sink.write(read(at - 1, first + 21, Op::SnapshotEnd, 0))
+        .await
+        .unwrap();
+    let finished = Advance::Finished {
+        oid: id.oid,
+        next_index: first + 22,
+    };
+    sink.advance(finished).await.unwrap();
+    let done = Progress::Done {
+        from: at,
+        next_index: first + 22,
+    };
+    assert_eq!(state(&sink), done);
+    let recorded = snapshots(config.clone()).await.unwrap();
+    assert_eq!(recorded[0].table.progress, done);
+    assert_eq!(recorded[0].requested, Some(0x480));
+    // The position did not move, and the stream goes on from it.
+    assert_eq!(position(&config).await, 0x480);
+    sink.write(event(&items, 0x500, 0, Op::Update, 3))
+        .await
+        .unwrap();
+    sink.commit(0x580).await.unwrap();
+
+    // The markers are in every partition, a row is in the partition of its key, and in
+    // each partition a row's READ is before its later change.
+    let records = topic(&config, "public.items").await;
+    let (mut begins, mut ends) = ([0; 3], [0; 3]);
+    let mut reads = 0;
+    for record in &records {
+        let value = json(record);
+        match value["op"].as_str().unwrap() {
+            "SNAPSHOT_BEGIN" => begins[record.partition as usize] += 1,
+            "SNAPSHOT_END" => ends[record.partition as usize] += 1,
+            "READ" => {
+                reads += 1;
+                let key = record.key.as_deref().unwrap();
+                assert_eq!(record.partition, partition_of(key, 3));
+                assert!(value["source"]["xid"].is_null());
+            }
+            _ => {}
+        }
+    }
+    assert_eq!((begins, ends, reads), ([1; 3], [1; 3], 20));
+    let key = br#"{"id":3}"#;
+    let of_three: Vec<String> = records
+        .iter()
+        .filter(|r| r.key.as_deref() == Some(&key[..]))
+        .map(|r| json(r)["op"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(of_three, ["INSERT", "READ", "UPDATE"]);
 }
 
 /// S5: a sink that was never set up says so, and is not opened.

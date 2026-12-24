@@ -37,7 +37,7 @@ Debezium은 도달하려는 수준의 기준이다. 출력 형식을 지금 맞�
 | 변경 수집 | 논리 복제(`pgoutput`), Publication의 모든 테이블, 복제 식별자 네 가지, TRUNCATE, TOAST의 바뀌지 않은 값 표시 | 진행 중인 트랜잭션의 스트리밍, 2단계 커밋의 준비 단계 |
 | 스키마 변경 | 테이블별 스키마 버전을 기록하고 이벤트가 자기 버전을 가리킨다 | 스키마 레지스트리 연동, Avro 등 다른 형식 |
 | 타입 | 정수, 실수, 불리언은 JSON 값. 그 밖은 PostgreSQL의 텍스트 표현 | 타입별 논리 표현 |
-| 초기 스냅샷 | PostgreSQL Sink에서 처음 시작할 때, 읽기 연결 여럿, 중단 뒤 테이블 단위로 재개, 테이블을 지정한 재스냅샷(`cdc snapshot`) (Phase 7 진행 중) | Kafka Sink (Phase 7). 증분 스냅샷 (v1.0 이후) |
+| 초기 스냅샷 | 두 Sink에서 처음 시작할 때, 읽기 연결 여럿, 중단 뒤 테이블 단위로 재개, 테이블을 지정한 재스냅샷(`cdc snapshot`) (Phase 7 진행 중) | PostgreSQL 15–19에서의 실행과 CI (Phase 7). 증분 스냅샷 (v1.0 이후) |
 | Kafka 전달 | 엔진의 커밋 하나가 Kafka 트랜잭션 하나. 테이블별 토픽, 키는 행의 식별자. `read_committed` 소비자에게 중복이 없다 | 삭제 표식(tombstone), 여러 브로커와 복제에서의 검증, Debezium 호환 형식 (Phase 10) |
 | 전달 보장 | 최소 한 번. 모든 이벤트에 키 `(commit_lsn, event_index)` | exactly-once (v1.0 이후) |
 | 장애 복구 | 저장이 확인된 위치에서 재시작, 일시 오류의 재시도, 시작할 때 원본과 Sink의 짝 검사, Sink마다 파이프라인 하나 | 원본의 장애 조치 뒤 재개, 엔진의 고가용성 (Phase 8에서 조사) |
@@ -70,7 +70,7 @@ v1.0 이후로 둔 것: MySQL 소스, exactly-once 전달, 증분 스냅샷, 파
 
 `CDC_BATCH_ROWS`(기본 1000)는 묶음 상한이다: 지난 커밋 뒤에 받은 행이 이 수에 이르면 받고 있는 소스 트랜잭션의 끝에서 Sink에 커밋한다.
 
-`CDC_SINK_URL=kafka://<호스트:포트>/<접두어>`를 주면 Kafka에 쓴다(v0.6). Kafka 4.4.0 브로커 1대에서 검증했다. `cdc setup sink`가 `<접두어>.checkpoint`와 `<접두어>.schemas` 토픽을 만들고, 이벤트는 테이블마다 `<접두어>.<스키마>.<테이블>` 토픽에 행의 식별자를 키로 하여 쓴다. 토픽을 읽는 쪽은 `isolation.level=read_committed`를 써야 한다. `verifier kafka`는 `VERIFIER_KAFKA_URL`의 Sink를 끝까지 읽어 Kafka에서만 생길 수 있는 문제(파티션 안의 중복과 순서, 키와 파티션, TRUNCATE의 사본, 위치보다 뒤의 이벤트)를 검사하고, `VERIFIER_SINK_URL`의 데이터베이스에 사본을 만들어 나머지 네 검사가 그것을 읽게 한다. 그 데이터베이스에는 다른 것이 없어야 한다. 설계는 [notes/v0.6-spec.md](notes/v0.6-spec.md)에 있다.
+`CDC_SINK_URL=kafka://<호스트:포트>/<접두어>`를 주면 Kafka에 쓴다(v0.6). Kafka 4.4.0 브로커 1대에서 검증했다. `cdc setup sink`가 `<접두어>.checkpoint`, `<접두어>.schemas`, `<접두어>.snapshots`(테이블별 스냅샷의 진행 상태) 토픽을 만들고, 이벤트는 테이블마다 `<접두어>.<스키마>.<테이블>` 토픽에 행의 식별자를 키로 하여 쓴다. 토픽을 읽는 쪽은 `isolation.level=read_committed`를 써야 한다. `verifier kafka`는 `VERIFIER_KAFKA_URL`의 Sink를 끝까지 읽어 Kafka에서만 생길 수 있는 문제(파티션 안의 중복과 순서, 키와 파티션, TRUNCATE와 스냅샷 표식의 사본, 위치보다 뒤의 이벤트)를 검사하고, `VERIFIER_SINK_URL`의 데이터베이스에 사본을 만들어 나머지 네 검사가 그것을 읽게 한다. 그 데이터베이스에는 다른 것이 없어야 한다. 설계는 [notes/v0.6-spec.md](notes/v0.6-spec.md)에 있다.
 
 ### 터미널 1 · 준비와 변경 감시
 
@@ -243,7 +243,7 @@ DB 없이 실행하는 고장 시뮬레이션은 `make sim SEEDS=5000`이다. �
 | 명령 | 내용 |
 |---|---|
 | `make verify` | 임시 컨테이너(포트 55433, 55443)에서 재연결, 역압력, 강제 종료, 슬롯 무효화, 100만 행 트랜잭션, 맞지 않는 Sink의 거부, 실행 하나 제한, 응답 없는 서버, 유휴 10분, 여러 테이블과 식별자와 TRUNCATE, 스키마 변경, 시드 부하를 검사한다. 약 17분 걸린다. `ONLY="4 6 load"`로 일부만, `BIG_ROWS=100000 ROUNDS=6 QUIET_SECS=120`으로 줄여 실행한다 |
-| `make verifier-check` | 이벤트와 스키마 기록을 일부러 손상시켜 `verifier`의 네 검사가 각각 검출하는지 본다 |
+| `make verifier-check` | 이벤트, 스키마 기록, 스냅샷과 그 진행 상태를 일부러 손상시켜 `verifier`의 검사가 각각 검출하는지 본다 |
 | `make snapshot` | 초기 스냅샷(포트 55451, 55452): 슬롯 없이 처음 시작해 기존 행을 읽고 이어서 변경을 받는다. 식별자 네 가지와 타입 전부, `CDC_SNAPSHOT=never`, 스냅샷과 읽기 사이의 DDL, 읽기 연결 사이에서 기다리는 DDL(`wait`), 스냅샷 전과 도중과 뒤의 부하, 원본에 쓰는 것, 처음 시작의 일곱 지점에서 강제 종료한 뒤의 재개(`crash`), `cdc snapshot`으로 테이블을 다시 읽기(`again`: 행을 바꾸는 DDL 뒤, 나중에 발행한 테이블, 도중의 종료, `--all`, 삭제된 테이블, 거부되는 요청). 약 7분 |
 | `make snapshot-faults` | 스냅샷 도중의 고장(포트 55511–55515, Toxiproxy): 읽기 연결 종료, 원본 재시작, Sink 단절, 두 번째 파이프라인, 지연과 연결 초기화, 열린 트랜잭션이 있을 때의 시작. 끝난 테이블은 다시 읽지 않고 읽던 테이블은 새 스냅샷으로 다시 읽는다. 약 7분. CI에 없다 |
 | `make snapshot-bench` | 스냅샷의 측정(포트 55453, 55454): 읽기 연결 1, 2, 4, 8개의 시간(Sink가 있을 때와 없을 때), 청크 크기, 서버의 `COPY` 단독, 붙잡힌 WAL, Sink를 멈춘 동안의 메모리. 약 7분. CI에 없다 |
@@ -251,8 +251,8 @@ DB 없이 실행하는 고장 시뮬레이션은 `make sim SEEDS=5000`이다. �
 | `make bench` | 릴리스 빌드로 지연, 유휴 비용, 적재 처리량을 측정한다. `RTT_MS=20`은 엔진과 각 서버 사이에 왕복 지연을 준다. 결과는 [notes/measurement.md](notes/measurement.md) |
 | `make round-trips` | 왕복 지연을 준 실행과 주지 않은 실행의 지연을 비교해 Sink 트랜잭션이 왕복 2회인지 본다 |
 | `make versions` | PostgreSQL 15–19 각각에서 `verifier-check`, 줄인 `verify`, `faults`를 실행한다. 버전 하나에 약 19분. `PG_VERSION=16 make verify`처럼 한 버전만 줄 수도 있다 |
-| `make kafka-sink` | Kafka Sink를 임시 소스와 브로커(포트 55439, 55449, 55497–55499)에서 확인한다: 브로커에서의 Sink 계약, 느린 브로커에서 트랜잭션 도중에 만든 토픽(`new`), 초기화와 시작 검사, 키와 파티션과 TRUNCATE와 스키마 버전, 네 중단 지점, 묶음 상한, 다른 파이프라인의 인수, 그리고 `verifier`가 Kafka를 읽어 하는 검사(`multi`, 파티션 1개와 3개에서의 `load`, 손상 검출 `damage`). 약 10분 |
-| `make kafka-faults` | Kafka 경로의 고장 주입(포트 55461–55467): 부하가 계속되는 동안 파이프라인 강제 종료, 원본과 브로커의 재시작, 네트워크 단절과 지연, 다른 파이프라인의 인수를 일으키고, 브로커를 멈춘 채 100만 행 트랜잭션을 넣는다. 끝에 `verifier`가 Kafka를 읽어 검사한다. 약 20분 |
+| `make kafka-sink` | Kafka Sink를 임시 소스와 브로커(포트 55439, 55449, 55497–55499)에서 확인한다: 브로커에서의 Sink 계약, 느린 브로커에서 트랜잭션 도중에 만든 토픽(`new`), 초기화와 시작 검사, 키와 파티션과 TRUNCATE와 스키마 버전, 네 중단 지점, 묶음 상한, 다른 파이프라인의 인수, 그리고 `verifier`가 Kafka를 읽어 하는 검사(`multi`, 파티션 1개와 3개에서의 `load`, 손상 검출 `damage`), 초기 스냅샷(`snapshot`: 부하 중에 슬롯 없이 처음 시작, `cdc snapshot`과 도중의 종료, 한 파티션에만 있는 표식). 약 17분 |
+| `make kafka-faults` | Kafka 경로의 고장 주입(포트 55461–55467): 부하가 계속되는 동안 파이프라인 강제 종료, 원본과 브로커의 재시작, 네트워크 단절과 지연, 다른 파이프라인의 인수를 일으키고, 브로커를 멈춘 채 100만 행 트랜잭션을 넣는다. 끝에 `verifier`가 Kafka를 읽어 검사한다. 그 뒤 모든 테이블을 다시 요청하고(`snapshot`), 읽는 도중에 파이프라인을 강제 종료하고 브로커를 재시작한다. 약 25분 |
 | `make kafka-bench` | Kafka 경로의 지연, 유휴 비용, 적재 처리량을 릴리스 빌드로 측정한다(포트 55468, 55469, 55481–55483). `BATCHES="1 1000"`은 묶음 상한별로 잰다. 결과는 [notes/measurement.md](notes/measurement.md) |
 | `make kafka-contract` | (Phase 4의 실험) Sink 계약을 임시 Kafka 브로커에서 확인한다. 약 25분. 결과는 [notes/kafka-contract-report.md](notes/kafka-contract-report.md) |
 
@@ -277,10 +277,10 @@ smoke.sh는 직접 SQL 변경, 롤백, 결과 저장 직후 강제 종료 및 �
 - TRUNCATE는 테이블마다 이벤트 하나로 전달한다.
 - 스키마가 바뀌면 그 테이블의 다음 변경과 함께 새 스키마 버전을 `row_schemas`에 기록하고, 이벤트는 `(relation_oid, schema_version)`으로 자기의 스키마를 가리킨다. DDL 자체는 전달하지 않는다. 기존 행을 바꾸는 DDL(기본값이 있는 컬럼 추가, 컬럼 이름 변경) 뒤에는 이벤트만으로 원본의 상태를 다시 만들 수 없다([notes/v0.5-spec.md](notes/v0.5-spec.md) 3.7).
 - 값: 정수와 실수는 JSON 수, 불리언은 JSON 불리언, SQL NULL은 JSON null, 그 밖의 타입(`numeric`, 시각, `jsonb`, 배열 등)은 PostgreSQL의 텍스트 표현이다. `NaN`, 무한대, `-0`은 텍스트로 싣는다.
-- 초기 스냅샷은 개발 중이다(Phase 7, `notes/v0.7-spec.md`). 지금은 PostgreSQL Sink에서, 슬롯 없이 처음 시작할 때(`cdc setup source --no-slot`), 읽기 연결 여럿(`CDC_SNAPSHOT_WORKERS`, 기본 4)으로 읽는다. 측정한 구성에서는 Sink 쓰기가 병목이어서 연결 수가 전체 시간을 바꾸지 않는다. 스냅샷이 중단되면 끝난 테이블은 건너뛰고, 읽던 테이블은 새 스냅샷으로 처음부터 다시 읽는다(Sink가 끊긴 경우도 같다). 이미 쓰고 있는 Sink에서는 `cdc snapshot <스키마.테이블>…`(전체는 `--all`)로 테이블을 다시 읽게 한다: 실행 중인 파이프라인은 다음 커밋에서 `superseded`로 끝나고(원본의 WAL이 움직이지 않으면 끝나지 않으므로 직접 멈춘다), 다음에 시작한 파이프라인이 그 테이블들만 읽은 뒤 스트림을 잇는다. 기본값이 있는 컬럼 추가나 컬럼 이름 변경처럼 이벤트 없이 행이 바뀐 뒤, 또는 Publication에 나중에 넣은 테이블의 기존 행이 필요할 때 쓴다. 소비자는 `SNAPSHOT_BEGIN`에서 그 테이블에 대해 가진 것을 버려야 한다. `cdc setup`으로 슬롯을 먼저 만들면 전과 같이 슬롯 생성 후 커밋되는 변경부터 읽는다. 진행 중인 트랜잭션의 스트리밍과 2단계 커밋의 준비 단계는 쓰지 않는다(트랜잭션은 커밋된 뒤에 통째로 온다).
+- 초기 스냅샷은 개발 중이다(Phase 7, `notes/v0.7-spec.md`). 지금은 두 Sink에서, 슬롯 없이 처음 시작할 때(`cdc setup source --no-slot`), 읽기 연결 여럿(`CDC_SNAPSHOT_WORKERS`, 기본 4)으로 읽는다. 측정한 구성에서는 Sink 쓰기가 병목이어서 연결 수가 전체 시간을 바꾸지 않는다. 스냅샷이 중단되면 끝난 테이블은 건너뛰고, 읽던 테이블은 새 스냅샷으로 처음부터 다시 읽는다(Sink가 끊긴 경우도 같다). 이미 쓰고 있는 Sink에서는 `cdc snapshot <스키마.테이블>…`(전체는 `--all`)로 테이블을 다시 읽게 한다: 실행 중인 파이프라인은 다음 커밋에서 `superseded`로 끝나고(원본의 WAL이 움직이지 않으면 끝나지 않으므로 직접 멈춘다), 다음에 시작한 파이프라인이 그 테이블들만 읽은 뒤 스트림을 잇는다. 기본값이 있는 컬럼 추가나 컬럼 이름 변경처럼 이벤트 없이 행이 바뀐 뒤, 또는 Publication에 나중에 넣은 테이블의 기존 행이 필요할 때 쓴다. 소비자는 `SNAPSHOT_BEGIN`에서 그 테이블에 대해 가진 것을 버려야 한다. `cdc setup`으로 슬롯을 먼저 만들면 전과 같이 슬롯 생성 후 커밋되는 변경부터 읽는다. 진행 중인 트랜잭션의 스트리밍과 2단계 커밋의 준비 단계는 쓰지 않는다(트랜잭션은 커밋된 뒤에 통째로 온다).
   지원하지 않는 메시지는 오류로 중단하며 해당 트랜잭션을 확인하지 않는다.
 - Sink 트랜잭션 하나는 서버와의 왕복 2회다(묶음이 500행을 넘으면 500행마다 1회 추가).
 - 저장 형식이 Phase 4의 것(형식 1)인 Sink는 그대로 쓸 수 없다. `cdc setup sink`가 알려 주며, Sink를 비우고 슬롯을 다시 만들어야 한다.
 - `cdc`가 오래 멈춰 있으면 슬롯이 WAL을 붙잡는다. 접속은 로컬 실습용이며 TLS를 사용하지 않는다.
-- Kafka Sink: 엔진의 커밋 하나가 Kafka 트랜잭션 하나이며 이벤트, 새 스키마 버전, 위치 레코드를 함께 쓴다. 테이블마다 토픽 하나, 키는 행의 식별자다. 식별자가 `FULL`이나 `NOTHING`인 테이블은 키가 없어 파티션 0만 쓴다. TRUNCATE는 모든 파티션에 하나씩 쓴다. 소비자는 `isolation.level=read_committed`로 읽어야 하며, 그렇게 읽으면 중복이 없다. 원본 트랜잭션 하나는 Kafka 트랜잭션의 제한 시간(기본 15분) 안에 끝나야 한다. 삭제 표식(tombstone)은 쓰지 않는다. 브로커 한 대, 복제 없음, 암호화와 인증 없음에서만 검증했다. 남은 것은 [notes/v0.6-spec.md](notes/v0.6-spec.md) 6장에 있다.
+- Kafka Sink: 엔진의 커밋 하나가 Kafka 트랜잭션 하나이며 이벤트, 새 스키마 버전, 위치 레코드를 함께 쓴다. 테이블마다 토픽 하나, 키는 행의 식별자다. 식별자가 `FULL`이나 `NOTHING`인 테이블은 키가 없어 파티션 0만 쓴다. TRUNCATE는 모든 파티션에 하나씩 쓴다. 스냅샷의 `READ`는 행의 식별자를 키로 하고, 표식 `SNAPSHOT_BEGIN`과 `SNAPSHOT_END`는 TRUNCATE처럼 모든 파티션에 쓴다. 중단된 스냅샷이 쓴 `READ`는 토픽에 남으므로 유효한 것은 마지막 `SNAPSHOT_BEGIN` 뒤의 것이다. 진행 상태는 `<접두어>.snapshots` 토픽에 이벤트와 같은 Kafka 트랜잭션으로 쓴다. 소비자는 `isolation.level=read_committed`로 읽어야 하며, 그렇게 읽으면 중복이 없다. 원본 트랜잭션 하나는 Kafka 트랜잭션의 제한 시간(기본 15분) 안에 끝나야 한다. 삭제 표식(tombstone)은 쓰지 않는다. 브로커 한 대, 복제 없음, 암호화와 인증 없음에서만 검증했다. 남은 것은 [notes/v0.6-spec.md](notes/v0.6-spec.md) 6장에 있다.
 - 상용 수준과의 차이는 [notes/v0.5-spec.md](notes/v0.5-spec.md) 6장과 [notes/v0.4-spec.md](notes/v0.4-spec.md) 6장에 단계별로 적혀 있다.

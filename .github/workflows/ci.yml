@@ -78,7 +78,7 @@ jobs:
   # sink contract, setup, events, crash points, one writer, then the verifier reading Kafka.
   kafka-sink:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain
@@ -98,7 +98,7 @@ jobs:
   # The load generator under injected faults on the Kafka path, then the verifier on Kafka.
   kafka-faults:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain

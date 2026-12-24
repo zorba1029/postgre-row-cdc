@@ -574,12 +574,11 @@ cagain() {
   refused unknown "public.nope is not a table of the publication" public.nope
   refused other-schema "other.orders is not a table of the publication" other.orders
   refused unpublished "public.snap_private is not a table of the publication" public.orders snap_private
-  CDC_SINK_URL=kafka://127.0.0.1:9/lab refused kafka "a Kafka sink does not take snapshots yet" public.orders
   sleep 1
   alive || fail "again: the pipeline ended after requests that were refused"
   [ "$(qs "SELECT generation FROM row_checkpoint")" = "$generation" ] || fail "again: a request that was refused opened the sink"
   [ "$(recorded)" = "$tables $tables 1" ] || fail "again: a request that was refused changed the record: $(recorded)"
-  pass "again: refused, with the pipeline left running: before the first start, no table, an unknown flag, --all with a table, a table that does not exist, one of another schema, one that is not published, a Kafka sink"
+  pass "again: refused, with the pipeline left running: before the first start, no table, an unknown flag, --all with a table, a table that does not exist, one of another schema, one that is not published"
 
   # Condition 11. Two statements change rows without one event: the events no longer give
   # the tables.

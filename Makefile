@@ -45,8 +45,9 @@ live: build up
 verify: build
 	BIG_ROWS=$(BIG_ROWS) ROUNDS=$(ROUNDS) QUIET_SECS=$(QUIET_SECS) sh scripts/verify.sh
 
-# The verifier must report events damaged on purpose, in each of its three comparisons
-# (notes/v0.4-spec.md, condition 7).
+# The verifier must report events damaged on purpose, in each of its comparisons
+# (notes/v0.4-spec.md, condition 7), and snapshots and their record damaged on purpose
+# (notes/v0.7-spec.md, condition 13).
 # Throw-away containers on ports 55438 and 55448.
 verifier-check: build
 	sh scripts/verifier-check.sh
@@ -86,14 +87,18 @@ snapshot-bench:
 # contract on the broker, topics created inside the transaction that writes to them (new),
 # setup and start check, events end to end, crash points, the batch limit, one writer; then the verifier reading Kafka: typed values and TRUNCATE (multi), the
 # seeded workload on topics of 1 and of 3 partitions (load), a sink damaged on purpose (damage).
-# About 10 minutes. ONLY="setup one" runs some.
+# Then the initial snapshot into Kafka (notes/v0.7-spec.md, condition 4): a first start
+# without a slot while the workload runs, and tables asked for again with `cdc snapshot`
+# (snapshot). About 17 minutes. ONLY="setup one" runs some.
 kafka-sink:
 	sh scripts/kafka-sink.sh
 
 # Faults on the Kafka path (notes/v0.6-spec.md 3.10): the load runs while the pipeline is
 # killed, source and broker are restarted, the network is disturbed and a second pipeline
 # takes the sink; then one large transaction with the broker frozen. The verifier reads Kafka
-# afterwards. Ports 55461-55467, about 15 minutes. ONLY="crash two" runs some.
+# afterwards. Then every table is asked for again, and the pipeline is killed and the broker
+# restarted while they are read (snapshot). Ports 55461-55467, about 30 minutes.
+# ONLY="crash two" runs some.
 kafka-faults:
 	sh scripts/kafka-faults.sh
 

@@ -1922,6 +1922,174 @@ ALL PASS: crash one
 
 끝으로 `make sim SEEDS=20000 START=1160000`을 한 번 더: `simulation: seeds 1160000..1180000 run, 0 failed`.
 
+## Step 7: Kafka Sink의 스냅샷, `verifier kafka`, `verifier-check` (2026-12-25)
+
+`make kafka-sink ONLY="contract"` (새 시나리오를 넣은 뒤)
+
+```text
+PASS  contract: 11 scenarios on the broker: commit, what is not committed, a position that moved, one writer, a transaction open for too long, schema versions, partitions and TRUNCATE, a sink that was not set up, a record that is too large, two tables for one topic, the record of snapshots
+ALL PASS: contract
+```
+
+변이(스냅샷 이벤트에도 위치 규칙 `floor`를 적용하는 Sink)에서 `make kafka-sink ONLY="contract"`: **실패**(기대한 결과). 코드는 되돌렸다.
+
+```text
+FAIL  contract: thread 'the_record_of_snapshots_is_stored_with_its_events' (8639941) panicked at crates/sink-kafka/tests/broker.rs:718:5:
+test the_record_of_snapshots_is_stored_with_its_events ... FAILED
+test result: FAILED. 10 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 29.28s
+```
+
+`make kafka-sink ONLY="snapshot"`: 네 번 실패한 뒤 회귀에서 통과했다. 실패는 모두 스크립트의 잘못이다(`dev-log-v0.7.md`의 Step 7 "실수").
+
+1. 첫 실행: 처음 시작의 검사 여덟 줄이 통과한 뒤 스크립트가 끝났다. 새 함수 `ended`가 같은 이름의 기존 함수에 가려졌다.
+
+```text
+scripts/kafka-sink.sh: line 432: taken: unbound variable
+```
+
+2. 둘째 실행: **실패**. 부하의 DDL이 스냅샷을 다섯 번 무효로 만들어 처음 시작이 한 번 다시 시작했고(`restarting in 0.8s error=taking the snapshot: these tables were changed (DDL or TRUNCATE) each of the 5 times a snapshot was made: load_r2_s0, load_r2_s2, load_r2_s4 attempt=1`), 검사가 재시작 0번을 요구했다. `FAIL` 줄은 남기지 않았다(출력을 끝의 40줄로 잘라 읽었다).
+
+3. 셋째 실행: **실패**. 변수 `at`을 `caught_up`이 덮어썼다. 그 앞의 줄은 모두 통과했다.
+
+```text
+PASS  snapshot: run 1 before the slot (1427 transactions), run 2 during the snapshot (266 of 1410 in the stream), run 3 after it (1406); 391092 READ events of 28 tables in 3 partitions, up to 557 chunks a table; the first start began again 1 time(s) for tables that DDL kept changing
+FAIL  snapshot: the record (done, positions, asked for at 0/C480600) is: 28 2 0
+```
+
+4. 넷째 실행: **실패**. 부분의 검사는 모두 통과했고, 재실행 루프가 손상 검사가 남긴 `rc=1`을 읽었다.
+
+```text
+PASS  snapshot: run 1 before the slot (1430 transactions), run 2 during the snapshot (855 of 1409 in the stream), run 3 after it (1396); 236441 READ events of 28 tables in 3 partitions, up to 399 chunks a table; the first start began again 0 time(s) for tables that DDL kept changing
+PASS  snapshot: kafka topics=43 partitions=123 records=731634 events=731344 schemas=136 position=0/C341800 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  snapshot: state tables=40 source_rows=727317 events=731344 rebuilt_rows=727317 missing=0 extra=0 different=0
+PASS  snapshot: snapshot tables=28 done=28 reads=236441 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  snapshot: journal transactions=3317 committed=2839 rolled_back=478 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0 before_snapshot=1984
+PASS  snapshot: journal transactions=1649 committed=1396 rolled_back=253 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  snapshot: events from=0/87F8F78 upto=0/C341800 reference_transactions=1396 reference_events=246681 sink_transactions=1396 sink_events=246681 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  snapshot: schemas tables=40 versions=136 events=731344 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  snapshot: `cdc snapshot public.orders accounts` on a Kafka sink: the running pipeline ended as superseded, the next one ended after the first chunk, the third read both tables again (5 SNAPSHOT_BEGIN, 4 SNAPSHOT_END in all); one row in its partition: INSERT:1 READ:0 UPDATE:9 
+PASS  snapshot: kafka topics=43 partitions=123 records=1512210 events=1511910 schemas=136 position=0/C4803E8 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  snapshot: state tables=40 source_rows=727368 events=1511910 rebuilt_rows=727368 missing=0 extra=0 different=0
+PASS  snapshot: snapshot tables=28 done=28 reads=1016950 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  snapshot: events from=0/C458918 upto=0/C4803E8 reference_transactions=4 reference_events=57 sink_transactions=2 sink_events=52 missing=0 extra=0 different=0 misordered=0 before_snapshot=5
+PASS  snapshot: a SNAPSHOT_END that is in one partition only is reported: snapshot_copies=1, and by `verifier snapshot` on the copy: snapshot tables=28 done=28 reads=1016950 unpaired=1 mismatch=0 stray=1 repeated=0 early=0 gaps=0
+FAIL  snapshot: the source server could not decode the WAL of its slot, 1 times
+```
+
+`make kafka-faults ONLY="snapshot"` (부분만 실행. 부하가 한 번 돈 작은 원본)
+
+```text
+PASS  load: 1 runs, 0 reconnects of its sessions, 0 transactions with unknown outcome; the pipeline restarted 0 times
+PASS  kafka topics=15 partitions=39 records=3504 events=3474 schemas=28 position=0/1BD4EF8 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  state tables=12 source_rows=2634 events=3474 rebuilt_rows=2634 missing=0 extra=0 different=0
+PASS  events from=0/19999D0 upto=0/1BD4EF8 reference_transactions=494 reference_events=3474 sink_transactions=494 sink_events=3474 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  journal transactions=563 committed=494 rolled_back=69 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  schemas tables=12 versions=28 events=3474 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  snapshot: 12 tables asked for again; the pipeline killed and the broker restarted while they were read at 100 kB/s (1 snapshots of a table given up, 0 restarts of the pipeline after the broker's)
+PASS  kafka topics=15 partitions=39 records=206214 events=206134 schemas=28 position=0/2CAFE08 uncommitted=1012 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  snapshot tables=12 done=12 reads=102635 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  state tables=12 source_rows=102635 events=206134 rebuilt_rows=102635 missing=0 extra=0 different=0
+ALL PASS: snapshot
+```
+
+`make verifier-check`: 첫 실행 **실패**(`SNAPSHOT_END`를 지운 손상에서 `gaps`도 기대했다. 지운 표식이 그 위치의 마지막 번호여서 빈 번호가 없다)
+
+```text
+FAIL  a marker removed: gaps=0
+snapshot tables=4 done=4 reads=90 unpaired=0 mismatch=1 stray=0 repeated=0 early=0 gaps=0
+mismatch table=public.accounts state=done, and a SNAPSHOT_BEGIN without an end follows
+```
+
+### 회귀
+
+`make check && make sim SEEDS=20000 && make verifier-check && make snapshot && make kafka-sink && make kafka-faults` (01:59–03:07, 모두 종료 코드 0)
+
+`make sim SEEDS=20000`
+
+```text
+simulation: seeds 1..20001 run, 0 failed
+```
+
+`make verifier-check` (스냅샷의 부분. 앞의 줄은 전과 같다)
+
+```text
+PASS  undamaged snapshots: snapshot tables=4 done=4 reads=90 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  undamaged state after a snapshot: state tables=4 source_rows=89 events=101 rebuilt_rows=89 missing=0 extra=0 different=0
+PASS  a row that the snapshot does not have is reported: a number is missing among its events (gaps), and the row in the state (missing=1)
+PASS  a row that the snapshot delivered twice is reported as repeated
+PASS  a snapshot without its SNAPSHOT_END is reported: the record says done and the events do not (mismatch)
+PASS  a snapshot without its SNAPSHOT_BEGIN is reported as unpaired
+PASS  a change of a table that committed before its snapshot is reported as early
+PASS  a READ that names a source transaction is reported as stray
+PASS  a READ that is not between the markers of its table is reported as stray
+PASS  a record that says a table is still being read, when its snapshot has an end, is reported as mismatch
+PASS  a record with another position than the snapshot's events is reported as mismatch
+ALL PASS
+```
+
+`make snapshot`
+
+```text
+NOTE  load: the source server could not decode the WAL of its slot (attempt 1): was terminated by signal 7: Bus error; the part is run again
+ALL PASS: rows never ddl wait load i7 crash again
+```
+
+`make kafka-sink` (`contract`와 `snapshot`의 줄. 28분 34초)
+
+```text
+PASS  contract: 11 scenarios on the broker: commit, what is not committed, a position that moved, one writer, a transaction open for too long, schema versions, partitions and TRUNCATE, a sink that was not set up, a record that is too large, two tables for one topic, the record of snapshots
+PASS  snapshot: run 1 before the slot (1418 transactions), run 2 during the snapshot (859 of 1413 in the stream), run 3 after it (1403); 236301 READ events of 28 tables in 3 partitions, up to 398 chunks a table; the first start began again 0 time(s) for tables that DDL kept changing
+PASS  snapshot: kafka topics=43 partitions=123 records=742099 events=741811 schemas=136 position=0/C3E3748 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  snapshot: state tables=40 source_rows=737763 events=741811 rebuilt_rows=737763 missing=0 extra=0 different=0
+PASS  snapshot: snapshot tables=28 done=28 reads=236301 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  snapshot: journal transactions=3317 committed=2831 rolled_back=486 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0 before_snapshot=1972
+PASS  snapshot: journal transactions=1649 committed=1403 rolled_back=246 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  snapshot: events from=0/8865988 upto=0/C3E3748 reference_transactions=1403 reference_events=257118 sink_transactions=1403 sink_events=257118 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  snapshot: schemas tables=40 versions=136 events=741811 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  snapshot: `cdc snapshot public.orders accounts` on a Kafka sink: the running pipeline ended as superseded, the next one ended after the first chunk, the third read both tables again (5 SNAPSHOT_BEGIN, 4 SNAPSHOT_END in all); one row in its partition: INSERT:1 READ:0 UPDATE:9 
+PASS  snapshot: kafka topics=43 partitions=123 records=1533117 events=1532819 schemas=136 position=0/C508E28 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  snapshot: state tables=40 source_rows=737814 events=1532819 rebuilt_rows=737814 missing=0 extra=0 different=0
+PASS  snapshot: snapshot tables=28 done=28 reads=1027252 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  snapshot: events from=0/C4E1710 upto=0/C508E28 reference_transactions=4 reference_events=57 sink_transactions=2 sink_events=52 missing=0 extra=0 different=0 misordered=0 before_snapshot=5
+PASS  snapshot: a SNAPSHOT_END that is in one partition only is reported: snapshot_copies=1, and by `verifier snapshot` on the copy: snapshot tables=28 done=28 reads=1027252 unpaired=1 mismatch=0 stray=1 repeated=0 early=0 gaps=0
+ALL PASS: contract new setup events crash batch one multi load damage snapshot
+```
+
+`make kafka-faults` (끝의 검사와 `snapshot`의 줄. 32분 9초)
+
+```text
+PASS  load: 29 runs, 4 reconnects of its sessions, 0 transactions with unknown outcome; the pipeline restarted 18 times
+PASS  snapshot: 236 tables asked for again; the pipeline killed and the broker restarted while they were read at 100 kB/s (1 snapshots of a table given up, 0 restarts of the pipeline after the broker's)
+PASS  kafka topics=239 partitions=711 records=2421194 events=2419190 schemas=817 position=0/11E25468 uncommitted=865 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  snapshot tables=236 done=236 reads=1198039 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  state tables=236 source_rows=1198039 events=2419190 rebuilt_rows=1198039 missing=0 extra=0 different=0
+ALL PASS: crash servers down net two big snapshot
+```
+
+### 회귀 뒤: `snapshot` 부분의 부하를 줄였다
+
+CI의 `kafka-sink` 작업은 제한이 45분이었고 전에 18분이 걸렸다. 위의 부하(세션 6개, 트랜잭션 300개, 큰 테이블 2만 행)로는 이 부분이 로컬에서 약 15분이다. 부하를 `make snapshot`의 `load`와 같게(세션 4개, 200개, 5,000행) 줄이고 두 Kafka 작업의 제한을 60분으로 올렸다.
+
+`make kafka-sink ONLY="snapshot"` (03:09–03:16)
+
+```text
+PASS  snapshot: run 1 before the slot (641 transactions), run 2 during the snapshot (360 of 636 in the stream), run 3 after it (640); 32519 READ events of 20 tables in 3 partitions, up to 50 chunks a table; the first start began again 0 time(s) for tables that DDL kept changing
+PASS  snapshot: kafka topics=31 partitions=87 records=68300 events=68142 schemas=63 position=0/2EADFE0 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  snapshot: state tables=28 source_rows=66389 events=68142 rebuilt_rows=66389 missing=0 extra=0 different=0
+PASS  snapshot: snapshot tables=20 done=20 reads=32519 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  snapshot: journal transactions=1484 committed=1277 rolled_back=207 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0 before_snapshot=917
+PASS  snapshot: journal transactions=740 committed=640 rolled_back=100 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  snapshot: events from=0/28B2310 upto=0/2EADFE0 reference_transactions=640 reference_events=19733 sink_transactions=640 sink_events=19733 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  snapshot: schemas tables=28 versions=63 events=68142 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  snapshot: `cdc snapshot public.orders accounts` on a Kafka sink: the running pipeline ended as superseded, the next one ended after the first chunk, the third read both tables again (5 SNAPSHOT_BEGIN, 4 SNAPSHOT_END in all); one row in its partition: INSERT:1 READ:0 UPDATE:9 
+PASS  snapshot: kafka topics=31 partitions=87 records=145981 events=145813 schemas=63 position=0/2EC9560 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  snapshot: state tables=28 source_rows=66440 events=145813 rebuilt_rows=66440 missing=0 extra=0 different=0
+PASS  snapshot: snapshot tables=20 done=20 reads=110133 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  snapshot: events from=0/2EC3DD0 upto=0/2EC9560 reference_transactions=4 reference_events=57 sink_transactions=2 sink_events=52 missing=0 extra=0 different=0 misordered=0 before_snapshot=5
+PASS  snapshot: a SNAPSHOT_END that is in one partition only is reported: snapshot_copies=1, and by `verifier snapshot` on the copy: snapshot tables=20 done=20 reads=110133 unpaired=1 mismatch=0 stray=1 repeated=0 early=0 gaps=0
+ALL PASS: snapshot
+```
+
 ## CI
 
 | 커밋 | 내용 | 실행 | 결과 |
@@ -1935,3 +2103,4 @@ ALL PASS: crash one
 | `011e21c` | Step 4 | 51590233090 | 여섯 작업 통과 |
 | `8dcb89f` | Step 5 | 51599609621 | 여섯 작업 통과 |
 | `4c6a5d1` | Step 6 | 51613189494 | **실패**: `sim`(20,000개 시드 중 3개: 1163813 요청과 스냅샷 사이의 이벤트 5건이 Sink에 있다, 1175831과 1179333 `made no progress`). `check`, `verify`, `faults`, `kafka-sink`, `kafka-faults`는 통과 |
+| `37ba1fe` | Step 6 뒤: 시작 검사와 열기 사이의 요청 | 51620696700 | 여섯 작업 통과 |
