@@ -1023,6 +1023,35 @@ make kafka-faults BIG_ROWS=100000   PASS 17줄, FAIL 0줄   ALL PASS: crash serv
 2026-12-26 04:13:11 END passed=2 seconds=1126
 ```
 
+## Step 6: 6시간 실행, 첫 시도 (멈춤)
+
+`BIN=target/soak-bin HOURS=6 sh scripts/soak.sh`(커밋 `8cc4540`의 바이너리). 둘째 주기의 대조 도중에 멈췄다: 실패가 아니라 `verifier state`의 이벤트 복사가 9분(이벤트 89만 건, 스키마 버전 3,118개), 그 뒤 약 15분(이벤트 144만 건)으로 늘어나서다. 기록(`target/soak/results`)은 다음과 같고, 둘째 주기는 `CYCLE` 줄 없이 끝났다(세지 않는다).
+
+```text
+2026-12-26 04:57:50 START hours=6 epoch=6 hard=2 gap=60 load_tx=4000 passed=0 seconds=0
+2026-12-26 05:15:28 RESOURCE cycle=1 epoch=1 kind=hard a_rss_mb=25 a_fds=17 a_age_s=952 b_rss_mb=27 b_fds=39 b_age_s=947 slot_a_mb=0 slot_b_mb=0 source_mb=280 sink_mb=467 brokers_mb=507 events_a=236441 topics=31 a_restarts=9 b_restarts=5 a_rows=218810 b_rows=217636
+2026-12-26 05:22:44 CYCLE cycle=1 epoch=1 kind=hard seconds=1494 runs=2 online=4 unmade=0 events=a state_a=191076/236441 state_b=191076/236441 kafka_records=428020 duplicated=0 position_back=0 journal_committed=25218 journal_unknown=0 PASS
+2026-12-26 05:56:32 RESOURCE cycle=2 epoch=1 kind=hard a_rss_mb=18 a_fds=17 a_age_s=1965 b_rss_mb=19 b_fds=39 b_age_s=1959 slot_a_mb=0 slot_b_mb=0 source_mb=597 sink_mb=1628 brokers_mb=1776 events_a=888483 topics=63 a_restarts=8 b_restarts=6 a_rows=448066 b_rows=447445
+```
+
+둘째 주기에서 대조가 끝난 시각(로그 파일의 시각): 부하 끝 05:56:29, `a.state` 06:05:50, `b.kafka` 06:08:10, `b.state` 06:17:20, `b.events` 06:17:44. `a.state`의 9분 가운데 복사가 05:56:29–06:05:41이고 테이블을 다시 만들고 비교한 것은 9초다.
+
+그 Sink에서 본 질의의 계획과 시간(이벤트 1,444,599건, 버전 3,118개, 테이블 60개):
+
+```text
+고치기 전 (EXPLAIN): SubPlan 4(없어진 열의 계산, 버전 전체의 CTE Scan)가 결과 행마다 실행된다
+  Hash Join  (cost=4845.28..7870484.88 rows=94421 width=177)
+고친 뒤 (EXPLAIN (ANALYZE, TIMING OFF), gone AS MATERIALIZED):
+  CTE gone -> CTE Scan on versions a (actual rows=3118 loops=1)
+  Execution Time: 6274.801 ms
+```
+
+고친 뒤 `cargo test -p verifier`와 `make verifier-check`:
+
+```text
+make verifier-check   PASS 62줄, FAIL 0줄   ALL PASS (47초)
+```
+
 ## CI
 
 | 커밋 | 실행 | 결과 |
@@ -1030,3 +1059,4 @@ make kafka-faults BIG_ROWS=100000   PASS 17줄, FAIL 0줄   ALL PASS: crash serv
 | `21c5670` (Step 2) | 51799468691 | 여덟 작업 통과 |
 | `21c5670` (Step 2) | 51799447855 | `ops` 실패(`failed to bind host port 127.0.0.1:55534/tcp: address already in use`), 나머지 일곱 통과 |
 | `ff88a78` (Step 3) | 51807779337, 51807784215 | 여덟 작업 통과(두 실행 모두) |
+| `8cc4540` (Step 4, 5) | 51839932754, 51839928291 | 아홉 작업 통과(두 실행 모두. `kafka-cluster`가 처음 돌았다) |
