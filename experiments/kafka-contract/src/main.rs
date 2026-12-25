@@ -192,6 +192,7 @@ async fn inspect(config: Arc<Config>) -> Result<i32> {
             source,
             timeline,
             checkpoint,
+            ..
         } => println!(
             "sink state=initialised source={source} timeline={timeline} checkpoint={} generation={} records={}",
             lsn(checkpoint),

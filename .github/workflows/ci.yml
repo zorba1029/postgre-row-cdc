@@ -48,12 +48,12 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
-      - name: The verifier finds damaged events
+      - name: The verifier finds damaged events, schema versions and snapshots
         run: make verifier-check
       - name: Verify
         run: make verify BIG_ROWS=100000 ROUNDS=6 QUIET_SECS=120
 
-  # The load generator under injected faults, then the verifier's three comparisons.
+  # The load generator under injected faults, then the verifier's four checks.
   faults:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -74,11 +74,33 @@ jobs:
           path: target/faults-logs
           retention-days: 7
 
+  # The initial snapshot (notes/v0.7-spec.md): a first start without a slot, with the load
+  # before, during and after it, the first start ended at seven points, tables asked for again.
+  snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: The initial snapshot
+        run: make snapshot
+      - name: Keep the logs of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: snapshot-logs
+          path: target/snapshot-logs
+          retention-days: 7
+
   # The Kafka sink against a real broker (Apache Kafka 4.4.0) and a real PostgreSQL 17: the
-  # sink contract, setup, events, crash points, one writer, then the verifier reading Kafka.
+  # sink contract, setup, events, crash points, one writer, then the verifier reading Kafka,
+  # then the initial snapshot into Kafka.
   kafka-sink:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain
@@ -95,10 +117,11 @@ jobs:
           path: target/kafka-sink-logs
           retention-days: 7
 
-  # The load generator under injected faults on the Kafka path, then the verifier on Kafka.
+  # The load generator under injected faults on the Kafka path, then the verifier on Kafka,
+  # then every table asked for again with the pipeline killed and the broker restarted.
   kafka-faults:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain

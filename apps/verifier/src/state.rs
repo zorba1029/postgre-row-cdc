@@ -1,6 +1,6 @@
 //! Final-state comparison: every published table rebuilt from the stored events must equal
-//! the source table. Assumes that writes have stopped, that the pipeline has caught up, and
-//! that every row of the source tables was created after the replication slot.
+//! the source table. Assumes that writes have stopped and that the pipeline has caught up.
+//! A row that is older than the replication slot must be in a snapshot of its table.
 //!
 //! PostgreSQL does the work. The source rows and the events are copied into the work
 //! database, the events are turned back into rows of the source's column types there, and
@@ -16,6 +16,10 @@
 //!   FULL), they are what the row had before: the event that touched the row before, under
 //!   the key it had then, and so on back to an event that has them.
 //! - A TRUNCATE ends everything before it.
+//! - So does the beginning of a snapshot (`SNAPSHOT_BEGIN`): the rows read after it
+//!   (`READ`) are the table as it was then, and count as rows that were inserted. Only the
+//!   last snapshot of a table is used; one that was given up and begun again left rows
+//!   that are read again (notes/v0.7-spec.md 3.9).
 //! - A table without a key is a multiset of the rows that were inserted.
 use anyhow::{bail, ensure, Context, Result};
 use postgres::Client;
@@ -88,7 +92,8 @@ fn tables(source: &mut Client) -> Result<Vec<Table>> {
                  FROM pg_attribute a
                  JOIN pg_class c ON c.oid = a.attrelid
                  JOIN pg_type t ON t.oid = a.atttypid
-                 WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped
+                 -- A generated column is not published, unless the publication asks for it.
+                 WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = ''
                  ORDER BY a.attnum",
                 &[&oid],
             )?
@@ -122,17 +127,19 @@ const SCHEMA: &str = "
 DROP SCHEMA IF EXISTS verifier_work CASCADE;
 CREATE SCHEMA verifier_work;
 CREATE UNLOGGED TABLE verifier_work.events (
-  tbl text NOT NULL, commit_lsn pg_lsn NOT NULL, event_index integer NOT NULL, op text NOT NULL,
+  tbl text NOT NULL, commit_lsn pg_lsn NOT NULL, event_index bigint NOT NULL, op text NOT NULL,
   key jsonb, before jsonb, after jsonb, partial boolean NOT NULL);
 CREATE UNLOGGED TABLE verifier_work.differences (
   tbl text NOT NULL, kind text NOT NULL, source_row text, rebuilt_row text);";
 
-/// A TRUNCATE ends everything of its table before it.
+/// A TRUNCATE ends everything of its table before it, and so does the beginning of a
+/// snapshot. The events of a snapshot have the position before the one it was made at, so
+/// they come before the changes that were not in it.
 const CUT: &str = "
 CREATE INDEX ON verifier_work.events (tbl);
 DELETE FROM verifier_work.events e
 USING (SELECT DISTINCT ON (tbl) tbl, commit_lsn, event_index FROM verifier_work.events
-       WHERE op = 'TRUNCATE' ORDER BY tbl, commit_lsn DESC, event_index DESC) t
+       WHERE op IN ('TRUNCATE', 'SNAPSHOT_BEGIN') ORDER BY tbl, commit_lsn DESC, event_index DESC) t
 WHERE e.tbl = t.tbl AND (e.commit_lsn, e.event_index) <= (t.commit_lsn, t.event_index);
 ANALYZE verifier_work.events;";
 
@@ -204,7 +211,7 @@ fn touches_sql(table: &Table) -> String {
          UNION ALL
          SELECT {new}, commit_lsn, event_index, 1, after, partial,
                 CASE WHEN op = 'UPDATE' THEN {old} END
-         FROM verifier_work.events WHERE tbl = {name} AND op IN ('INSERT', 'UPDATE');
+         FROM verifier_work.events WHERE tbl = {name} AND op IN ('INSERT', 'UPDATE', 'READ');
          CREATE INDEX ON verifier_work.touch (key, commit_lsn, event_index, part);
          ANALYZE verifier_work.touch;
          -- row: what is known of the row so far. look_key, commit_lsn, event_index: the
@@ -248,6 +255,7 @@ fn step_sql(table: &Table) -> String {
     )
 }
 
+// The rows are named so that no column of a table is taken for them (`r`, `s`).
 fn compare_sql(table: &Table) -> String {
     let (n, name) = (table.n, literal(&table.name));
     if !table.has_key() {
@@ -257,25 +265,26 @@ fn compare_sql(table: &Table) -> String {
              SELECT {name}, CASE WHEN coalesce(r.n, 0) < coalesce(s.n, 0) THEN 'missing' ELSE 'extra' END,
                     CASE WHEN s.n IS NOT NULL THEN s.n || ' x ' || row END,
                     CASE WHEN r.n IS NOT NULL THEN r.n || ' x ' || row END
-             FROM (SELECT s::text AS row, count(*) AS n FROM verifier_work.source_{n} s GROUP BY 1) s
-             FULL JOIN (SELECT r::text AS row, count(*) AS n FROM verifier_work.rebuilt_{n} r GROUP BY 1) r
+             FROM (SELECT (in_source.*)::text AS row, count(*) AS n FROM verifier_work.source_{n} in_source GROUP BY 1) s
+             FULL JOIN (SELECT (in_events.*)::text AS row, count(*) AS n FROM verifier_work.rebuilt_{n} in_events GROUP BY 1) r
              USING (row)
              WHERE s.n IS DISTINCT FROM r.n"
         );
     }
     let join: Vec<String> = table
         .keys()
-        .map(|c| format!("s.{0} = r.{0}", c.name))
+        .map(|c| format!("in_source.{0} = in_events.{0}", c.name))
         .collect();
     let first = &table.keys().next().expect("has a key").name;
     format!(
         "INSERT INTO verifier_work.differences
-         SELECT {name}, CASE WHEN r.{first} IS NULL THEN 'missing'
-                             WHEN s.{first} IS NULL THEN 'extra' ELSE 'different' END,
-                CASE WHEN s.{first} IS NULL THEN NULL ELSE s::text END,
-                CASE WHEN r.{first} IS NULL THEN NULL ELSE r::text END
-         FROM verifier_work.source_{n} s FULL JOIN verifier_work.rebuilt_{n} r ON {}
-         WHERE s.{first} IS NULL OR r.{first} IS NULL OR s::text IS DISTINCT FROM r::text",
+         SELECT {name}, CASE WHEN in_events.{first} IS NULL THEN 'missing'
+                             WHEN in_source.{first} IS NULL THEN 'extra' ELSE 'different' END,
+                CASE WHEN in_source.{first} IS NULL THEN NULL ELSE (in_source.*)::text END,
+                CASE WHEN in_events.{first} IS NULL THEN NULL ELSE (in_events.*)::text END
+         FROM verifier_work.source_{n} in_source FULL JOIN verifier_work.rebuilt_{n} in_events ON {}
+         WHERE in_source.{first} IS NULL OR in_events.{first} IS NULL
+            OR (in_source.*)::text IS DISTINCT FROM (in_events.*)::text",
         join.join(" AND ")
     )
 }
@@ -311,7 +320,7 @@ fn rebuild(work: &mut Client, table: &Table) -> Result<i64> {
         }
         work.batch_execute(&format!(
             "INSERT INTO verifier_work.rebuilt_{n}
-             SELECT {} FROM verifier_work.events WHERE tbl = {name} AND op = 'INSERT'",
+             SELECT {} FROM verifier_work.events WHERE tbl = {name} AND op IN ('INSERT', 'READ')",
             typed(table, "after")
         ))?;
     }
@@ -530,7 +539,7 @@ mod tests {
             "SELECT jsonb_build_array(coalesce(key, before)->'tenant', coalesce(key, before)->'order id') AS key"
         ));
         assert!(compare_sql(&table('d'))
-            .contains("ON s.tenant = r.tenant AND s.\"order id\" = r.\"order id\""));
+            .contains("ON in_source.tenant = in_events.tenant AND in_source.\"order id\" = in_events.\"order id\""));
         assert!(tables_sql(&table('d'))
             .contains("source_3 (tenant integer, \"order id\" bigint, it's text)"));
     }

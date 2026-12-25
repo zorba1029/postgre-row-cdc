@@ -8,6 +8,7 @@
 use crate::{
     config::Config,
     position::Position,
+    progress::Recorded,
     sink::{failed, failed_for_listed},
 };
 use cdc_core::{Error, SLOT};
@@ -61,10 +62,18 @@ fn ends(consumer: &BaseConsumer<Reading>, topic: &str) -> Result<Option<Vec<(i64
     let metadata = consumer
         .fetch_metadata(Some(topic), STEP)
         .map_err(|e| failed("asking for a topic", e))?;
-    let partitions = metadata
-        .topics()
-        .iter()
-        .find(|t| t.name() == topic && t.error().is_none())
+    let listed = metadata.topics().iter().find(|t| t.name() == topic);
+    // A topic the broker could not answer for is not a topic that is missing: the record of
+    // snapshots would be taken for empty, and the tables it names streamed past.
+    if let Some(code) = listed.and_then(|t| t.error()).map(Code::from) {
+        if !matches!(code, Code::UnknownTopicOrPartition | Code::UnknownTopic) {
+            return Err(Error::transient(format!(
+                "asking for a topic: {topic}: {code}"
+            )));
+        }
+    }
+    let partitions = listed
+        .filter(|t| t.error().is_none())
         .map_or(0, |t| t.partitions().len());
     if partitions == 0 {
         return Ok(None);
@@ -215,6 +224,47 @@ pub(crate) async fn schema_records(config: Arc<Config>) -> Result<Vec<Vec<u8>>, 
     spawn_blocking(reading)
         .await
         .map_err(|e| Error::transient(format!("reading the schema versions: {e}")))?
+}
+
+/// The record of snapshots, by table. A sink that was set up before there were snapshots
+/// has no such topic and no snapshot.
+pub async fn snapshots(config: Arc<Config>) -> Result<Vec<Recorded>, Error> {
+    let reading = move || {
+        let topic = config.snapshots_topic();
+        let consumer = consumer(&config)?;
+        let Some(ends) = ends(&consumer, &topic)? else {
+            return Ok(vec![]);
+        };
+        let ranges: Vec<_> = (0i32..)
+            .zip(&ends)
+            .map(|(p, (low, end))| (p, *low, *end))
+            .collect();
+        // The newest record of each table holds.
+        let mut newest: std::collections::BTreeMap<u32, Recorded> = Default::default();
+        read(
+            consumer,
+            &topic,
+            &ranges,
+            Instant::now() + READ_LIMIT,
+            |message| {
+                let Some(value) = message.payload() else {
+                    return Ok(());
+                };
+                let record = Recorded::from_bytes(value).map_err(|e| {
+                    Error::fatal(format!(
+                        "a record of {topic} cannot be read (offset {}): {e:#}",
+                        message.offset()
+                    ))
+                })?;
+                newest.insert(record.table.table.oid, record);
+                Ok(())
+            },
+        )?;
+        Ok(newest.into_values().collect())
+    };
+    spawn_blocking(reading)
+        .await
+        .map_err(|e| Error::transient(format!("reading the record of snapshots: {e}")))?
 }
 
 /// One committed record of one of the sink's topics.

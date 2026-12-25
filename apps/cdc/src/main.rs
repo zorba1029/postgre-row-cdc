@@ -4,13 +4,17 @@ mod tap;
 
 use anyhow::{bail, ensure, Context, Result};
 use cdc_core::{NoProbe, Point, Probe, SLOT};
-use cdc_engine::{supervisor, Settings};
+use cdc_engine::{supervisor, Settings, SnapshotMode};
 use cdc_telemetry as logging;
 use postgres::{config::Host, Client, NoTls};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicU32, Ordering},
+    Arc,
+};
 use std::{
     env,
     process::ExitCode,
+    str::FromStr,
     time::{SystemTime, UNIX_EPOCH},
 };
 use tracing::{error, info, warn};
@@ -18,10 +22,19 @@ use tracing::{error, info, warn};
 const USAGE: &str = "cdc setup             both of the following
 cdc setup source      create the table, publication, slot and the two roles on the source
 cdc setup sink        create the tables on the sink and initialise it for the source
+cdc setup [source] --no-slot
+                      without the slot: the pipeline creates it at its first start and
+                      delivers the rows that are in the tables then (a snapshot) before
+                      the changes
+cdc snapshot SCHEMA.TABLE...
+                      ask for a new snapshot of these tables of the publication, in a sink
+                      that is in use. The pipeline that is running ends (superseded); the
+                      next one that is started reads the tables, then goes on with the stream
+cdc snapshot --all    the same for every table of the publication
 cdc inspect           print the events stored in the sink
 cdc inspect --last N  a Kafka sink: the newest N records of each partition (default 20; 0: all)
 cdc tap [--once]      print the replication stream, store nothing
-cdc [--once] [--crash-at before-sink|mid-sink|after-sink|after-feedback]
+cdc [--once] [--crash-at before-sink|mid-sink|after-sink|after-feedback|after-slot[:N]]
 
   CDC_SOURCE_URL        the database changes are read from, as a role that may replicate
                         and nothing else (`setup source` creates cdc_replicator)
@@ -30,6 +43,17 @@ cdc [--once] [--crash-at before-sink|mid-sink|after-sink|after-feedback]
   CDC_BATCH_ROWS        rows after which the pipeline commits at the end of the source
                         transaction it is in (default 1000); it also commits when nothing
                         is waiting, so this matters only while the source is faster
+  CDC_SNAPSHOT          initial (default): a first start without a slot delivers the rows the
+                        tables have; never: it creates the slot and delivers changes only
+  CDC_SNAPSHOT_CHUNK_BLOCKS
+                        blocks of a table a snapshot reads and stores at a time (default 512)
+  CDC_SNAPSHOT_WORKERS  connections to the source that read a snapshot (default 4)
+  CDC_SNAPSHOT_START_SECS  how long creating the slot or a snapshot may wait for the
+                        transactions that are open (default 300); then it is tried again
+  CDC_SNAPSHOT_TEST_PAUSE_MS
+                        for tests: wait this long between making a snapshot and locking the tables
+  CDC_SNAPSHOT_TEST_LOCK_PAUSE_MS
+                        for tests: wait this long between the locks of the first reader and the next
   CDC_KAFKA_PARTITIONS, CDC_KAFKA_REPLICATION
                         a Kafka sink: of the topics it creates for tables (default 1, 1)
   CDC_KAFKA_TXN_TIMEOUT_MS
@@ -107,14 +131,63 @@ async fn stop_requested() {
 }
 
 /// `--crash-at`: ends the process with code 86 at one point, to test replay.
-struct CrashProbe(Point);
+struct CrashProbe {
+    point: Point,
+    /// How many times the point is still passed before the process ends there.
+    left: AtomicU32,
+}
+
+impl CrashProbe {
+    fn new(at: CrashAt) -> Self {
+        Self {
+            point: at.point,
+            left: AtomicU32::new(at.nth - 1),
+        }
+    }
+
+    /// True when the process is to end at this point now.
+    fn due(&self, point: Point) -> bool {
+        if point != self.point {
+            return false;
+        }
+        // The count only goes down, so what was read may be stale by one at most when two
+        // threads pass the point at once; they do not: a sink is used by one task.
+        let left = self.left.load(Ordering::SeqCst);
+        if left == 0 {
+            return true;
+        }
+        self.left.store(left - 1, Ordering::SeqCst);
+        false
+    }
+}
 
 impl Probe for CrashProbe {
     fn reached(&self, point: Point) {
-        if point == self.0 {
+        if self.due(point) {
             tracing::warn!(?point, "crash injected; exiting with code 86");
             std::process::exit(86)
         }
+    }
+}
+
+/// `--crash-at POINT[:N]`: the point, and which time it is reached (from 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CrashAt {
+    point: Point,
+    nth: u32,
+}
+
+impl FromStr for CrashAt {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let (point, nth) = match s.split_once(':') {
+            Some((point, nth)) => (point, nth.parse::<u32>().ok().filter(|n| *n > 0)),
+            None => (s, Some(1)),
+        };
+        let point: Point = point.parse()?;
+        let nth = nth.ok_or("a point and, after a colon, which time it is reached (1 or more)")?;
+        Ok(Self { point, nth })
     }
 }
 
@@ -125,28 +198,66 @@ fn settings() -> Result<Settings> {
         ensure!(rows > 0, "CDC_BATCH_ROWS must be at least 1");
         settings.batch_rows = rows;
     }
+    settings.snapshot = match env::var("CDC_SNAPSHOT").ok().as_deref() {
+        None | Some("initial") => SnapshotMode::Initial,
+        Some("never") => SnapshotMode::Never,
+        Some(other) => bail!("CDC_SNAPSHOT={other}: initial or never"),
+    };
+    if let Some(secs) = kafka::var::<u64>("CDC_SNAPSHOT_START_SECS")? {
+        ensure!(secs > 0, "CDC_SNAPSHOT_START_SECS must be at least 1");
+        settings.snapshot_start = std::time::Duration::from_secs(secs);
+    }
     Ok(settings)
 }
 
-fn stream(once: bool, crash_at: Option<Point>) -> Result<()> {
+/// Blocks of a table that a snapshot reads as one chunk.
+fn chunk_blocks() -> Result<u32> {
+    let blocks = kafka::var::<u32>("CDC_SNAPSHOT_CHUNK_BLOCKS")?;
+    ensure!(
+        blocks != Some(0),
+        "CDC_SNAPSHOT_CHUNK_BLOCKS must be at least 1"
+    );
+    Ok(blocks.unwrap_or(source_postgres::CHUNK_BLOCKS))
+}
+
+/// Connections that read a snapshot.
+fn snapshot_workers() -> Result<u32> {
+    let workers = kafka::var::<u32>("CDC_SNAPSHOT_WORKERS")?;
+    ensure!(
+        workers != Some(0),
+        "CDC_SNAPSHOT_WORKERS must be at least 1"
+    );
+    Ok(workers.unwrap_or(source_postgres::WORKERS))
+}
+
+fn stream(once: bool, crash_at: Option<CrashAt>) -> Result<()> {
     let seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as u64;
     let probe: Arc<dyn Probe> = match crash_at {
-        Some(point) => Arc::new(CrashProbe(point)),
+        Some(at) => Arc::new(CrashProbe::new(at)),
         None => Arc::new(NoProbe),
     };
     let (source, sink) = (source_url(), sink_url());
     let settings = settings()?;
     // One name per process: start time and process id.
     let owner = format!("{seed:x}-{}", std::process::id());
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    // Several threads: the readers of a snapshot turn the text of the rows into values at
+    // the same time (notes/v0.7-spec.md 3.8). The engine itself does not rely on it; in the
+    // simulation it runs on one thread.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
+    let pause = kafka::var::<u64>("CDC_SNAPSHOT_TEST_PAUSE_MS")?.unwrap_or(0);
+    let lock_pause = kafka::var::<u64>("CDC_SNAPSHOT_TEST_LOCK_PAUSE_MS")?.unwrap_or(0);
+    let pause = std::time::Duration::from_millis(pause);
+    let lock_pause = std::time::Duration::from_millis(lock_pause);
     if sink.starts_with(sink_kafka::SCHEME) {
         let mut connector =
-            kafka::KafkaConnector::new(source, kafka::config(&sink)?, probe, owner)?;
+            kafka::KafkaConnector::new(source, kafka::config(&sink)?, probe, owner)?
+                .snapshot(chunk_blocks()?, snapshot_workers()?)
+                .snapshot_pauses(pause, lock_pause);
         return runtime.block_on(supervisor::run(
             &mut connector,
             settings,
@@ -156,7 +267,10 @@ fn stream(once: bool, crash_at: Option<Point>) -> Result<()> {
         ));
     }
     ensure_separate(&source, &sink)?;
-    let mut connector = connector::PgConnector::new(source, sink, probe, owner);
+    let mut connector = connector::PgConnector::new(source, sink, probe, owner, chunk_blocks()?)
+        .snapshot_pause(pause)
+        .snapshot_workers(snapshot_workers()?)
+        .snapshot_lock_pause(lock_pause);
     runtime.block_on(supervisor::run(
         &mut connector,
         settings,
@@ -189,18 +303,19 @@ fn role(db: &mut Client, (name, variable): (&str, &str)) -> Result<()> {
 }
 
 /// Everything that is created on the source, with the administrator's connection. The
-/// pipeline itself never creates or changes anything there.
-fn setup_source() -> Result<()> {
+/// pipeline itself creates nothing there but its slot, and only when it is started without
+/// one (`slot` unset here).
+fn setup_source(slot: bool) -> Result<()> {
     let mut db = connect(&source_admin_url(), "source")?;
     db.batch_execute(include_str!("../../../sql/source.sql"))?;
     role(&mut db, REPLICATOR)?;
     role(&mut db, VERIFIER)?;
-    // The verifier compares the table with what the sink holds; the pipeline reads no table.
-    // Whoever makes a published table lets the verifier read it: here the tables of the
-    // lab, in `producer load` the tables of its sessions.
+    // The verifier compares the tables with what the sink holds, and the pipeline reads a
+    // table when it takes a snapshot of it. Whoever makes a published table lets both read
+    // it: here the tables of the lab, in `producer load` the tables of its sessions.
     db.batch_execute(&format!(
-        "GRANT SELECT ON public.orders, public.type_lab, public.order_items, public.accounts TO {}",
-        VERIFIER.0
+        "GRANT SELECT ON public.orders, public.type_lab, public.order_items, public.accounts TO {}, {}",
+        VERIFIER.0, REPLICATOR.0
     ))?;
     let existed = db
         .query_opt(
@@ -211,6 +326,8 @@ fn setup_source() -> Result<()> {
     if existed {
         // Whatever an earlier sink held of this slot is not in a sink initialised now.
         warn!(slot = %SLOT, "the slot exists; left unchanged");
+    } else if !slot {
+        info!(slot = %SLOT, "no slot created: the pipeline creates it at its first start");
     } else {
         db.query_one(
             "SELECT slot_name FROM pg_create_logical_replication_slot($1,'pgoutput')",
@@ -247,19 +364,27 @@ fn setup_sink() -> Result<()> {
     }
     let mut db = connect(&source, "source")?;
     // What the sink is initialised with: the source it belongs to and the slot's position.
-    let home = db.query_opt(
+    // Without a slot the position is 0/0, which says that none is recorded: the pipeline
+    // creates the slot at its first start and records where it begins.
+    let home = db.query_one(
         "SELECT (SELECT system_identifier::text FROM pg_control_system()),
                 current_database()::text,
                 (SELECT timeline_id FROM pg_control_checkpoint()),
-                confirmed_flush_lsn::text
-         FROM pg_replication_slots WHERE slot_name=$1",
+                (SELECT count(*) FROM pg_replication_slots WHERE slot_name=$1),
+                (SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name=$1)",
         &[&SLOT],
     )?;
-    let home = home.context("the slot does not exist on the source; run `cdc setup source`")?;
     let (system, database, timeline): (String, String, i32) =
         (home.get(0), home.get(1), home.get(2));
-    let position: Option<String> = home.get(3);
-    let position = position.context("the slot has no confirmed position")?;
+    let position = match home.get::<_, i64>(3) {
+        0 => {
+            info!(slot = %SLOT, "the source has no slot: the sink starts without a position");
+            "0/0".to_owned()
+        }
+        _ => home
+            .get::<_, Option<String>>(4)
+            .context("the slot has no confirmed position")?,
+    };
     if let Some(config) = kafka {
         let timeline = u32::try_from(timeline).context("timeline")?;
         return kafka::setup(config, &system, &database, timeline, &position);
@@ -313,7 +438,7 @@ fn inspect(db: &mut Client) -> Result<()> {
         println!(
             "{} #{} {} v{} {}",
             row.get::<_, String>(0),
-            row.get::<_, i32>(1),
+            row.get::<_, i64>(1),
             row.get::<_, String>(2),
             row.get::<_, i32>(3),
             row.get::<_, String>(4)
@@ -325,7 +450,7 @@ fn inspect(db: &mut Client) -> Result<()> {
 #[derive(Debug, PartialEq)]
 struct Options {
     once: bool,
-    crash_at: Option<Point>,
+    crash_at: Option<CrashAt>,
 }
 
 fn parse(args: &[String]) -> Result<Options> {
@@ -359,7 +484,11 @@ enum Part {
 }
 
 enum Command {
-    Setup(Part),
+    /// `slot`: the source gets its slot now.
+    Setup {
+        part: Part,
+        slot: bool,
+    },
     /// `last`: of a Kafka sink, how many records of each partition; `None`: not given.
     Inspect {
         last: Option<usize>,
@@ -367,20 +496,38 @@ enum Command {
     Tap {
         once: bool,
     },
+    /// `None`: every table of the publication.
+    Snapshot {
+        tables: Option<Vec<String>>,
+    },
     Run(Options),
 }
 
 fn command(args: &[String]) -> Result<Command> {
     Ok(match args {
-        [cmd] if cmd == "setup" => Command::Setup(Part::Both),
-        [cmd, part] if cmd == "setup" => Command::Setup(match part.as_str() {
-            "source" => Part::Source,
-            "sink" => Part::Sink,
-            _ => bail!(USAGE),
-        }),
+        [cmd, rest @ ..] if cmd == "setup" => {
+            let words: Vec<&str> = rest.iter().map(String::as_str).collect();
+            let (part, slot) = match words.as_slice() {
+                [] => (Part::Both, true),
+                ["--no-slot"] => (Part::Both, false),
+                ["source"] => (Part::Source, true),
+                ["source", "--no-slot"] => (Part::Source, false),
+                ["sink"] => (Part::Sink, true),
+                _ => bail!(USAGE),
+            };
+            Command::Setup { part, slot }
+        }
         [cmd] if cmd == "inspect" => Command::Inspect { last: None },
         [cmd, flag, n] if cmd == "inspect" && flag == "--last" => Command::Inspect {
             last: Some(n.parse().ok().context(USAGE)?),
+        },
+        [cmd, rest @ ..] if cmd == "snapshot" => Command::Snapshot {
+            tables: match rest {
+                [flag] if flag == "--all" => None,
+                // No table is not all tables: copying everything must be asked for.
+                [_, ..] if rest.iter().all(|name| !name.starts_with('-')) => Some(rest.to_vec()),
+                _ => bail!(USAGE),
+            },
         },
         [cmd, rest @ ..] if cmd == "tap" => Command::Tap {
             once: match rest {
@@ -395,10 +542,13 @@ fn command(args: &[String]) -> Result<Command> {
 
 fn execute(command: Command) -> Result<()> {
     match command {
-        Command::Setup(part) => {
+        Command::Setup { part, slot } => {
             if part != Part::Sink {
-                setup_source()?;
-                info!("setup done on the source: table, publication, slot, roles");
+                setup_source(slot)?;
+                match slot {
+                    true => info!("setup done on the source: table, publication, slot, roles"),
+                    false => info!("setup done on the source: table, publication, roles"),
+                }
             }
             if part != Part::Source {
                 setup_sink()?;
@@ -415,8 +565,42 @@ fn execute(command: Command) -> Result<()> {
             inspect(&mut connect(&sink, "sink")?)
         }
         Command::Tap { once } => tap::run(&mut connect(&source_url(), "source")?, once),
+        Command::Snapshot { tables } => request(tables.as_deref()),
         Command::Run(options) => stream(options.once, options.crash_at),
     }
+}
+
+/// `cdc snapshot`: records the request in the sink and prints the tables.
+fn request(tables: Option<&[String]>) -> Result<()> {
+    let (source, sink) = (source_url(), sink_url());
+    let started = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let owner = format!("{started:x}-{}-snapshot", std::process::id());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let probe: Arc<dyn Probe> = Arc::new(NoProbe);
+    let tables = if sink.starts_with(sink_kafka::SCHEME) {
+        let mut connector =
+            kafka::KafkaConnector::new(source, kafka::config(&sink)?, probe, owner)?;
+        runtime.block_on(connector.request(tables))?
+    } else {
+        ensure_separate(&source, &sink)?;
+        let mut connector =
+            connector::PgConnector::new(source, sink, probe, owner, chunk_blocks()?);
+        runtime.block_on(connector.request(tables))?
+    };
+    for table in &tables {
+        println!("{table}");
+    }
+    info!(
+        tables = tables.len(),
+        "a snapshot is asked for; the pipeline that runs on this sink ends, and the next one \
+         that is started reads the tables before the stream"
+    );
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -450,14 +634,38 @@ mod tests {
     #[test]
     fn setup_takes_one_side_or_both() {
         let part = |s: &str| match command(&args(s)) {
-            Ok(Command::Setup(part)) => Some(part),
+            Ok(Command::Setup { part, slot }) => Some((part, slot)),
             _ => None,
         };
-        assert_eq!(part("setup"), Some(Part::Both));
-        assert_eq!(part("setup source"), Some(Part::Source));
-        assert_eq!(part("setup sink"), Some(Part::Sink));
+        assert_eq!(part("setup"), Some((Part::Both, true)));
+        assert_eq!(part("setup source"), Some((Part::Source, true)));
+        assert_eq!(part("setup sink"), Some((Part::Sink, true)));
+        assert_eq!(part("setup --no-slot"), Some((Part::Both, false)));
+        assert_eq!(part("setup source --no-slot"), Some((Part::Source, false)));
+        // The sink has no slot to leave out.
+        assert_eq!(part("setup sink --no-slot"), None);
         assert_eq!(part("setup both"), None);
         assert_eq!(part("setup source sink"), None);
+    }
+
+    #[test]
+    fn snapshot_wants_its_tables_named() {
+        let tables = |s: &str| match command(&args(s)) {
+            Ok(Command::Snapshot { tables }) => Some(tables),
+            _ => None,
+        };
+        let named = vec!["public.orders".to_string(), "accounts".to_string()];
+        assert_eq!(tables("snapshot public.orders accounts"), Some(Some(named)));
+        assert_eq!(tables("snapshot --all"), Some(None));
+        // No table is not every table, and a flag is not a table.
+        for wrong in [
+            "snapshot",
+            "snapshot --all orders",
+            "snapshot orders --all",
+            "snapshot --every",
+        ] {
+            assert!(tables(wrong).is_none(), "{wrong}");
+        }
     }
 
     #[test]
@@ -473,9 +681,29 @@ mod tests {
             parse(&args("--once --crash-at mid-sink")).unwrap(),
             Options {
                 once: true,
-                crash_at: Some(Point::MidSink)
+                crash_at: Some(CrashAt {
+                    point: Point::MidSink,
+                    nth: 1
+                })
             }
         );
+        assert_eq!(
+            parse(&args("--crash-at after-sink:3")).unwrap().crash_at,
+            Some(CrashAt {
+                point: Point::AfterSink,
+                nth: 3
+            })
+        );
+    }
+
+    #[test]
+    fn a_crash_point_is_due_at_its_turn_only() {
+        let probe = CrashProbe::new("mid-sink:3".parse().unwrap());
+        assert!(!probe.due(Point::MidSink));
+        assert!(!probe.due(Point::AfterSink));
+        assert!(!probe.due(Point::MidSink));
+        assert!(probe.due(Point::MidSink));
+        assert!(CrashProbe::new("after-slot".parse().unwrap()).due(Point::AfterSlot));
     }
 
     #[test]
@@ -501,6 +729,8 @@ mod tests {
             "--crash-after-sink",
             "--crash-at",
             "--crash-at later",
+            "--crash-at mid-sink:0",
+            "--crash-at mid-sink:x",
             "--fast",
             "setup now",
         ] {

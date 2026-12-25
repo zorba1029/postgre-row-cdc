@@ -3,10 +3,10 @@
 //! Strategy is one-for-all: the two actors share the changes in flight in the channel, so when
 //! one stops the other is stopped too and both start again from the sink's checkpoint.
 //! A transient error (lost connection) is retried with backoff; anything else ends the run.
-use crate::{receiver_actor, receiver_actor::PeerStopped, sink_actor, Settings};
-use anyhow::{anyhow, bail, ensure, Result};
-use cdc_core::{lsn, Connector, Durable, Lsn, Sink, SinkState, Source, StartState, SLOT};
-use std::{future::Future, pin::Pin, time::Duration};
+use crate::{receiver_actor, receiver_actor::PeerStopped, sink_actor, snapshot, Settings};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use cdc_core::{lsn, Connector, Durable, Lsn, Progress, Sink, SinkState, Source, StartState, SLOT};
+use std::{collections::HashMap, future::Future, pin::Pin, time::Duration};
 use tokio::{
     sync::{mpsc, watch},
     task::JoinError,
@@ -74,14 +74,14 @@ fn next_random(state: &mut u64) -> u64 {
 
 /// The stop signal, remembered once it has been given: a life that fails while it is
 /// shutting down must not be started again.
-struct Stop<'a, F> {
+pub(crate) struct Stop<'a, F> {
     signal: Pin<&'a mut F>,
     requested: bool,
 }
 
 impl<F: Future<Output = ()>> Stop<'_, F> {
     /// Completes when a stop is requested; at once if it already was. Cancel-safe.
-    async fn requested(&mut self) {
+    pub(crate) async fn requested(&mut self) {
         if !self.requested {
             self.signal.as_mut().await;
             self.requested = true;
@@ -96,19 +96,32 @@ fn outcome(name: &str, joined: Result<Result<()>, JoinError>) -> Result<()> {
     }
 }
 
+/// What a run does first.
+#[derive(Debug, PartialEq, Eq)]
+enum Start {
+    /// The slot has to be created, or tables have to be read (notes/v0.7-spec.md 3.4).
+    Prepare(snapshot::Task),
+    /// The stream, from the position the sink recorded.
+    Stream {
+        start: Lsn,
+        /// For each table whose snapshot is done, the position it was made at.
+        from: HashMap<u32, Lsn>,
+    },
+}
+
 /// Refuses to start when changes may have been lost or would be stored in the wrong place,
-/// and returns the position to start from: the one the sink recorded.
-/// These errors are not retried: starting again cannot bring the changes back.
-fn start_check(state: &StartState) -> Result<Lsn> {
-    let Some(slot) = state.slot else {
-        bail!("replication slot {SLOT} does not exist; run `cdc setup`");
-    };
+/// and says what the run starts with. These errors are not retried: starting again cannot
+/// bring the changes back.
+fn start_check(state: &StartState) -> Result<Start> {
+    let missing = || anyhow!("replication slot {SLOT} does not exist; run `cdc setup`");
     let SinkState::Initialised {
         source,
         timeline,
         checkpoint,
+        snapshots,
     } = &state.sink
     else {
+        let slot = state.slot.ok_or_else(missing)?;
         ensure!(
             !slot.lost,
             "replication slot {SLOT} was invalidated (wal_status=lost) and the sink is not \
@@ -121,8 +134,14 @@ fn start_check(state: &StartState) -> Result<Lsn> {
         );
     };
     let (checkpoint, durable) = (*checkpoint, lsn(*checkpoint));
+    // Nothing in the sink says that a stream was ever read into it: no position, and no
+    // table that is past the request for a snapshot.
+    let unused = checkpoint == 0 && snapshots.iter().all(|t| t.progress == Progress::PENDING);
+    // A sink that was in use had a slot: that one is gone, and the changes it held back
+    // with it.
+    ensure!(state.slot.is_some() || unused, missing());
     ensure!(
-        !slot.lost,
+        !state.slot.is_some_and(|slot| slot.lost),
         "replication slot {SLOT} was invalidated (wal_status=lost): the server removed WAL the \
          slot still needed, so changes after {durable} cannot be received. To recover, drop the \
          slot, initialise the sink again with `cdc setup` and reload the table; the stored \
@@ -141,6 +160,26 @@ fn start_check(state: &StartState) -> Result<Lsn> {
          not name a position of the new timeline",
         state.timeline
     );
+    let Some(slot) = state.slot else {
+        return Ok(Start::Prepare(snapshot::Task {
+            create_slot: true,
+            record: None,
+        }));
+    };
+    if checkpoint == 0 {
+        // A run created the slot and ended before the sink had its position.
+        ensure!(
+            unused,
+            "the sink has no checkpoint, but it records snapshots that were begun: {snapshots:?}"
+        );
+        let at = slot.confirmed.with_context(|| {
+            format!("the sink has no checkpoint and replication slot {SLOT} has no position")
+        })?;
+        return Ok(Start::Prepare(snapshot::Task {
+            create_slot: false,
+            record: Some(at),
+        }));
+    }
     if let Some(confirmed) = slot.confirmed {
         ensure!(
             confirmed <= checkpoint,
@@ -156,7 +195,22 @@ fn start_check(state: &StartState) -> Result<Lsn> {
          again would be skipped",
         lsn(state.wal_end)
     );
-    Ok(checkpoint)
+    let mut from = HashMap::new();
+    for table in snapshots {
+        match table.progress {
+            Progress::Done { from: at, .. } => drop(from.insert(table.table.oid, at)),
+            // The stream waits until every table that was asked for is read.
+            Progress::Pending { .. } | Progress::Copying { .. } => {
+                return Ok(Start::Prepare(snapshot::Task::default()))
+            }
+            // As a table without a record.
+            Progress::Withdrawn { .. } => {}
+        }
+    }
+    Ok(Start::Stream {
+        start: checkpoint,
+        from,
+    })
 }
 
 /// Reads the start state, waiting while another connection still reads the slot.
@@ -192,6 +246,14 @@ async fn inspect_when_free<C: Connector>(
     }
 }
 
+/// The record of snapshots a sink holds.
+fn recorded(sink: &SinkState) -> &[cdc_core::TableProgress] {
+    match sink {
+        SinkState::Uninitialised => &[],
+        SinkState::Initialised { snapshots, .. } => snapshots,
+    }
+}
+
 /// One life of the two actors. `Ok` means a clean stop: `until` was reached or a stop was
 /// requested.
 async fn pipeline<S: Source, K: Sink>(
@@ -199,6 +261,7 @@ async fn pipeline<S: Source, K: Sink>(
     sink: K,
     settings: Settings,
     start: Lsn,
+    from: HashMap<u32, Lsn>,
     until: Option<Lsn>,
     stop: &mut Stop<'_, impl Future<Output = ()>>,
 ) -> Result<()> {
@@ -210,7 +273,7 @@ async fn pipeline<S: Source, K: Sink>(
     let (stop_tx, stop_rx) = watch::channel(false);
     // The actors' lines carry the span of this life (`stream{run=N}`).
     let mut sink = tokio::spawn(
-        sink_actor::run(sink, settings.batch_rows, changes_rx, durable_tx).in_current_span(),
+        sink_actor::run(sink, settings.batch_rows, from, changes_rx, durable_tx).in_current_span(),
     );
     let mut receiver = tokio::spawn(
         receiver_actor::run(source, changes_tx, durable_rx, stop_rx, start, until)
@@ -265,7 +328,8 @@ async fn pipeline<S: Source, K: Sink>(
     }
 }
 
-/// Reads where to start, checks that nothing was lost, opens both ends and runs them.
+/// Reads where to start, checks that nothing was lost, opens both ends and runs them. When
+/// the slot or a snapshot is missing, that comes first, and then the same again.
 async fn life<C: Connector>(
     connector: &mut C,
     settings: Settings,
@@ -274,34 +338,70 @@ async fn life<C: Connector>(
     busy_since: &mut Option<Instant>,
     stop: &mut Stop<'_, impl Future<Output = ()>>,
 ) -> Result<()> {
-    let Some(state) = inspect_when_free(connector, busy_since, stop).await? else {
-        return Ok(());
-    };
-    debug!(?state, "start check");
-    let start = start_check(&state)?;
-    if restart {
-        // Restarts are repeated for as long as it takes, so someone has to see what the
-        // wait costs the source: the WAL its slot holds back.
-        let behind = state.wal_end.saturating_sub(start);
-        warn!(
-            checkpoint = %lsn(start),
-            wal_end = %lsn(state.wal_end),
-            behind_bytes = behind,
-            "starting again; the source keeps the WAL after the checkpoint"
-        );
+    let mut prepared = false;
+    loop {
+        let Some(state) = inspect_when_free(connector, busy_since, stop).await? else {
+            return Ok(());
+        };
+        debug!(?state, "start check");
+        let (start, from) = match start_check(&state)? {
+            Start::Stream { start, from } => (start, from),
+            Start::Prepare(_) if prepared => {
+                // What was read before the sink was opened was older than what the sink
+                // held then, or the record was changed since. The next look is later.
+                let moved = "the sink still asks for a snapshot after one was taken";
+                return Err(cdc_core::Error::transient(moved).into());
+            }
+            Start::Prepare(task) => {
+                info!(mode = %"snapshot", ?task, "before the stream");
+                let opened = bounded(
+                    "opening the snapshot and the sink",
+                    connector.open_snapshot(),
+                );
+                let opened = opened.await?;
+                snapshot::run(opened, task, settings, stop).await?;
+                if stop.requested {
+                    return Ok(());
+                }
+                prepared = true;
+                continue;
+            }
+        };
+        if restart {
+            // Restarts are repeated for as long as it takes, so someone has to see what the
+            // wait costs the source: the WAL its slot holds back.
+            let behind = state.wal_end.saturating_sub(start);
+            warn!(
+                checkpoint = %lsn(start),
+                wal_end = %lsn(state.wal_end),
+                behind_bytes = behind,
+                "starting again; the source keeps the WAL after the checkpoint"
+            );
+        }
+        let until = once.then_some(state.wal_end);
+        match until {
+            Some(until) => info!(
+                mode = %"streaming",
+                start = %lsn(start),
+                until = %lsn(until),
+                "consumer ready: public.orders"
+            ),
+            None => {
+                info!(mode = %"streaming", start = %lsn(start), "consumer ready: public.orders")
+            }
+        }
+        let opened = bounded("opening the source and the sink", connector.open(start));
+        let (source, sink) = opened.await?;
+        // The record of snapshots was read before the sink was opened, and a table may
+        // have been asked for in between (`cdc snapshot`): its changes would be delivered
+        // now, and its rows read later. From here on nobody else can change the record.
+        let now = bounded("reading the start state again", connector.inspect()).await?;
+        if recorded(&now.sink) != recorded(&state.sink) {
+            let changed = "the record of snapshots changed before the sink was opened";
+            return Err(cdc_core::Error::transient(changed).into());
+        }
+        return pipeline(source, sink, settings, start, from, until, stop).await;
     }
-    let until = once.then_some(state.wal_end);
-    match until {
-        Some(until) => info!(
-            mode = %"streaming",
-            start = %lsn(start),
-            until = %lsn(until),
-            "consumer ready: public.orders"
-        ),
-        None => info!(mode = %"streaming", start = %lsn(start), "consumer ready: public.orders"),
-    }
-    let (source, sink) = bounded("opening the source and the sink", connector.open(start)).await?;
-    pipeline(source, sink, settings, start, until, stop).await
 }
 
 /// Runs the pipeline until `stop` completes or a fatal error occurs. With `once`, also ends
@@ -405,7 +505,15 @@ mod tests {
                 source,
                 timeline: 1,
                 checkpoint: 0x200,
+                snapshots: vec![],
             },
+        }
+    }
+
+    fn stream(start: Lsn) -> Start {
+        Start::Stream {
+            start,
+            from: HashMap::new(),
         }
     }
 
@@ -418,12 +526,12 @@ mod tests {
     #[test]
     fn a_run_starts_at_the_sink_checkpoint() {
         for confirmed in [Some(0x200), Some(0x100), None] {
-            assert_eq!(start_check(&state(confirmed)).unwrap(), 0x200);
+            assert_eq!(start_check(&state(confirmed)).unwrap(), stream(0x200));
         }
         // The checkpoint may be exactly the end of the WAL: an idle source.
         let mut idle = state(Some(0x200));
         idle.wal_end = 0x200;
-        assert_eq!(start_check(&idle).unwrap(), 0x200);
+        assert_eq!(start_check(&idle).unwrap(), stream(0x200));
     }
 
     #[test]
@@ -463,6 +571,107 @@ mod tests {
         rewound.wal_end = 0x180;
         assert!(refused(rewound)
             .contains("the sink checkpoint 0/200 is beyond the end of the source's WAL 0/180"));
+    }
+
+    /// The sink of `state` with this position and this record of snapshots.
+    fn with(mut state: StartState, position: Lsn, tables: &[(u32, Progress)]) -> StartState {
+        let SinkState::Initialised {
+            checkpoint,
+            snapshots,
+            ..
+        } = &mut state.sink
+        else {
+            unreachable!()
+        };
+        *checkpoint = position;
+        *snapshots = tables
+            .iter()
+            .map(|(oid, progress)| cdc_core::TableProgress {
+                table: cdc_core::TableId {
+                    oid: *oid,
+                    schema: "public".into(),
+                    name: format!("t{oid}"),
+                },
+                progress: progress.clone(),
+            })
+            .collect();
+        state
+    }
+
+    fn done(from: Lsn) -> Progress {
+        Progress::Done {
+            from,
+            next_index: cdc_core::SNAPSHOT_INDEX + 2,
+        }
+    }
+
+    fn copying(at: Lsn) -> Progress {
+        Progress::Copying {
+            at,
+            chunks: cdc_core::Chunks::default(),
+            next_index: cdc_core::SNAPSHOT_INDEX + 1,
+        }
+    }
+
+    #[test]
+    fn a_sink_that_was_never_used_gets_its_slot() {
+        let create = Start::Prepare(snapshot::Task {
+            create_slot: true,
+            record: None,
+        });
+        let mut new = with(state(None), 0, &[]);
+        new.slot = None;
+        assert_eq!(start_check(&new).unwrap(), create);
+        // A run asked for the tables and ended before the slot existed.
+        let mut asked = with(state(None), 0, &[(1, Progress::PENDING)]);
+        asked.slot = None;
+        assert_eq!(start_check(&asked).unwrap(), create);
+        // A run created the slot and ended before the sink had its position.
+        let created = with(state(Some(0x300)), 0, &[(1, Progress::PENDING)]);
+        let record = Start::Prepare(snapshot::Task {
+            create_slot: false,
+            record: Some(0x300),
+        });
+        assert_eq!(start_check(&created).unwrap(), record);
+        assert!(refused(with(state(None), 0, &[])).contains("has no position"));
+
+        // A sink that was in use: its slot is gone.
+        for tables in [&[][..], &[(1, copying(0x300))], &[(1, done(0x300))]] {
+            let position = if tables.is_empty() { 0x200 } else { 0 };
+            let mut used = with(state(None), position, tables);
+            used.slot = None;
+            assert!(refused(used).contains("does not exist"), "{tables:?}");
+        }
+        assert!(refused(with(state(Some(0x300)), 0, &[(1, done(0x300))]))
+            .contains("no checkpoint, but it records snapshots"));
+        // Another source is refused before anything is created.
+        let mut other = with(state(None), 0, &[]);
+        other.slot = None;
+        other.source = SourceId::new("7001", "row_lab");
+        assert!(refused(other).contains("a different source"));
+    }
+
+    #[test]
+    fn snapshots_come_before_the_stream() {
+        let prepare = Start::Prepare(snapshot::Task::default());
+        let tables = [(1, done(0x180)), (2, Progress::PENDING)];
+        assert_eq!(
+            start_check(&with(state(Some(0x200)), 0x200, &tables)).unwrap(),
+            prepare
+        );
+        let tables = [(1, done(0x180)), (2, copying(0x400))];
+        assert_eq!(
+            start_check(&with(state(Some(0x200)), 0x200, &tables)).unwrap(),
+            prepare
+        );
+        // Every table is read: the stream, which leaves out what the snapshots showed.
+        let tables = [(1, done(0x180)), (2, done(0x400))];
+        let found = start_check(&with(state(Some(0x200)), 0x200, &tables)).unwrap();
+        let from = HashMap::from([(1, 0x180), (2, 0x400)]);
+        assert_eq!(found, Start::Stream { start: 0x200, from });
+        // The other checks still come first.
+        let ahead = with(state(Some(0x900)), 0x200, &[(2, Progress::PENDING)]);
+        assert!(refused(ahead).contains("ahead of the sink checkpoint"));
     }
 
     #[test]

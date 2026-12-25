@@ -1,16 +1,24 @@
 //! Checks what a run left behind against the script.
-use crate::{sink::Numbering, Schema, SinkMode, World};
-use cdc_core::{Lsn, RowEvent};
-use std::collections::{HashMap, HashSet};
+use crate::{
+    sink::Numbering,
+    world::{Mark, State},
+    Schema, SinkMode, World,
+};
+use cdc_core::{Lsn, Op, Progress, Relation, RowEvent, Tuple, SNAPSHOT_INDEX};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::Arc,
+};
 
-type Key = (Lsn, u32);
+type Key = (Lsn, u64);
 
 /// One way a run broke an invariant of notes/pg-row-dev-plan-spec.md.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Violation {
     /// I1 completeness: an event of the script is not stored.
     Missing { key: Key },
-    /// I2 integrity: a stored event is not in the script,
+    /// I2 integrity: a stored event is not in the script, or the pipeline had to leave it
+    /// out because a snapshot of its table showed it already,
     Unknown { key: Key },
     /// or differs from the script.
     Altered { key: Key },
@@ -42,6 +50,9 @@ pub enum Violation {
         recorded: usize,
         expected: usize,
     },
+    /// The snapshot of a table (notes/v0.7-spec.md 3.1) is not what the server showed, or
+    /// its events and the sink's record of it do not fit each other.
+    Snapshot { oid: u32, what: &'static str },
 }
 
 /// The schema versions a correct sink records for these events, and the number each event
@@ -60,11 +71,166 @@ pub(crate) fn numbered(events: &[RowEvent]) -> (Vec<u32>, Vec<Schema>) {
     (numbers, schemas)
 }
 
+/// One time the rows of a table were read: from a `SNAPSHOT_BEGIN` on.
+struct Attempt<'a> {
+    /// The position the snapshot was made at.
+    at: Lsn,
+    relation: &'a Arc<Relation>,
+    rows: Vec<&'a Tuple>,
+    /// Where its `SNAPSHOT_END` is stored.
+    ended: Option<usize>,
+}
+
+/// The events without a transaction, by their places in the store: each stored once.
+fn snapshots(state: &State, places: &[usize], violations: &mut Vec<Violation>) {
+    let mut bad = |oid: u32, what: &'static str| {
+        let found = Violation::Snapshot { oid, what };
+        if !violations.contains(&found) {
+            violations.push(found);
+        }
+    };
+    let mut tables: BTreeMap<u32, Vec<Attempt>> = BTreeMap::new();
+    // The events of one snapshot are numbered in the order they were stored.
+    let mut serial: HashMap<Lsn, u64> = HashMap::new();
+    for &place in places {
+        let event = &state.store[place];
+        let oid = event.relation.oid;
+        let next = serial.entry(event.position).or_insert(SNAPSHOT_INDEX);
+        if event.index != *next {
+            bad(
+                oid,
+                "the numbers of a snapshot's events have a gap or go back",
+            );
+        }
+        *next = event.index + 1;
+        let at = event.position + 1;
+        let attempts = tables.entry(oid).or_default();
+        if event.op == Op::SnapshotBegin {
+            attempts.push(Attempt {
+                at,
+                relation: &event.relation,
+                rows: vec![],
+                ended: None,
+            });
+            continue;
+        }
+        let open = attempts.last_mut();
+        let Some(open) = open.filter(|a| a.ended.is_none() && a.at == at) else {
+            bad(oid, "an event without a transaction outside a snapshot");
+            continue;
+        };
+        if open.relation != &event.relation {
+            bad(oid, "the definition of the table changes within a snapshot");
+        }
+        match (event.op, &event.new) {
+            (Op::Read, Some(row)) => open.rows.push(row),
+            (Op::SnapshotEnd, None) => open.ended = Some(place),
+            _ => bad(
+                oid,
+                "an event without a transaction that is no part of a snapshot",
+            ),
+        }
+    }
+
+    for table in &state.snapshots {
+        let oid = table.table.oid;
+        let attempts = tables.remove(&oid).unwrap_or_default();
+        // Whatever was read, also under a snapshot that was given up: rows the server
+        // showed, each once.
+        for attempt in &attempts {
+            let (relation, rows) = state.script.table_at(oid, attempt.at);
+            if &relation != attempt.relation {
+                bad(
+                    oid,
+                    "the rows come with another definition than the table had",
+                );
+            }
+            // A value has no hash; its text names it.
+            let text = |row: &Tuple| format!("{row:?}");
+            let shown: HashSet<String> = rows.iter().map(text).collect();
+            let mut read = HashSet::new();
+            for row in &attempt.rows {
+                if !shown.contains(&text(row)) {
+                    bad(oid, "a row the snapshot did not show");
+                }
+                if !read.insert(text(row)) {
+                    bad(oid, "a row of the snapshot twice");
+                }
+            }
+            if attempt.ended.is_some() && read.len() != rows.len() {
+                bad(oid, "a snapshot ended without every row");
+            }
+        }
+        let from = match table.progress {
+            Progress::Done { from, .. } => from,
+            // Given up: whatever was read of it was checked above.
+            Progress::Withdrawn { .. } => continue,
+            _ => {
+                bad(oid, "the snapshot of the table is not done");
+                continue;
+            }
+        };
+        // The record names the last snapshot, and that one is whole.
+        let last = attempts.last().filter(|a| a.at == from);
+        let Some(end) = last.and_then(|a| a.ended) else {
+            bad(oid, "the record says done, the events do not");
+            continue;
+        };
+        // I3: the rows come before the changes that were made to them afterwards.
+        let early = |e: &RowEvent| e.tx.is_some() && e.relation.oid == oid && e.position >= from;
+        if state.store[..end].iter().any(early) {
+            bad(
+                oid,
+                "a change of the table is stored before the rows of its snapshot",
+            );
+        }
+    }
+    for oid in tables.into_keys() {
+        bad(oid, "events of a snapshot of a table without a record");
+    }
+}
+
 /// `limit` is the number of rows the pipeline may hold between source and sink.
 /// Call it when the run has had time to catch up without faults.
 pub fn check(world: &World, limit: usize) -> Vec<Violation> {
     let state = world.state();
-    let expected = state.script.events();
+    // The stream starts where the slot was created, and leaves out of each table what the
+    // snapshot of the table showed: what committed before the snapshot was made. A
+    // transaction that committed exactly there is delivered.
+    // A snapshot that is asked for later (`cdc snapshot`) cuts the changes of its table
+    // in two: what the sink held when it was asked for stays, and what committed between
+    // that position and the new snapshot is in the rows of that snapshot only.
+    let spans: HashMap<u32, Vec<(Lsn, Lsn)>> = state
+        .marks
+        .iter()
+        .map(|(oid, marks)| {
+            let mut spans = vec![];
+            let mut open = Some(state.slot_origin);
+            for mark in marks {
+                match (*mark, open) {
+                    (Mark::Requested(at), Some(from)) => {
+                        spans.push((from, at));
+                        open = None;
+                    }
+                    (Mark::Requested(_), None) => {}
+                    (Mark::Done(from), _) => open = Some(from),
+                    (Mark::Withdrawn, None) => open = spans.pop().map(|(from, _)| from),
+                    (Mark::Withdrawn, Some(_)) => {}
+                }
+            }
+            spans.extend(open.map(|from| (from, Lsn::MAX)));
+            (*oid, spans)
+        })
+        .collect();
+    let delivered = |e: &RowEvent| {
+        e.position >= state.slot_origin
+            && spans.get(&e.relation.oid).is_none_or(|spans| {
+                let within = |(from, until): &(Lsn, Lsn)| (*from..*until).contains(&e.position);
+                spans.iter().any(within)
+            })
+    };
+    let expected: Vec<RowEvent> = state.script.events();
+    let expected: Vec<RowEvent> = expected.into_iter().filter(delivered).collect();
     let order: HashMap<Key, usize> = expected
         .iter()
         .enumerate()
@@ -75,6 +241,8 @@ pub fn check(world: &World, limit: usize) -> Vec<Violation> {
     // First stored event of each key, by position in the script.
     let mut first: HashMap<Key, usize> = HashMap::new();
     let mut last: Option<(usize, Key)> = None;
+    // The places of the events of snapshots.
+    let mut read = vec![];
     for (at, event) in state.store.iter().enumerate() {
         let key = (event.position, event.index);
         if let Some(&earlier) = first.get(&key) {
@@ -86,6 +254,10 @@ pub fn check(world: &World, limit: usize) -> Vec<Violation> {
             continue;
         }
         first.insert(key, at);
+        if event.tx.is_none() {
+            read.push(at);
+            continue;
+        }
         let Some(&n) = order.get(&key) else {
             violations.push(Violation::Unknown { key });
             continue;
@@ -107,6 +279,7 @@ pub fn check(world: &World, limit: usize) -> Vec<Violation> {
             violations.push(Violation::Missing { key });
         }
     }
+    snapshots(&state, &read, &mut violations);
 
     // Every stored event points to a recorded version that is its definition.
     let mut recorded: HashMap<(u32, u32), &Schema> = HashMap::new();
@@ -127,20 +300,26 @@ pub fn check(world: &World, limit: usize) -> Vec<Violation> {
         }
     }
     // Where events and position are stored together, a transaction is stored once, and the
-    // versions are exactly those the stored events make in the script's order, with the
-    // same numbers. A log may hold a transaction twice, with an older definition after a
-    // newer one, which is a version of its own by the rule.
+    // versions are exactly those the stored events make, with the same numbers. The events
+    // of one table are stored in the order of their keys: the rows of a snapshot before
+    // the changes that committed after it, and those in the script's order. A log may hold
+    // a transaction twice, with an older definition after a newer one, which is a version
+    // of its own by the rule.
     if state.mode.atomic() {
-        let stored: Vec<RowEvent> = expected
+        let known = |(key, at): (&Key, &usize)| {
+            let stored = state.store[*at].tx.is_none() || order.contains_key(key);
+            stored.then_some((*key, *at))
+        };
+        let mut places: Vec<(Key, usize)> = first.iter().filter_map(known).collect();
+        places.sort_unstable();
+        let stored: Vec<RowEvent> = places
             .iter()
-            .filter(|e| first.contains_key(&(e.position, e.index)))
-            .cloned()
+            .map(|(_, at)| state.store[*at].clone())
             .collect();
         let (numbers, schemas) = numbered(&stored);
-        for (event, number) in stored.iter().zip(numbers) {
-            let key = (event.position, event.index);
-            if state.versions[first[&key]] != number {
-                wrong.insert(key);
+        for ((key, at), number) in places.iter().zip(numbers) {
+            if state.versions[*at] != number {
+                wrong.insert(*key);
             }
         }
         let of = |all: &[Schema], oid: u32| -> Vec<Schema> {
@@ -194,7 +373,7 @@ pub fn check(world: &World, limit: usize) -> Vec<Violation> {
 mod tests {
     use super::*;
     use crate::{FakeConnector, Script, Shape, SinkMode};
-    use cdc_core::{Connector, Durable, Source, Value};
+    use cdc_core::{snapshot_position, Advance, Connector, Durable, Old, Source, TableId, Value};
 
     const LIMIT: usize = 1030;
 
@@ -433,6 +612,249 @@ mod tests {
             _ => None,
         });
         assert_eq!(held, Some((rows, LIMIT)));
+    }
+
+    /// A world as a correct first start leaves it: the slot created, every table read in
+    /// chunks of three rows under one snapshot, then the stream.
+    fn snapshotted(mode: SinkMode) -> World {
+        let world = World::new(Script::generate(5, Shape::default()), mode, 1);
+        world.unstarted(None, 3);
+        {
+            let mut state = world.state();
+            let slot = state.create_slot();
+            state.committed(slot, 0);
+            let at = state.take_snapshot();
+            let tables: Vec<TableId> = state
+                .script
+                .relations
+                .iter()
+                .map(|r| TableId::of(r))
+                .collect();
+            state.advanced(
+                &Advance::Requested {
+                    tables: tables.clone(),
+                },
+                0,
+            );
+            let mut events = vec![];
+            let mut event = |relation: &Arc<Relation>, op, new| {
+                events.push(RowEvent {
+                    position: snapshot_position(at),
+                    index: SNAPSHOT_INDEX + events.len() as u64,
+                    tx: None,
+                    relation: relation.clone(),
+                    op,
+                    old: Old::None,
+                    new,
+                });
+                SNAPSHOT_INDEX + events.len() as u64
+            };
+            for table in tables {
+                let oid = table.oid;
+                let (relation, rows) = state.script.table_at(oid, at);
+                let next_index = event(&relation, Op::SnapshotBegin, None);
+                let begun = Advance::Begun {
+                    table,
+                    at,
+                    next_index,
+                };
+                state.advanced(&begun, 1);
+                for (chunk, rows) in rows.chunks(3).enumerate() {
+                    let mut next_index = 0;
+                    for row in rows {
+                        next_index = event(&relation, Op::Read, Some(row.clone()));
+                    }
+                    let chunk = chunk as u32;
+                    state.advanced(
+                        &Advance::Chunk {
+                            oid,
+                            chunk,
+                            next_index,
+                        },
+                        rows.len(),
+                    );
+                }
+                let next_index = event(&relation, Op::SnapshotEnd, None);
+                state.advanced(&Advance::Finished { oid, next_index }, 1);
+            }
+            // What committed at or after the snapshot's position.
+            let stream = state.script.events();
+            events.extend(stream.into_iter().filter(|e| e.position >= at));
+            let end = state.script.last_end();
+            let (numbers, schemas) = numbered(&events);
+            state.keep(events.into_iter().zip(numbers), schemas);
+            state.committed(end, 0);
+            state.confirm(end);
+        }
+        world
+    }
+
+    /// The place of the first stored event that is this.
+    fn place(world: &World, wanted: impl Fn(&RowEvent) -> bool) -> usize {
+        world.state().store.iter().position(wanted).unwrap()
+    }
+
+    fn remove(world: &World, at: usize) -> RowEvent {
+        let mut state = world.state();
+        state.versions.remove(at);
+        state.store.remove(at)
+    }
+
+    fn snapshot(found: &[Violation]) -> Vec<&'static str> {
+        let what = |v: &Violation| match v {
+            Violation::Snapshot { what, .. } => Some(*what),
+            _ => None,
+        };
+        found.iter().filter_map(what).collect()
+    }
+
+    #[test]
+    fn a_correct_snapshot_passes() {
+        for mode in [SinkMode::Transactional, SinkMode::TransactionalLog] {
+            let world = snapshotted(mode);
+            assert_eq!(kinds(&world), vec![]);
+            let state = world.state();
+            let rows = state.store.iter().filter(|e| e.op == Op::Read).count();
+            assert!(rows > 20, "{rows}");
+            // Changes the snapshot showed are in the script and not in the store.
+            assert!(state.store.len() - rows < state.script.rows());
+        }
+    }
+
+    #[test]
+    fn detects_a_snapshot_that_is_not_what_the_server_showed() {
+        // A row is missing: the numbers have a gap, and the table ends without it.
+        let world = snapshotted(SinkMode::Transactional);
+        remove(&world, place(&world, |e| e.op == Op::Read));
+        let found = kinds(&world);
+        assert!(
+            snapshot(&found).contains(&"a snapshot ended without every row"),
+            "{found:?}"
+        );
+        assert!(
+            snapshot(&found).contains(&"the numbers of a snapshot's events have a gap or go back")
+        );
+
+        // A row that the server did not show at that position, in the place of one it did.
+        let world = snapshotted(SinkMode::Transactional);
+        let at = place(&world, |e| e.op == Op::Read);
+        world.state().store[at].new = Some(vec![Value::Text("made up".into())]);
+        let found = kinds(&world);
+        assert!(
+            snapshot(&found).contains(&"a row the snapshot did not show"),
+            "{found:?}"
+        );
+
+        // The same row under two numbers.
+        let world = snapshotted(SinkMode::Transactional);
+        let at = place(&world, |e| e.op == Op::Read);
+        let row = world.state().store[at].new.clone();
+        let other = {
+            let state = world.state();
+            let same_table =
+                |e: &RowEvent| e.op == Op::Read && e.relation == state.store[at].relation;
+            at + 1 + state.store[at + 1..].iter().position(same_table).unwrap()
+        };
+        world.state().store[other].new = row;
+        let found = kinds(&world);
+        assert!(
+            snapshot(&found).contains(&"a row of the snapshot twice"),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn detects_markers_and_a_record_that_do_not_fit() {
+        // No end.
+        let world = snapshotted(SinkMode::Transactional);
+        remove(&world, place(&world, |e| e.op == Op::SnapshotEnd));
+        let found = kinds(&world);
+        assert!(
+            snapshot(&found).contains(&"the record says done, the events do not"),
+            "{found:?}"
+        );
+
+        // No beginning: the rows belong to nothing.
+        let world = snapshotted(SinkMode::Transactional);
+        remove(&world, place(&world, |e| e.op == Op::SnapshotBegin));
+        let found = kinds(&world);
+        assert!(snapshot(&found).contains(&"an event without a transaction outside a snapshot"));
+
+        // The record names another position than the events.
+        let world = snapshotted(SinkMode::Transactional);
+        if let Progress::Done { from, .. } = &mut world.state().snapshots[0].progress {
+            *from += 8;
+        }
+        let found = kinds(&world);
+        assert!(
+            snapshot(&found).contains(&"the record says done, the events do not"),
+            "{found:?}"
+        );
+
+        // The record is gone, or not finished.
+        let world = snapshotted(SinkMode::Transactional);
+        let gone = world.state().snapshots.remove(0);
+        let found = kinds(&world);
+        assert!(snapshot(&found).contains(&"events of a snapshot of a table without a record"));
+        world.state().snapshots.push(cdc_core::TableProgress {
+            table: gone.table,
+            progress: Progress::PENDING,
+        });
+        let found = kinds(&world);
+        assert!(
+            snapshot(&found).contains(&"the snapshot of the table is not done"),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn detects_changes_the_snapshot_showed_and_changes_before_its_rows() {
+        // An event that committed before the snapshot of its table was made.
+        let world = snapshotted(SinkMode::Transactional);
+        let early = {
+            let state = world.state();
+            let from = |oid: u32| match state.snapshots.iter().find(|t| t.table.oid == oid) {
+                Some(cdc_core::TableProgress {
+                    progress: Progress::Done { from, .. },
+                    ..
+                }) => *from,
+                _ => unreachable!(),
+            };
+            let events = state.script.events();
+            let early = events
+                .into_iter()
+                .find(|e| e.position < from(e.relation.oid));
+            early.expect("the snapshot is not at the start of the script")
+        };
+        let key = (early.position, early.index);
+        let (number, schemas) = {
+            let state = world.state();
+            let (numbers, schemas) = numbered(std::slice::from_ref(&early));
+            let known = state.schemas.iter().any(|s| s.relation == early.relation);
+            (numbers[0], if known { vec![] } else { schemas })
+        };
+        world.state().keep([(early, number)], schemas);
+        assert!(kinds(&world).contains(&Violation::Unknown { key }));
+
+        // A change of a table in front of the rows it was made to.
+        let world = snapshotted(SinkMode::Transactional);
+        let (change, end) = {
+            let state = world.state();
+            let change = state.store.iter().position(|e| e.tx.is_some()).unwrap();
+            let oid = state.store[change].relation.oid;
+            let end = |e: &RowEvent| e.op == Op::SnapshotEnd && e.relation.oid == oid;
+            (change, state.store.iter().position(end).unwrap())
+        };
+        {
+            let mut state = world.state();
+            let moved = state.store.remove(change);
+            let version = state.versions.remove(change);
+            state.store.insert(end, moved);
+            state.versions.insert(end, version);
+        }
+        let found = kinds(&world);
+        let early = "a change of the table is stored before the rows of its snapshot";
+        assert!(snapshot(&found).contains(&early), "{found:?}");
     }
 
     #[test]

@@ -15,4 +15,5 @@ tracing.workspace = true
 
 [dev-dependencies]
 cdc-json.workspace = true
+cdc-telemetry.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }

@@ -1,7 +1,9 @@
 //! The interfaces between the pipeline and the outside: where changes come from, where
 //! events go, and how both are opened again after a failure. The pipeline (`cdc-engine`)
 //! depends on these only; `cdc-testkit` implements them without a database.
-use crate::{Change, Error, Lsn, Old, Op, Relation, Tuple, TxInfo};
+use crate::{
+    Advance, Change, Error, Lsn, Old, Op, Relation, Snapshot, TableProgress, Tuple, TxInfo,
+};
 use std::{fmt, future::Future, sync::Arc, time::Duration};
 
 /// What the sink has made durable. Every change at or before `lsn` is stored.
@@ -16,12 +18,15 @@ pub struct Durable {
 /// transaction again, so a sink can recognise a repeated event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowEvent {
-    /// Of an event from the stream: the LSN of its transaction's commit record.
+    /// Of an event from the stream: the LSN of its transaction's commit record. Of an event
+    /// of a snapshot: [`crate::snapshot_position`] of the position the snapshot was made at.
     pub position: Lsn,
-    /// Place of the event inside its transaction, from 0.
-    pub index: u32,
-    /// The source transaction. Every event from the stream has one; `None` is for rows that
-    /// were not read from the stream.
+    /// Of an event from the stream: its place inside its transaction, from 0. Of an event
+    /// of a snapshot: a serial number over all events of that snapshot, from
+    /// [`crate::SNAPSHOT_INDEX`], in the order they were written.
+    pub index: u64,
+    /// The source transaction. Every event from the stream has one; `None` is for the
+    /// events of a snapshot.
     pub tx: Option<TxInfo>,
     pub relation: Arc<Relation>,
     pub op: Op,
@@ -114,6 +119,23 @@ pub trait Sink: Send + 'static {
     /// may keep them: they arrive again with the same key on the next run (S4).
     fn discard(&mut self) -> impl Future<Output = Result<(), Error>> + Send;
 
+    /// Makes everything written so far durable together with a change of the record of
+    /// snapshots (notes/v0.7-spec.md 3.7): both or neither, with what S1, S2 and S6 say of
+    /// `commit`. The position does not move. The change follows [`crate::advance`].
+    ///
+    /// Only the events of a snapshot are stored this way, and their keys are not those of a
+    /// repeated delivery: rows that are read again get the numbers of the first time only
+    /// when nothing of the first time was stored. A sink that cannot store events and
+    /// record in one transaction therefore cannot take a snapshot, and refuses, which is
+    /// what this default does.
+    fn advance(&mut self, advance: Advance) -> impl Future<Output = Result<(), Error>> + Send {
+        async move {
+            Err(Error::fatal(format!(
+                "this sink cannot store the progress of a snapshot ({advance:?})"
+            )))
+        }
+    }
+
     fn close(self) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
@@ -156,8 +178,12 @@ pub enum SinkState {
         source: SourceId,
         /// and the timeline that source was on.
         timeline: u32,
-        /// Every change that ends at or before it is stored.
+        /// Every change that ends at or before it is stored. 0: the sink has not recorded
+        /// a position yet.
         checkpoint: Lsn,
+        /// The record of snapshots, one entry for each table a snapshot was ever asked
+        /// for. A table without one is delivered from the start of the stream.
+        snapshots: Vec<TableProgress>,
     },
 }
 
@@ -176,11 +202,21 @@ pub struct StartState {
     pub sink: SinkState,
 }
 
+/// What [`Connector::open_snapshot`] opens.
+pub struct Opened<P, K> {
+    pub snapshot: P,
+    pub sink: K,
+    /// The record of snapshots as the sink holds it now that it is the only writer.
+    pub tables: Vec<TableProgress>,
+}
+
 /// Opens the source and the sink, once per run. One connector serves every run of a process,
 /// so it can remember what it opened before.
 pub trait Connector {
     type Source: Source;
     type Sink: Sink;
+    /// [`crate::NoSnapshot`] for a connector that cannot take one.
+    type Snapshot: Snapshot;
 
     /// Reads the state the start check works on. May already fail, not transiently, when
     /// the sink this connector opened before was superseded (S6); `open` decides.
@@ -212,4 +248,16 @@ pub trait Connector {
         &mut self,
         start: Lsn,
     ) -> impl Future<Output = Result<(Self::Source, Self::Sink), Error>> + Send;
+
+    /// Opens the sink and what reads the tables, for the part of a run that comes before
+    /// the stream: creating the slot and taking snapshots. What `open` says about the sink
+    /// holds here too. The pipeline works on the record of snapshots that comes with them,
+    /// read once the sink is the only writer, and not on the one `inspect` read: a commit
+    /// that was given up may have changed that since (S2), and rows would be stored twice
+    /// or under numbers that are taken (the simulation of `cdc-testkit` shows both).
+    fn open_snapshot(
+        &mut self,
+    ) -> impl Future<Output = Result<Opened<Self::Snapshot, Self::Sink>, Error>> + Send {
+        async { Err(Error::fatal("this connector cannot take a snapshot")) }
+    }
 }

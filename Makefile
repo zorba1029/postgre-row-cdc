@@ -1,4 +1,4 @@
-.PHONY: check sim build up smoke live verify verifier-check faults kafka-sink kafka-faults kafka-contract bench kafka-bench round-trips versions kafka-precheck down
+.PHONY: check sim build up smoke live verify verifier-check snapshot snapshot-faults snapshot-bench faults kafka-sink kafka-faults kafka-contract bench kafka-bench round-trips versions kafka-precheck snapshot-precheck down
 
 BIG_ROWS ?= 1000000
 ROUNDS ?= 12
@@ -45,31 +45,60 @@ live: build up
 verify: build
 	BIG_ROWS=$(BIG_ROWS) ROUNDS=$(ROUNDS) QUIET_SECS=$(QUIET_SECS) sh scripts/verify.sh
 
-# The verifier must report events damaged on purpose, in each of its three comparisons
-# (notes/v0.4-spec.md, condition 7).
+# The verifier must report events damaged on purpose, in each of its comparisons
+# (notes/v0.4-spec.md, condition 7), and snapshots and their record damaged on purpose
+# (notes/v0.7-spec.md, condition 13).
 # Throw-away containers on ports 55438 and 55448.
 verifier-check: build
 	sh scripts/verifier-check.sh
 
 # The load generator writes while the pipeline is killed, the servers restart and the network
-# to each server is disturbed through Toxiproxy; then the verifier's three comparisons
+# to each server is disturbed through Toxiproxy; then the verifier's four checks
 # (notes/v0.4-spec.md, conditions 5 and 8). Throw-away containers on ports 55435, 55445,
 # 55455-55457; about 12 minutes.
 faults: build
 	sh scripts/faults.sh
 
+# The initial snapshot (notes/v0.7-spec.md, conditions 3-7, 9-12): a first start without a
+# slot reads the tables (every replica identity, every type), then the stream; the seeded
+# workload before, during and after the snapshot; what the first start writes to the source;
+# the first start ended at seven points; tables asked for again with `cdc snapshot`
+# (condition 11). Throw-away containers on ports 55451 and 55452, about 7 minutes.
+# ONLY="rows load" runs some (rows never ddl wait load i7 crash again).
+snapshot: build
+	sh scripts/snapshot.sh
+
+# Faults while the initial snapshot is taken, through Toxiproxy: a reading connection ended,
+# the source restarted, the sink away, a second pipeline, slow and reset connections, a
+# transaction open at the start. Throw-away containers on ports 55511-55515.
+# ONLY="reader two" runs some (reader source down two net long).
+snapshot-faults: build
+	sh scripts/snapshot-faults.sh
+
+# Measures the initial snapshot with release binaries: readers 1, 2, 4, 8, chunk sizes, the
+# COPY alone, the WAL kept under a writer, memory with the sink paused. Throw-away
+# containers on ports 55453 and 55454. ROWS=10000000 for the large table of condition 8.
+snapshot-bench:
+	cargo build --release --locked --workspace --bins
+	cargo build --release --locked -p source-postgres --example snapshot_read
+	sh scripts/snapshot-bench.sh
+
 # The Kafka sink on a throw-away source and broker (ports 55439, 55449, 55497-55499): the sink
-# contract on the broker, setup and start check, events end to end, crash points, the batch
-# limit, one writer; then the verifier reading Kafka: typed values and TRUNCATE (multi), the
+# contract on the broker, topics created inside the transaction that writes to them (new),
+# setup and start check, events end to end, crash points, the batch limit, one writer; then the verifier reading Kafka: typed values and TRUNCATE (multi), the
 # seeded workload on topics of 1 and of 3 partitions (load), a sink damaged on purpose (damage).
-# About 10 minutes. ONLY="setup one" runs some.
+# Then the initial snapshot into Kafka (notes/v0.7-spec.md, condition 4): a first start
+# without a slot while the workload runs, and tables asked for again with `cdc snapshot`
+# (snapshot). About 20 minutes. ONLY="setup one" runs some.
 kafka-sink:
 	sh scripts/kafka-sink.sh
 
 # Faults on the Kafka path (notes/v0.6-spec.md 3.10): the load runs while the pipeline is
 # killed, source and broker are restarted, the network is disturbed and a second pipeline
 # takes the sink; then one large transaction with the broker frozen. The verifier reads Kafka
-# afterwards. Ports 55461-55467, about 15 minutes. ONLY="crash two" runs some.
+# afterwards. Then every table is asked for again, and the pipeline is killed and the broker
+# restarted while they are read (snapshot). Ports 55461-55467, about 30 minutes.
+# ONLY="crash two" runs some.
 kafka-faults:
 	sh scripts/kafka-faults.sh
 
@@ -96,11 +125,19 @@ round-trips:
 	cargo build --release --locked --workspace --bins
 	sh scripts/round-trips.sh
 
+# verifier-check, the shortened verify, faults and snapshot on each of PostgreSQL 15-19
+# (notes/v0.5-spec.md, condition 13; notes/v0.7-spec.md, condition 15). About 24 minutes a
+# version. VERSIONS="15 19" CHECKS="snapshot" runs some.
 versions:
 	sh scripts/versions.sh
 
 kafka-precheck:
 	sh experiments/kafka-precheck/run.sh
+
+# What PostgreSQL does with a slot's exported snapshot (notes/v0.7-spec.md 8). VERSIONS="15 19" for some.
+VERSIONS ?= 15 16 17 18 19
+snapshot-precheck:
+	for v in $(VERSIONS); do PG_VERSION=$$v sh experiments/snapshot-precheck/run.sh || exit 1; done
 
 down:
 	docker compose stop

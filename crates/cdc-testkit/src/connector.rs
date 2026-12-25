@@ -1,12 +1,14 @@
 use crate::Disaster;
-use crate::{FakeSource, MemorySink, Record, World};
-use cdc_core::{Claim, Connector, Error, Lsn, SinkState, SlotState, StartState};
+use crate::{snapshot::Held, FakeSnapshot, FakeSource, MemorySink, Record, World};
+use cdc_core::{Claim, Connector, Error, Lsn, Opened, SinkState, SlotState, StartState};
 
 pub struct FakeConnector {
     world: World,
     /// The name of this process in the sink, and the holders it may take the sink from:
     /// the rule every connector follows. The connector lives as long as the process.
     claim: Claim,
+    /// The snapshot this process holds connections for.
+    held: Held,
 }
 
 impl FakeConnector {
@@ -15,6 +17,7 @@ impl FakeConnector {
         Self {
             world,
             claim: Claim::new(me.to_string()),
+            held: Held::default(),
         }
     }
 
@@ -43,6 +46,7 @@ impl FakeConnector {
 impl Connector for FakeConnector {
     type Source = FakeSource;
     type Sink = MemorySink;
+    type Snapshot = FakeSnapshot;
 
     async fn inspect(&mut self) -> Result<StartState, Error> {
         self.world.pause().await;
@@ -60,15 +64,18 @@ impl Connector for FakeConnector {
         } else {
             state.script.wal_end
         };
-        let active_pid = state.slot_in_use().then_some(7);
+        let slot = match state.slot {
+            true => Some(SlotState {
+                confirmed: Some(state.confirmed.min(wal_end)),
+                lost: state.slot_lost,
+                active_pid: state.slot_in_use().then_some(7),
+            }),
+            false => None,
+        };
         Ok(StartState {
             source: state.source.clone(),
             timeline: state.timeline,
-            slot: Some(SlotState {
-                confirmed: Some(state.confirmed.min(wal_end)),
-                lost: state.slot_lost,
-                active_pid,
-            }),
+            slot,
             wal_end,
             sink: match &state.sink_home {
                 None => SinkState::Uninitialised,
@@ -76,6 +83,7 @@ impl Connector for FakeConnector {
                     source: source.clone(),
                     timeline: *timeline,
                     checkpoint: state.checkpoint,
+                    snapshots: state.snapshots.clone(),
                 },
             },
         })
@@ -87,7 +95,7 @@ impl Connector for FakeConnector {
         // Before the sink is opened: the opening may succeed without the answer.
         let found = self.world.state().holder;
         self.claim.attempting(&found.to_string());
-        let sink = MemorySink::open(self.world.clone(), &self.claim, start)?;
+        let sink = MemorySink::open(self.world.clone(), &self.claim, Some(start))?;
         {
             let mut state = self.world.state();
             let faults = state.faults;
@@ -100,5 +108,31 @@ impl Connector for FakeConnector {
         self.claim.opened();
         self.connect().await?;
         Ok((FakeSource::open(self.world.clone(), start), sink))
+    }
+
+    async fn open_snapshot(&mut self) -> Result<Opened<FakeSnapshot, MemorySink>, Error> {
+        self.world.pause().await;
+        self.connect().await?;
+        let found = self.world.state().holder;
+        self.claim.attempting(&found.to_string());
+        let sink = MemorySink::open(self.world.clone(), &self.claim, None)?;
+        // Read now that no other sink can commit.
+        let tables = {
+            let mut state = self.world.state();
+            let faults = state.faults;
+            if state.rng.one_in(faults.open_unconfirmed) {
+                state.record.push(Record::OpenUnconfirmed);
+                return Err(Error::transient("fake sink: opened, the answer was lost"));
+            }
+            state.snapshots.clone()
+        };
+        self.claim.opened();
+        self.connect().await?;
+        let snapshot = FakeSnapshot::open(self.world.clone(), self.held.clone());
+        Ok(Opened {
+            snapshot,
+            sink,
+            tables,
+        })
     }
 }

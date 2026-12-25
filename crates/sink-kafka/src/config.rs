@@ -66,6 +66,11 @@ impl Config {
         format!("{}.schemas", self.prefix)
     }
 
+    /// How far the snapshot of each table is.
+    pub fn snapshots_topic(&self) -> String {
+        format!("{}.snapshots", self.prefix)
+    }
+
     /// One writer per sink: the broker lets only the newest producer with this id commit.
     pub fn transactional_id(&self) -> String {
         format!("pg-row-cdc.{}", self.prefix)

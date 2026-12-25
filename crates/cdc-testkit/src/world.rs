@@ -1,13 +1,17 @@
 //! The state that outlives a run of the pipeline: the server's script and confirmed
 //! position, what the sink has stored, and the record of what happened.
 use crate::{Rng, Script};
-use cdc_core::{Lsn, Relation, RowEvent, SourceId};
+use cdc_core::{Advance, Lsn, Relation, RowEvent, SourceId, TableProgress};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 use tokio::sync::Notify;
+
+/// The most chunks a table is read in. Each chunk is a transaction of the sink, and with
+/// the densest faults one in twenty of those fails.
+pub(crate) const MAX_CHUNKS: usize = 30;
 
 /// The kinds of sink the pipeline must be correct with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +89,11 @@ pub struct Faults {
     pub open_unconfirmed: u32,
     /// Reading the start state or opening a connection never returns.
     pub connect_hangs: u32,
+    /// One in this many times that tables are read, the connections that hold the snapshot
+    /// are lost on the way: the snapshot is gone with them. Counted per reading and not
+    /// per call, because a table is read again from its beginning then, and a fault per
+    /// call would keep a table of many chunks from ever being done.
+    pub snapshot_lost: u32,
 }
 
 /// Something that happens outside the process and that the next start must refuse to run
@@ -194,6 +203,39 @@ pub enum Record {
     /// The sink was opened and the answer was lost.
     OpenUnconfirmed,
     SlotBusy,
+    /// The pipeline created the slot. `told`: it got the answer.
+    SlotCreated {
+        at: Lsn,
+        told: bool,
+    },
+    /// The tables are read under the snapshot made at `at`. `held`: it is the one the
+    /// process already had.
+    SnapshotTaken {
+        at: Lsn,
+        held: bool,
+    },
+    SnapshotLost,
+    /// Events and a change of the record of snapshots were stored together.
+    Advanced {
+        events: usize,
+    },
+    /// Someone asked for a snapshot of tables of a sink that was in use (`cdc snapshot`).
+    SnapshotRequested {
+        tables: usize,
+        checkpoint: Lsn,
+    },
+}
+
+/// What happened to the record of one table's snapshot, in the order it happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    /// A snapshot was asked for when the sink's position was this: the changes of the
+    /// table that committed at or after it are not delivered until a snapshot is done,
+    Requested(Lsn),
+    /// which was made at this position: from here on they are delivered again.
+    Done(Lsn),
+    /// The request was withdrawn: they are delivered as if it had not been made.
+    Withdrawn,
 }
 
 /// One version of a table's schema as the sink recorded it (notes/v0.5-spec.md 3.4).
@@ -217,9 +259,24 @@ pub struct State {
     /// The source the process is connected to, and its timeline.
     pub source: SourceId,
     pub timeline: u32,
+    /// The slot exists. Without it the pipeline has to create it.
+    pub slot: bool,
+    /// Where the slot was created: the server sends what committed after it.
+    pub slot_origin: Lsn,
     /// The slot's confirmed position. Never moves back.
     pub confirmed: Lsn,
     pub slot_lost: bool,
+    /// The last position a slot or a snapshot was made at. The next one is not before it.
+    made_at: Lsn,
+    /// A table of the script the publication does not name when the pipeline asks: it is
+    /// delivered without a snapshot.
+    pub unlisted: Option<u32>,
+    /// The table `unlisted` is published by the time the slot exists: whoever lists the
+    /// tables only before that does not see it.
+    pub published_late: bool,
+    /// Rows of a table that are read as one chunk; more for a table that would have more
+    /// than `MAX_CHUNKS` chunks otherwise.
+    pub chunk_rows: usize,
     /// How long into this life the slot still shows the connection of the previous one,
     slot_busy: Duration,
     /// counted from the first look at the slot in this life.
@@ -243,7 +300,11 @@ pub struct State {
     pub versions: Vec<u32>,
     /// The schema versions the sink recorded, in the order it recorded them.
     pub schemas: Vec<Schema>,
-    keys: HashSet<(Lsn, u32)>,
+    /// The record of snapshots the sink keeps.
+    pub snapshots: Vec<TableProgress>,
+    /// The requests and the ends of each table's snapshots.
+    pub marks: HashMap<u32, Vec<Mark>>,
+    keys: HashSet<(Lsn, u64)>,
     /// Position the sink recorded. Starts where the slot was when the sink was set up.
     pub checkpoint: Lsn,
     /// Highest position a successful `commit` covered.
@@ -251,8 +312,9 @@ pub struct State {
     /// Changes with rows or tables the source sent in this run that the sink has not been
     /// given yet. A TRUNCATE of several tables is one change and several events.
     pub in_flight: usize,
-    /// The events of the script that are not the first of their change.
-    pub(crate) continued: HashSet<(Lsn, u32)>,
+    /// For the events of the script that are not the first of their change: the index of
+    /// the first one.
+    pub(crate) first_of: HashMap<(Lsn, u64), u64>,
     pub max_in_flight: usize,
     /// Reports of a position the sink had not made durable: `(reported, durable)`.
     pub reports_ahead: Vec<(Lsn, Lsn)>,
@@ -289,7 +351,9 @@ pub(crate) fn front(
 struct Late {
     events: Vec<(RowEvent, u32)>,
     schemas: Vec<Schema>,
-    position: Lsn,
+    /// `None`: the call stores a change of the record of snapshots, not a position.
+    position: Option<Lsn>,
+    advance: Option<Advance>,
     generation: u64,
     /// It ends only when the next sink is opened, which waits for it: after the pipeline
     /// has read where to start. The source then sends again what this commit stored.
@@ -308,6 +372,9 @@ pub struct Plan {
     pub disaster_at: Option<(u64, Disaster)>,
     /// At this call another pipeline opens the sink.
     pub rival_at: Option<u64>,
+    /// What opens the sink then is `cdc snapshot`: it asks for a snapshot of the tables
+    /// whose place among the script's relations is set in this mask. 0: of none.
+    pub rival_requests: u64,
 }
 
 impl State {
@@ -342,6 +409,81 @@ impl State {
         self.record.push(Record::Committed { position, events });
     }
 
+    /// Records a change of the record of snapshots. The events that belong to it have been
+    /// stored before, in the same transaction.
+    pub(crate) fn advanced(&mut self, advance: &Advance, events: usize) {
+        // The pipeline checked that the change follows from the record it holds.
+        cdc_core::advance(&mut self.snapshots, advance).expect("a change the record allows");
+        match advance {
+            Advance::Requested { tables } => {
+                for table in tables {
+                    let marks = self.marks.entry(table.oid).or_default();
+                    marks.push(Mark::Requested(self.checkpoint));
+                }
+            }
+            Advance::Finished { oid, .. } => {
+                let done = self.snapshots.iter().find(|t| t.table.oid == *oid);
+                if let Some(cdc_core::Progress::Done { from, .. }) = done.map(|t| &t.progress) {
+                    self.marks.entry(*oid).or_default().push(Mark::Done(*from));
+                }
+            }
+            Advance::Withdrawn { tables } => {
+                for table in tables {
+                    self.marks
+                        .entry(table.oid)
+                        .or_default()
+                        .push(Mark::Withdrawn);
+                }
+            }
+            Advance::Begun { .. } | Advance::Chunk { .. } => {}
+        }
+        self.record.push(Record::Advanced { events });
+    }
+
+    /// A position for a new slot or snapshot: anywhere in the script at or after the last
+    /// one, and now and then exactly where a transaction commits.
+    fn make_at(&mut self) -> Lsn {
+        // A server makes it now: after everything it has sent, so after every change the
+        // sink holds.
+        let stored = self.store.iter().filter(|e| e.tx.is_some());
+        let stored = stored.map(|e| e.position).max();
+        let transactions = &self.script.transactions;
+        let count = transactions.len();
+        let first = transactions.partition_point(|t| {
+            t.commit_lsn < self.made_at || stored.is_some_and(|last| t.commit_lsn <= last)
+        });
+        let next = self.rng.between(first as u64, count as u64) as usize;
+        let low = match next.checked_sub(1) {
+            Some(before) => transactions[before].end_lsn,
+            None => self.script.origin,
+        };
+        let high = match transactions.get(next) {
+            Some(after) => after.commit_lsn,
+            None => self.script.wal_end,
+        };
+        let at = if next < count && self.rng.one_in(3) {
+            high
+        } else {
+            self.rng.between(low, high)
+        };
+        self.made_at = at.max(self.made_at);
+        self.made_at
+    }
+
+    /// The pipeline creates the slot.
+    pub(crate) fn create_slot(&mut self) -> Lsn {
+        let at = self.make_at();
+        self.slot = true;
+        self.slot_origin = at;
+        self.confirmed = at;
+        at
+    }
+
+    /// The server makes a snapshot: it shows what committed before the position.
+    pub(crate) fn take_snapshot(&mut self) -> Lsn {
+        self.make_at()
+    }
+
     /// A sink is opened by the running process: it gets the next generation.
     pub(crate) fn sink_opened(&mut self) -> u64 {
         // What an earlier sink still had under way is decided before the new one exists:
@@ -361,7 +503,8 @@ impl State {
         &mut self,
         events: Vec<(RowEvent, u32)>,
         schemas: Vec<Schema>,
-        position: Lsn,
+        position: Option<Lsn>,
+        advance: Option<Advance>,
         generation: u64,
     ) {
         self.land(true);
@@ -370,6 +513,7 @@ impl State {
             events,
             schemas,
             position,
+            advance,
             generation,
             at_open,
         });
@@ -390,7 +534,12 @@ impl State {
         let events = late.events.len();
         if stored {
             self.keep(late.events, late.schemas);
-            self.committed(late.position, events);
+            if let Some(advance) = &late.advance {
+                self.advanced(advance, events);
+            }
+            if let Some(position) = late.position {
+                self.committed(position, events);
+            }
         } else if self.mode == SinkMode::Append && self.sink_home.is_some() {
             // A log keeps any front part of what was written.
             let kept = self.rng.between(0, events as u64) as usize;
@@ -398,7 +547,7 @@ impl State {
             self.keep(events, schemas);
         }
         self.record.push(Record::LateCommit {
-            position: late.position,
+            position: late.position.unwrap_or(0),
             events,
             stored,
         });
@@ -431,6 +580,8 @@ impl State {
                 self.store.clear();
                 self.versions.clear();
                 self.schemas.clear();
+                self.snapshots.clear();
+                self.marks.clear();
                 self.keys.clear();
                 self.sink_home = None;
                 self.checkpoint = 0;
@@ -453,12 +604,13 @@ impl World {
         // As after `cdc setup`: the slot exists and the sink was initialised at its position.
         let confirmed = script.origin;
         let source = SourceId::new("system", "lab");
-        let mut continued = HashSet::new();
+        let mut first_of = HashMap::new();
         for t in &script.transactions {
             let mut index = 0;
             for step in &t.steps {
-                continued.extend((1..step.events() as u32).map(|k| (t.commit_lsn, index + k)));
-                index += step.events() as u32;
+                let events = step.events() as u64;
+                first_of.extend((1..events).map(|k| ((t.commit_lsn, index + k), index)));
+                index += events;
             }
         }
         Self(
@@ -470,8 +622,14 @@ impl World {
                 faults: Faults::default(),
                 source: source.clone(),
                 timeline: 1,
+                slot: true,
+                slot_origin: confirmed,
                 confirmed,
                 slot_lost: false,
+                made_at: confirmed,
+                unlisted: None,
+                published_late: false,
+                chunk_rows: 4,
                 slot_busy: Duration::ZERO,
                 slot_busy_from: None,
                 struck: None,
@@ -484,11 +642,13 @@ impl World {
                 store: vec![],
                 versions: vec![],
                 schemas: vec![],
+                snapshots: vec![],
+                marks: HashMap::new(),
                 keys: HashSet::new(),
                 checkpoint: confirmed,
                 durable: confirmed,
                 in_flight: 0,
-                continued,
+                first_of,
                 max_in_flight: 0,
                 reports_ahead: vec![],
                 holds_sink: false,
@@ -511,6 +671,25 @@ impl World {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// As after `cdc setup sink` alone: there is no slot, and the sink has no position. The
+    /// pipeline creates the slot and takes a snapshot of every table the publication
+    /// names, which leaves out `unlisted`.
+    pub fn unstarted(&self, unlisted: Option<u32>, chunk_rows: usize) {
+        let mut state = self.state();
+        state.slot = false;
+        state.slot_origin = 0;
+        state.confirmed = 0;
+        state.checkpoint = 0;
+        state.durable = 0;
+        state.unlisted = unlisted;
+        state.chunk_rows = chunk_rows.max(1);
+    }
+
+    /// See `State::published_late`.
+    pub fn publish_late(&self) {
+        self.state().published_late = true;
+    }
+
     /// See `State::careless`.
     pub fn set_careless(&self) {
         self.state().careless = true;
@@ -520,10 +699,21 @@ impl World {
         self.state().faults = faults;
     }
 
-    /// The server was told that everything in the script is stored.
+    /// The server was told that everything in the script is stored, and every snapshot
+    /// that was asked for is done.
     pub fn caught_up(&self) -> bool {
         let state = self.state();
-        state.confirmed >= state.script.last_end()
+        let done = |t: &TableProgress| {
+            use cdc_core::Progress::{Done, Withdrawn};
+            matches!(t.progress, Done { .. } | Withdrawn { .. })
+        };
+        state.slot && state.confirmed >= state.script.last_end() && state.snapshots.iter().all(done)
+    }
+
+    /// Everything the source has is stored and confirmed: no commit is due.
+    pub fn idle(&self) -> bool {
+        let state = self.state();
+        state.slot && state.confirmed >= state.script.last_end()
     }
 
     /// Starts a new life of the process: counts calls from zero and follows `plan`.
@@ -594,6 +784,24 @@ impl World {
                 state.generation += 1;
                 state.superseded = state.holds_sink;
                 state.record.push(Record::RivalOpened { call });
+                // `cdc snapshot` refuses a sink that cannot store events and record
+                // together, and one no pipeline has started on.
+                let mask = state.plan.rival_requests;
+                if mask != 0 && state.mode.atomic() && state.slot && state.checkpoint != 0 {
+                    let wanted = state.script.relations.iter().enumerate();
+                    let tables: Vec<cdc_core::TableId> = wanted
+                        .filter(|(place, _)| mask >> (place % 64) & 1 == 1)
+                        .map(|(_, relation)| cdc_core::TableId::of(relation))
+                        .collect();
+                    if !tables.is_empty() {
+                        let checkpoint = state.checkpoint;
+                        state.record.push(Record::SnapshotRequested {
+                            tables: tables.len(),
+                            checkpoint,
+                        });
+                        state.advanced(&Advance::Requested { tables }, 0);
+                    }
+                }
             }
             if state.plan.stop_at == Some(call) {
                 state.stop_requested = true;

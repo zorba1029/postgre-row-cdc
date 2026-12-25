@@ -354,6 +354,34 @@ impl Script {
         events
     }
 
+    /// What a snapshot made at `at` shows of a table: its definition, and rows that are
+    /// made up from what the script did to the table before `at`, so that a snapshot at
+    /// another position shows other rows.
+    pub fn table_at(&self, oid: u32, at: Lsn) -> (Arc<Relation>, Vec<Tuple>) {
+        let mut relation = self.relations.iter().find(|r| r.oid == oid);
+        let mut rows = oid as usize % 4 * 5;
+        let committed = self.transactions.iter().filter(|t| t.commit_lsn < at);
+        for step in committed.flat_map(|t| &t.steps) {
+            let used: &[Arc<Relation>] = match step {
+                Step::Row(row) => std::slice::from_ref(&row.relation),
+                Step::Truncate { relations, .. } => relations,
+            };
+            for used in used.iter().filter(|r| r.oid == oid) {
+                relation = Some(used);
+                rows += 1;
+            }
+        }
+        let relation = relation.expect("a table of the script").clone();
+        let row = |n: usize| -> Tuple {
+            let columns = relation.columns.iter();
+            columns
+                .map(|c| Value::Text(format!("{oid}-{n}-{}", c.name)))
+                .collect()
+        };
+        let rows = (0..rows).map(row).collect();
+        (relation, rows)
+    }
+
     /// The number of events a correct pipeline stores.
     pub fn rows(&self) -> usize {
         self.transactions.iter().map(Transaction::events).sum()

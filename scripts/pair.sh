@@ -43,7 +43,8 @@ pair_stop() {
 }
 
 # pair_start [server settings of the source...]: fresh source and sink, then `cdc setup`.
-# SINK_SETTINGS holds server settings of the sink.
+# SINK_SETTINGS holds server settings of the sink; PAIR_SETUP another form of the setup
+# (`setup --no-slot`).
 pair_start() {
   pair_stop
   docker run -d --rm --name "$C" -p "127.0.0.1:$SOURCE_PORT:5432" -e POSTGRES_PASSWORD=local_only \
@@ -54,7 +55,8 @@ pair_start() {
   pg_wait "$C" row_lab
   pg_wait "$S" row_sink
   docker exec -i "$S" psql -Xq -v ON_ERROR_STOP=1 -U postgres -d row_sink <sql/sink-instance.sql
-  "$bin/cdc" setup
+  # shellcheck disable=SC2086
+  "$bin/cdc" ${PAIR_SETUP:-setup}
 }
 
 # --- Toxiproxy between the pipeline and the two servers --------------------------------

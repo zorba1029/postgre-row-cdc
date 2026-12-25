@@ -1,7 +1,7 @@
 #!/bin/sh
 # Shows that the verifier finds what it is there to find: events are damaged on purpose and
 # each damage must be reported (completion condition 7 of notes/v0.4-spec.md, 10 of
-# notes/v0.5-spec.md).
+# notes/v0.5-spec.md, 13 of notes/v0.7-spec.md).
 # Uses its own throw-away containers on ports 55438 (source) and 55448 (sink); the lab is not touched.
 set -eu
 C=pg-row-cdc-vcheck
@@ -416,4 +416,107 @@ grep -q "a slot of the verifier is left" "$out" || fail "setup did not name the 
 [ "$(q "SELECT count(*) FROM pg_replication_slots WHERE slot_name LIKE 'verifier%'")" = 0 ] ||
   fail "the reference slot is still there"
 pass "cdc setup names a reference slot that was left; verifier reference stop drops it"
+
+# --- The snapshots (completion condition 13 of notes/v0.7-spec.md) ------------------------
+# A source without a slot: the first start reads the tables, the second delivers changes.
+PAIR_SETUP="setup --no-slot"
+pair_start 2>/dev/null
+PAIR_SETUP=
+q "INSERT INTO orders(customer,total_cents) SELECT 'snap', g FROM generate_series(1,30) g;
+INSERT INTO accounts(code,balance) SELECT 'a' || g, g FROM generate_series(1,30) g;
+INSERT INTO order_items(order_id,line,sku) SELECT g, 1, 's' FROM generate_series(1,30) g"
+"$bin/cdc" --once 2>/dev/null
+q "UPDATE accounts SET balance = balance + 1 WHERE code IN ('a1', 'a2'); DELETE FROM order_items WHERE order_id = 3"
+"$bin/cdc" --once 2>/dev/null
+
+sdamage() { # label, SQL that changes row_events or row_snapshots
+  label=$1
+  qs "CREATE TABLE keep AS TABLE row_events; CREATE TABLE keep_snapshots AS TABLE row_snapshots; $2" >/dev/null
+}
+srestore() {
+  qs "TRUNCATE row_events, row_snapshots; INSERT INTO row_events TABLE keep; INSERT INTO row_snapshots TABLE keep_snapshots;
+      DROP TABLE keep, keep_snapshots"
+}
+# only KIND...: the snapshots are not in order: these kinds are counted and no other.
+only() {
+  expect 1
+  for kind in unpaired mismatch stray repeated early gaps; do
+    n=$(number "$kind")
+    case " $* " in
+    *" $kind "*) [ "${n:-0}" -gt 0 ] || fail "$label: $kind=${n:-none}" ;;
+    *) [ "$n" = 0 ] || fail "$label: $kind=$n was not expected" ;;
+    esac
+  done
+}
+# The READ of one row of accounts, and of another.
+read_of() { echo "SELECT commit_lsn, event_index FROM row_events e WHERE $(of accounts) AND event->>'op' = 'READ' AND event#>>'{after,code}' = '$1'"; }
+
+compare=snapshot
+label="undamaged snapshots"
+expect 0 tables=4 done=4 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+[ "$(number reads)" -ge 90 ] || fail "undamaged snapshots: $(number reads) rows were read"
+pass "undamaged snapshots: $(grep '^snapshot ' "$out")"
+compare=state
+expect 0 missing=0 extra=0 different=0
+pass "undamaged state after a snapshot: $(grep '^state ' "$out")"
+
+sdamage "a READ removed" "DELETE FROM row_events WHERE (commit_lsn, event_index) IN ($(read_of a7))"
+compare=snapshot
+only gaps
+compare=state
+expect 1 missing=1 extra=0 different=0
+srestore
+pass "a row that the snapshot does not have is reported: a number is missing among its events (gaps), and the row in the state (missing=1)"
+
+sdamage "a row twice" "UPDATE row_events SET event = (SELECT event FROM row_events WHERE (commit_lsn, event_index) IN ($(read_of a7)))
+  WHERE (commit_lsn, event_index) IN ($(read_of a8))"
+compare=snapshot
+only repeated
+srestore
+pass "a row that the snapshot delivered twice is reported as repeated"
+
+sdamage "a marker removed" "DELETE FROM row_events e WHERE $(of accounts) AND event->>'op' = 'SNAPSHOT_END'"
+expect 1
+[ "$(number mismatch)" -gt 0 ] || fail "$label: mismatch=$(number mismatch)"
+srestore
+pass "a snapshot without its SNAPSHOT_END is reported: the record says done and the events do not (mismatch)"
+
+sdamage "an end without a beginning" "DELETE FROM row_events e WHERE $(of accounts) AND event->>'op' = 'SNAPSHOT_BEGIN'"
+expect 1
+[ "$(number unpaired)" -gt 0 ] || fail "$label: unpaired=$(number unpaired)"
+srestore
+pass "a snapshot without its SNAPSHOT_BEGIN is reported as unpaired"
+
+sdamage "a change before the snapshot" "INSERT INTO row_events(commit_lsn, event_index, xid, relation_oid, schema_version, event)
+  SELECT s.snapshot_lsn - 16, 0, 1, e.relation_oid, e.schema_version, jsonb_set(e.event, '{op}', '\"INSERT\"')
+  FROM row_events e JOIN row_snapshots s USING (relation_oid) WHERE (e.commit_lsn, e.event_index) IN ($(read_of a7))"
+only early
+srestore
+pass "a change of a table that committed before its snapshot is reported as early"
+
+sdamage "a READ of a transaction" "UPDATE row_events SET xid = 5 WHERE (commit_lsn, event_index) IN ($(read_of a7))"
+only stray
+srestore
+pass "a READ that names a source transaction is reported as stray"
+
+sdamage "a READ after the end" "UPDATE row_events SET event_index = (SELECT max(event_index) + 1 FROM row_events WHERE event_index >= 4294967296)
+  WHERE (commit_lsn, event_index) IN ($(read_of a7))"
+expect 1
+[ "$(number stray)" -gt 0 ] || fail "$label: stray=$(number stray)"
+srestore
+pass "a READ that is not between the markers of its table is reported as stray"
+
+sdamage "the record says copying" "UPDATE row_snapshots SET state = 'copying' WHERE table_name = 'accounts'"
+only mismatch
+srestore
+pass "a record that says a table is still being read, when its snapshot has an end, is reported as mismatch"
+
+sdamage "the record names another position" "UPDATE row_snapshots SET snapshot_lsn = snapshot_lsn + 64 WHERE table_name = 'accounts'"
+expect 1
+[ "$(number mismatch)" -gt 0 ] || fail "$label: mismatch=$(number mismatch)"
+srestore
+pass "a record with another position than the snapshot's events is reported as mismatch"
+
+label="restored snapshots"
+expect 0 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
 echo "ALL PASS"

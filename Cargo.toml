@@ -18,6 +18,8 @@ source-postgres = { path = "crates/source-postgres" }
 sink-postgres = { path = "crates/sink-postgres" }
 
 anyhow = "1"
+# The stream of rows a COPY sends; the PostgreSQL driver depends on it already.
+futures-util = { version = "0.3", default-features = false }
 pgwire-replication = { version = "0.5", default-features = false, features = ["scram"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
 postgres = { version = "0.19", features = ["with-serde_json-1"] }

@@ -1,8 +1,9 @@
 //! A Kafka sink, read as its consumers read it (notes/v0.6-spec.md 3.9).
 //!
 //! `verifier kafka` reads every topic of the sink to its end, as a consumer of committed
-//! records, checks what only Kafka can get wrong, and stores a copy in three tables of the
-//! shape the PostgreSQL sink has. The other comparisons then run on that copy with the SQL
+//! records, checks what only Kafka can get wrong, and stores a copy in four tables of the
+//! shape the PostgreSQL sink has (the record of snapshots, `<prefix>.snapshots`, as
+//! `row_snapshots`: of each table the newest record). The other comparisons then run on that copy with the SQL
 //! they have.
 //!
 //! What is checked here, for every topic of a table:
@@ -10,10 +11,12 @@
 //!   are in the order of the source (`misordered`);
 //! - an event is in the partition its key names, the one Kafka's own client would choose,
 //!   or in partition 0 if it has no key (`misplaced`); no key is in two partitions
-//!   (`split`); a TRUNCATE is in every partition once (`truncate_copies`);
+//!   (`split`); a TRUNCATE is in every partition once (`truncate_copies`), and so are the
+//!   two markers of a snapshot (`snapshot_copies`);
 //! - the record is what its value says: key, headers and topic (`malformed`);
-//! - nothing is committed beyond the position the sink recorded (`ahead`), and that
-//!   position never moved back (`position_back`);
+//! - nothing of the stream is committed beyond the position the sink recorded (`ahead`),
+//!   and that position never moved back (`position_back`); the events of a snapshot are
+//!   at the position before the one it was made at, which the stream may not have reached;
 //! - a schema version is recorded once (`schema_twice`);
 //! - read without regard to transactions, an event that is in the log more than once has
 //!   the same bytes each time (`changed`).
@@ -81,6 +84,10 @@ impl Sink {
 
     fn schemas(&self) -> String {
         format!("{}.schemas", self.prefix)
+    }
+
+    fn snapshots(&self) -> String {
+        format!("{}.snapshots", self.prefix)
     }
 
     /// The topic the events of a table are expected in: characters a topic name cannot
@@ -308,12 +315,13 @@ pub struct Outcome {
     examples: Vec<String>,
 }
 
-const KINDS: [&str; 11] = [
+const KINDS: [&str; 12] = [
     "duplicated",
     "misordered",
     "misplaced",
     "split",
     "truncate_copies",
+    "snapshot_copies",
     "malformed",
     "ahead",
     "position_back",
@@ -366,8 +374,12 @@ impl fmt::Display for Outcome {
 /// What an event's value says about itself.
 struct Event {
     lsn: u64,
-    index: u32,
-    truncate: bool,
+    index: u64,
+    /// An event without a row, which every partition gets: the kind of damage a missing
+    /// copy is.
+    everywhere: Option<&'static str>,
+    /// `READ` or a marker of a snapshot.
+    of_snapshot: bool,
     /// The row of the copy, in COPY's text format.
     row: String,
     /// The topic its table belongs in.
@@ -410,7 +422,14 @@ fn event(sink: &Sink, value: &[u8]) -> Result<Event> {
     };
     let position = text("lsn")?;
     let lsn = parse_lsn(position)?;
-    let index = u32::try_from(number("index")?)?;
+    let index = u64::try_from(number("index")?)?;
+    let op = value["op"].as_str().context("op")?;
+    let everywhere = match op {
+        "TRUNCATE" => Some("truncate_copies"),
+        "SNAPSHOT_BEGIN" | "SNAPSHOT_END" => Some("snapshot_copies"),
+        _ => None,
+    };
+    let of_snapshot = matches!(op, "READ" | "SNAPSHOT_BEGIN" | "SNAPSHOT_END");
     let xid = match &source["xid"] {
         Value::Null => "\\N".to_owned(),
         _ => number("xid")?.to_string(),
@@ -428,7 +447,8 @@ fn event(sink: &Sink, value: &[u8]) -> Result<Event> {
     Ok(Event {
         lsn,
         index,
-        truncate: value["op"] == "TRUNCATE",
+        everywhere,
+        of_snapshot,
         row,
         topic: sink.table(text("schema")?, text("table")?),
         key: value["key"].clone(),
@@ -459,11 +479,12 @@ fn prepare(copy: &mut Client, url: &str) -> Result<()> {
     }
     copy.batch_execute(
         "SET client_min_messages = warning;
-         DROP TABLE IF EXISTS public.row_events, public.row_schemas, public.row_checkpoint;
+         DROP TABLE IF EXISTS public.row_events, public.row_schemas, public.row_checkpoint,
+           public.row_snapshots;
          CREATE TABLE IF NOT EXISTS public.verifier_kafka_copy(source text NOT NULL, made timestamptz NOT NULL);
          TRUNCATE public.verifier_kafka_copy;
          CREATE TABLE public.row_events(
-           commit_lsn pg_lsn NOT NULL, event_index integer NOT NULL, xid bigint,
+           commit_lsn pg_lsn NOT NULL, event_index bigint NOT NULL, xid bigint,
            relation_oid oid NOT NULL, schema_version integer NOT NULL, commit_time timestamptz,
            event jsonb NOT NULL);
          CREATE TABLE public.row_schemas(
@@ -473,7 +494,11 @@ fn prepare(copy: &mut Client, url: &str) -> Result<()> {
          CREATE TABLE public.row_checkpoint(
            slot_name text PRIMARY KEY, system_identifier text NOT NULL, database text NOT NULL,
            timeline integer NOT NULL, generation bigint NOT NULL, end_lsn pg_lsn NOT NULL,
-           owner text NOT NULL DEFAULT '');",
+           owner text NOT NULL DEFAULT '');
+         CREATE TABLE public.row_snapshots(
+           relation_oid oid PRIMARY KEY, schema_name text NOT NULL, table_name text NOT NULL,
+           state text NOT NULL, snapshot_lsn pg_lsn, chunks jsonb NOT NULL, next_index bigint,
+           requested_lsn pg_lsn);",
     )?;
     copy.execute(
         "INSERT INTO public.verifier_kafka_copy VALUES ($1, now())",
@@ -541,6 +566,56 @@ fn position(sink: &Sink, records: &[Record], outcome: &mut Outcome) -> Result<(u
     Ok((at, row))
 }
 
+/// The record of snapshots as rows of the copy: of each table the newest record.
+fn snapshots(topic: &str, records: &[Record], outcome: &mut Outcome) -> String {
+    let mut newest: BTreeMap<u64, String> = BTreeMap::new();
+    for record in records {
+        let row = || -> Result<(u64, String)> {
+            let value: Value = serde_json::from_slice(&record.value).context("not JSON")?;
+            let oid = value["relation_oid"].as_u64().context("relation_oid")?;
+            ensure!(
+                record.key.as_deref() == Some(oid.to_string().as_bytes()),
+                "the key is not the table's OID {oid}"
+            );
+            let text = |name: &str| value[name].as_str().with_context(|| name.to_owned());
+            let position = |name: &str| -> Result<String> {
+                match &value[name] {
+                    Value::Null => Ok("\\N".to_owned()),
+                    _ => Ok(lsn(parse_lsn(text(name)?)?)),
+                }
+            };
+            let state = text("state")?;
+            ensure!(
+                ["pending", "copying", "done", "withdrawn"].contains(&state),
+                "state {state}"
+            );
+            let next_index = match &value["next_index"] {
+                Value::Null => "\\N".to_owned(),
+                other => other.as_u64().context("next_index")?.to_string(),
+            };
+            ensure!(value["chunks"].is_array(), "chunks");
+            let row = format!(
+                "{oid}\t{}\t{}\t{state}\t{}\t{}\t{next_index}\t{}\n",
+                field(text("schema")?),
+                field(text("table")?),
+                position("snapshot_lsn")?,
+                field(&value["chunks"].to_string()),
+                position("requested_lsn")?,
+            );
+            Ok((oid, row))
+        };
+        match row() {
+            Ok((oid, row)) => {
+                newest.insert(oid, row);
+            }
+            Err(e) => outcome.found("malformed", || {
+                format!("{topic} [0] offset {}: {e:#}", record.offset)
+            }),
+        }
+    }
+    newest.into_values().collect()
+}
+
 /// The schema versions as rows of the copy.
 fn schemas(records: &[Record], outcome: &mut Outcome) -> Result<String> {
     let mut seen = HashSet::new();
@@ -597,7 +672,7 @@ fn schemas(records: &[Record], outcome: &mut Outcome) -> Result<String> {
 #[derive(Default)]
 struct Copied {
     /// The events it holds so far, of every topic,
-    stored: HashSet<(u64, u32)>,
+    stored: HashSet<(u64, u64)>,
     /// and rows that are not sent to it yet.
     rows: String,
 }
@@ -611,12 +686,12 @@ struct Table<'a> {
     position: u64,
     /// Where each key was read,
     homes: HashMap<Vec<u8>, i32>,
-    /// in which partitions each TRUNCATE,
-    truncates: BTreeMap<(u64, u32), Vec<i32>>,
+    /// in which partitions each event that every partition gets, and what it is,
+    everywhere: BTreeMap<(u64, u64), (&'static str, Vec<i32>)>,
     /// every event of every partition,
-    seen: HashSet<(i32, u64, u32)>,
+    seen: HashSet<(i32, u64, u64)>,
     /// and the event read last from each partition.
-    last: HashMap<i32, (u64, u32)>,
+    last: HashMap<i32, (u64, u64)>,
 }
 
 impl<'a> Table<'a> {
@@ -627,7 +702,7 @@ impl<'a> Table<'a> {
             partitions,
             position,
             homes: HashMap::new(),
-            truncates: BTreeMap::new(),
+            everywhere: BTreeMap::new(),
             seen: HashSet::new(),
             last: HashMap::new(),
         }
@@ -653,7 +728,7 @@ impl<'a> Table<'a> {
             .key
             .as_deref()
             .and_then(|k| serde_json::from_slice(k).ok());
-        let keyed = !event.truncate && !event.key.is_null();
+        let keyed = event.everywhere.is_none() && !event.key.is_null();
         let wanted = keyed.then(|| event.key.clone());
         let headers = (Some(lsn(event.lsn)), Some(event.index.to_string()));
         if key != wanted || record.key.is_some() != keyed {
@@ -687,8 +762,9 @@ impl<'a> Table<'a> {
         }
 
         // In the partition its key names.
-        if event.truncate {
-            self.truncates.entry(id).or_default().push(record.partition);
+        if let Some(kind) = event.everywhere {
+            let found = self.everywhere.entry(id).or_insert((kind, vec![]));
+            found.1.push(record.partition);
         } else {
             let home = match record.key.as_deref() {
                 Some(key) => {
@@ -718,7 +794,9 @@ impl<'a> Table<'a> {
             }
         }
 
-        if event.lsn >= self.position {
+        // An event of a snapshot is at the position before the one the snapshot was made
+        // at, and the stream may not have come that far.
+        if !event.of_snapshot && event.lsn >= self.position {
             outcome.found("ahead", || {
                 format!(
                     "{place}: {name} is beyond the position {}",
@@ -730,23 +808,23 @@ impl<'a> Table<'a> {
         if copied.stored.insert(id) {
             outcome.events += 1;
             copied.rows.push_str(&event.row);
-        } else if !event.truncate {
+        } else if event.everywhere.is_none() {
             outcome.found("duplicated", || {
                 format!("{place}: {name} is in another topic or partition too")
             });
         }
     }
 
-    /// After the last record: a TRUNCATE is in every partition.
+    /// After the last record: a TRUNCATE and a marker of a snapshot are in every partition.
     fn finish(self, outcome: &mut Outcome) {
         let (topic, partitions) = (self.topic, self.partitions);
         let everywhere: Vec<i32> = (0..partitions).collect();
-        for ((at, index), mut found) in self.truncates {
+        for ((at, index), (kind, mut found)) in self.everywhere {
             found.sort_unstable();
             if found != everywhere {
-                outcome.found("truncate_copies", || {
+                outcome.found(kind, || {
                     format!(
-                        "{topic}: the TRUNCATE {}#{index} is in the partitions {found:?} of {partitions}",
+                        "{topic}: {}#{index} is in the partitions {found:?} of {partitions}",
                         lsn(at)
                     )
                 });
@@ -760,7 +838,7 @@ impl<'a> Table<'a> {
 #[derive(Default)]
 struct Everything {
     /// The content of the first copy of each event of each partition.
-    first: HashMap<(i32, u64, u32), u64>,
+    first: HashMap<(i32, u64, u64), u64>,
 }
 
 impl Everything {
@@ -872,12 +950,21 @@ pub fn run(url: &str, copy: &mut Client) -> Result<Outcome> {
         let records = read_all(&sink, &schema_topic, &limits[&schema_topic].0)?;
         schemas(&records, &mut outcome)?
     };
+    // A sink that was set up before there were snapshots has no such topic.
+    let snapshot_topic = sink.snapshots();
+    let snapshot_rows = match limits.get(&snapshot_topic) {
+        Some((readable, _)) => {
+            let records = read_all(&sink, &snapshot_topic, readable)?;
+            snapshots(&snapshot_topic, &records, &mut outcome)
+        }
+        None => String::new(),
+    };
 
     prepare(copy, url)?;
     let mut tx = copy.transaction()?;
     let mut copied = Copied::default();
     for (topic, partitions) in &topics {
-        if *topic == checkpoint || *topic == schema_topic {
+        if *topic == checkpoint || *topic == schema_topic || *topic == snapshot_topic {
             continue;
         }
         // `<prefix>.<schema>.<table>`: anything else under the prefix is not the sink's.
@@ -910,6 +997,7 @@ pub fn run(url: &str, copy: &mut Client) -> Result<Outcome> {
     tx.commit()?;
     store(copy, "row_schemas", &schema_rows)?;
     store(copy, "row_checkpoint", &checkpoint_row)?;
+    store(copy, "row_snapshots", &snapshot_rows)?;
     // The comparisons join on these.
     copy.batch_execute(
         "CREATE INDEX ON public.row_events (commit_lsn, event_index);
@@ -991,8 +1079,8 @@ mod tests {
                       "schema":"public","schema_version":2,"table":"orders","xid":2105},"v":2}"#;
         let event = event(&sink, value).unwrap();
         assert_eq!(
-            (event.lsn, event.index, event.truncate),
-            (0x01AC_B110, 3, false)
+            (event.lsn, event.index, event.everywhere, event.of_snapshot),
+            (0x01AC_B110, 3, None, false)
         );
         assert_eq!(event.topic, "lab.public.orders");
         assert_eq!(event.key, serde_json::json!({"id": 1}));
@@ -1003,5 +1091,85 @@ mod tests {
         );
         assert!(super::event(&sink, br#"{"op":"INSERT"}"#).is_err());
         assert!(super::event(&sink, b"not json").is_err());
+    }
+
+    #[test]
+    fn the_events_of_a_snapshot_are_numbered_from_two_to_the_32nd() {
+        let sink = Sink::parse("kafka://h:1/lab").unwrap();
+        let of = |op: &str, index: u64| {
+            let value = format!(
+                r#"{{"after":null,"before":null,"key":null,"op":"{op}","source":{{"commit_time":null,
+                    "index":{index},"lsn":"0/1ACB10F","oid":16412,"schema":"public","schema_version":1,
+                    "table":"orders","xid":null}},"v":2}}"#
+            );
+            let event = event(&sink, value.as_bytes()).unwrap();
+            assert!(event
+                .row
+                .starts_with(&format!("0/1ACB10F\t{index}\t\\N\t16412\t1\t\\N\t")));
+            (event.everywhere, event.of_snapshot)
+        };
+        assert_eq!(
+            of("SNAPSHOT_BEGIN", 1 << 32),
+            (Some("snapshot_copies"), true)
+        );
+        assert_eq!(of("READ", (1 << 32) + 1), (None, true));
+        assert_eq!(
+            of("SNAPSHOT_END", (1 << 32) + 2),
+            (Some("snapshot_copies"), true)
+        );
+        assert_eq!(of("TRUNCATE", 0), (Some("truncate_copies"), false));
+    }
+
+    #[test]
+    fn the_newest_record_of_a_table_is_its_row_of_the_record_of_snapshots() {
+        let record = |offset: i64, key: &str, value: &str| Record {
+            partition: 0,
+            offset,
+            key: Some(key.as_bytes().to_vec()),
+            value: value.as_bytes().to_vec(),
+            headers: (None, None),
+        };
+        let records = [
+            record(
+                0,
+                "16412",
+                r#"{"chunks":[],"next_index":null,"relation_oid":16412,"requested_lsn":"0/0","schema":"public","snapshot_lsn":null,"state":"pending","table":"orders"}"#,
+            ),
+            record(
+                1,
+                "16420",
+                r#"{"chunks":[],"next_index":null,"relation_oid":16420,"requested_lsn":"0/0","schema":"public","snapshot_lsn":null,"state":"withdrawn","table":"gone"}"#,
+            ),
+            record(
+                2,
+                "16412",
+                r#"{"chunks":[[0,3]],"next_index":4294967301,"relation_oid":16412,"requested_lsn":"0/0","schema":"public","snapshot_lsn":"0/1ACB110","state":"copying","table":"orders"}"#,
+            ),
+            // Under another table's key, and a state there is none of.
+            record(
+                3,
+                "16420",
+                r#"{"chunks":[],"next_index":4294967301,"relation_oid":16412,"requested_lsn":null,"schema":"public","snapshot_lsn":"0/1ACB110","state":"done","table":"orders"}"#,
+            ),
+            record(
+                4,
+                "16412",
+                r#"{"chunks":[],"next_index":4294967301,"relation_oid":16412,"requested_lsn":null,"schema":"public","snapshot_lsn":"0/1ACB110","state":"finished","table":"orders"}"#,
+            ),
+        ];
+        let mut outcome = Outcome {
+            problems: KINDS.iter().map(|kind| (*kind, 0)).collect(),
+            ..Outcome::default()
+        };
+        assert_eq!(
+            snapshots("lab.snapshots", &records, &mut outcome),
+            "16412\tpublic\torders\tcopying\t0/1ACB110\t[[0,3]]\t4294967301\t0/0\n\
+             16420\tpublic\tgone\twithdrawn\t\\N\t[]\t\\N\t0/0\n"
+        );
+        let malformed = outcome
+            .problems
+            .iter()
+            .find(|(kind, _)| *kind == "malformed");
+        assert_eq!(malformed, Some(&("malformed", 2)));
     }
 }

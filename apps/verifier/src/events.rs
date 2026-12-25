@@ -49,8 +49,10 @@ pub fn start(source: &mut Client, work: &mut Client) -> Result<String> {
          CREATE SCHEMA verifier_ref;
          -- The reference holds the transactions that committed in [from_lsn, upto_lsn).
          CREATE TABLE verifier_ref.range (from_lsn pg_lsn NOT NULL, upto_lsn pg_lsn NOT NULL);
-         -- ord: the place of the transaction in the order of commits.
-         CREATE UNLOGGED TABLE verifier_ref.transactions (xid bigint PRIMARY KEY, ord bigint NOT NULL);
+         -- ord: the place of the transaction in the order of commits. end_lsn: where its
+         -- commit record ends.
+         CREATE UNLOGGED TABLE verifier_ref.transactions (
+           xid bigint PRIMARY KEY, ord bigint NOT NULL, end_lsn pg_lsn NOT NULL);
          CREATE UNLOGGED TABLE verifier_ref.changes (
            xid bigint NOT NULL, seq integer NOT NULL, tbl text NOT NULL, op text NOT NULL,
            key jsonb, before jsonb, after jsonb, unchanged jsonb, flags jsonb)",
@@ -259,8 +261,8 @@ fn load(
     let mut tx = work.transaction()?;
     let reader = source
         .copy_out(&format!(
-            "COPY (SELECT data FROM pg_logical_slot_peek_changes('{SLOT}', '{upto}', NULL, \
-             'include-xids', '1')) TO STDOUT"
+            "COPY (SELECT lsn::text || ' ' || data FROM pg_logical_slot_peek_changes('{SLOT}', \
+             '{upto}', NULL, 'include-xids', '1')) TO STDOUT"
         ))
         .context("reading the reference slot")?;
     let mut writer =
@@ -272,9 +274,11 @@ fn load(
     let mut row = String::new();
     for data in BufReader::new(reader).lines() {
         let data = unescape(&data?);
+        // The position of a COMMIT is the end of the commit record.
+        let (lsn, data) = data.split_once(' ').context("a line without a position")?;
         // The place the next change of a published table has in its transaction.
         let at = open.map(|(xid, seq)| (xid, seq + 1));
-        match decoding::line_at(&data, &catalog, at).with_context(|| format!("line {data:.200}"))? {
+        match decoding::line_at(data, &catalog, at).with_context(|| format!("line {data:.200}"))? {
             Line::Begin(xid) => {
                 ensure!(open.is_none(), "BEGIN {xid} inside a transaction");
                 open = Some((xid, 0));
@@ -286,7 +290,7 @@ fn load(
                 if seq > 0 {
                     ord += 1;
                     count += 1;
-                    transactions.push_str(&format!("{xid}\t{ord}\n"));
+                    transactions.push_str(&format!("{xid}\t{ord}\t{lsn}\n"));
                 }
             }
             Line::Changes(found) => {
@@ -321,7 +325,7 @@ fn load(
     }
     ensure!(open.is_none(), "the reference ends inside a transaction");
     writer.finish().context("storing the reference")?;
-    let mut writer = tx.copy_in("COPY verifier_ref.transactions (xid, ord) FROM STDIN")?;
+    let mut writer = tx.copy_in("COPY verifier_ref.transactions (xid, ord, end_lsn) FROM STDIN")?;
     writer.write_all(transactions.as_bytes())?;
     writer.finish()?;
     tx.execute(
@@ -366,6 +370,10 @@ pub struct Outcome {
     different: i64,
     /// Transactions both have, at different places in the order of commits.
     misordered: i64,
+    /// Decoded by the server and rightly not in the sink: committed between the request for
+    /// the snapshot of their table and the snapshot. Not a difference; one of them in the
+    /// sink is `extra`.
+    before_snapshot: i64,
     examples: Vec<String>,
 }
 
@@ -380,7 +388,8 @@ impl fmt::Display for Outcome {
         writeln!(
             f,
             "events from={} upto={} reference_transactions={} reference_events={} \
-             sink_transactions={} sink_events={} missing={} extra={} different={} misordered={}",
+             sink_transactions={} sink_events={} missing={} extra={} different={} misordered={} \
+             before_snapshot={}",
             self.from,
             self.upto,
             self.reference_transactions,
@@ -390,7 +399,8 @@ impl fmt::Display for Outcome {
             self.missing,
             self.extra,
             self.different,
-            self.misordered
+            self.misordered,
+            self.before_snapshot
         )?;
         for example in &self.examples {
             writeln!(f, "{example}")?;
@@ -428,12 +438,35 @@ mod sink {
                                                  'restart_identity', e.event->'restart_identity') END
              FROM public.row_events e
              JOIN public.row_schemas s ON s.relation_oid = e.relation_oid AND s.version = e.schema_version
-             WHERE e.commit_lsn >= '{from}' AND e.commit_lsn < '{upto}'"
+             WHERE e.commit_lsn >= '{from}' AND e.commit_lsn < '{upto}'
+               AND e.event->>'op' NOT IN ('READ', 'SNAPSHOT_BEGIN', 'SNAPSHOT_END')"
         )
     }
+
+    /// The tables that had a snapshot, and where the last one was made.
+    pub const SNAPSHOTS: &str =
+        "SELECT quote_ident(schema_name) || '.' || quote_ident(table_name), snapshot_lsn,
+                coalesce(requested_lsn, '0/0')
+         FROM public.row_snapshots WHERE state = 'done'";
 }
 
 const COMPARE: &str = "
+-- A change that committed between the request for the last snapshot of its table and that
+-- snapshot is in the rows of the snapshot, and the pipeline must leave it out. What
+-- committed before the request was stored before it and must be there. Both positions lie
+-- between WAL records, and the reference has the end of a commit record where the pipeline
+-- compares its beginning: 'ends after the request, and at or before the snapshot'.
+CREATE UNLOGGED TABLE verifier_ref.left_out AS
+SELECT r.xid, r.tbl, count(*) AS changes FROM verifier_ref.changes r
+JOIN verifier_ref.transactions t USING (xid)
+JOIN verifier_ref.snapshots p ON p.tbl = r.tbl AND t.end_lsn > p.requested_lsn AND t.end_lsn <= p.from_lsn
+GROUP BY r.xid, r.tbl;
+-- What the sink must hold, with the places the changes then have in their transactions.
+CREATE UNLOGGED TABLE verifier_ref.expected AS
+SELECT r.xid, row_number() OVER (PARTITION BY r.xid ORDER BY r.seq)::integer AS seq,
+       r.tbl, r.op, r.key, r.before, r.after, r.unchanged, r.flags
+FROM verifier_ref.changes r
+WHERE NOT EXISTS (SELECT FROM verifier_ref.left_out l WHERE l.xid = r.xid AND l.tbl = r.tbl);
 CREATE UNLOGGED TABLE verifier_ref.differences AS
 SELECT CASE WHEN s.xid IS NULL THEN 'missing' WHEN r.xid IS NULL THEN 'extra' ELSE 'different' END AS kind,
        coalesce(r.xid, s.xid) AS xid, coalesce(r.seq, s.seq) AS seq,
@@ -441,7 +474,7 @@ SELECT CASE WHEN s.xid IS NULL THEN 'missing' WHEN r.xid IS NULL THEN 'extra' EL
                  'after=' || r.after::text, 'unchanged=' || r.unchanged::text, r.flags::text) AS reference,
        concat_ws(' ', s.tbl, s.op, 'key=' || s.key::text, 'before=' || s.before::text,
                  'after=' || s.after::text, 'unchanged=' || s.unchanged::text, s.flags::text) AS sink
-FROM verifier_ref.changes r FULL JOIN verifier_ref.sink s ON r.xid = s.xid AND r.seq = s.seq
+FROM verifier_ref.expected r FULL JOIN verifier_ref.sink s ON r.xid = s.xid AND r.seq = s.seq
 WHERE r.xid IS NULL OR s.xid IS NULL OR r.tbl IS DISTINCT FROM s.tbl OR r.op IS DISTINCT FROM s.op
    OR r.key IS DISTINCT FROM s.key
    -- The plugin leaves the NULL columns out of an old row; a column that is absent there
@@ -523,12 +556,25 @@ fn compare(
         .get(0);
 
     work.batch_execute(
-        "DROP TABLE IF EXISTS verifier_ref.sink, verifier_ref.differences, verifier_ref.misordered;
+        "DROP TABLE IF EXISTS verifier_ref.sink, verifier_ref.differences, verifier_ref.misordered,
+           verifier_ref.snapshots, verifier_ref.left_out, verifier_ref.expected;
          CREATE UNLOGGED TABLE verifier_ref.sink (
            xid bigint NOT NULL, seq integer NOT NULL, commit_lsn pg_lsn NOT NULL, tbl text NOT NULL,
-           op text NOT NULL, key jsonb, before jsonb, after jsonb, unchanged jsonb, flags jsonb)",
+           op text NOT NULL, key jsonb, before jsonb, after jsonb, unchanged jsonb, flags jsonb);
+         CREATE UNLOGGED TABLE verifier_ref.snapshots (
+           tbl text NOT NULL, from_lsn pg_lsn NOT NULL, requested_lsn pg_lsn NOT NULL)",
     )?;
     copy(sink, &sink::events(&from, &upto), work, "verifier_ref.sink")?;
+    // A sink from before there were snapshots, or the copy of a Kafka sink, has no record.
+    let recorded: bool = sink
+        .query_one(
+            "SELECT to_regclass('public.row_snapshots') IS NOT NULL",
+            &[],
+        )?
+        .get(0);
+    if recorded {
+        copy(sink, sink::SNAPSHOTS, work, "verifier_ref.snapshots")?;
+    }
     work.batch_execute(COMPARE).context("comparing")?;
 
     let counts = work.query_one(
@@ -539,7 +585,8 @@ fn compare(
                 (SELECT count(*) FROM verifier_ref.differences WHERE kind = 'missing'),
                 (SELECT count(*) FROM verifier_ref.differences WHERE kind = 'extra'),
                 (SELECT count(*) FROM verifier_ref.differences WHERE kind = 'different'),
-                (SELECT count(*) FROM verifier_ref.misordered)",
+                (SELECT count(*) FROM verifier_ref.misordered),
+                (SELECT coalesce(sum(changes), 0)::bigint FROM verifier_ref.left_out)",
         &[],
     )?;
     let mut examples = vec![];
@@ -572,6 +619,7 @@ fn compare(
         extra: counts.get(5),
         different: counts.get(6),
         misordered: counts.get(7),
+        before_snapshot: counts.get(8),
         examples,
     })
 }
@@ -623,13 +671,15 @@ mod tests {
             extra: 0,
             different: 0,
             misordered: 0,
+            before_snapshot: 3,
             examples: vec![],
         };
         assert!(outcome.matches());
         assert_eq!(
             outcome.to_string(),
             "events from=0/10 upto=0/20 reference_transactions=1 reference_events=2 \
-             sink_transactions=1 sink_events=2 missing=0 extra=0 different=0 misordered=0\n"
+             sink_transactions=1 sink_events=2 missing=0 extra=0 different=0 misordered=0 \
+             before_snapshot=3\n"
         );
         for field in 0..4 {
             let mut one = Outcome {

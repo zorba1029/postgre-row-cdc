@@ -10,6 +10,14 @@
 //! This is the one comparison that does not lean on the server's logical decoding: the
 //! journal is written by the client that sent the SQL. A transaction whose connection was
 //! lost while it committed has an unknown outcome and is not judged.
+//!
+//! With a snapshot (notes/v0.7-spec.md 4) a transaction that committed before the snapshot
+//! was made is not delivered as it happened: the sink holds the rows it left, as `READ`
+//! events, and those only as far as nothing overwrote them since. `run` is told when the
+//! journals are of such a load (`before`), and then takes a committed transaction whose
+//! marker row no change delivered for one from before the snapshot: it need not be there,
+//! and a statement of it may have left fewer rows than it wrote, not more. In both modes a
+//! transaction is either in the snapshot or in the changes, never in both (`split`).
 use crate::state::copy;
 use anyhow::{Context, Result};
 use postgres::Client;
@@ -23,20 +31,33 @@ use std::{
 
 const EXAMPLES: i64 = 5;
 
-/// Rows written to the sink per `origin`; a DELETE has no row after it and is not counted.
-const SINK_ORIGINS: &str = "SELECT event->'after'->>'origin', count(*) FROM public.row_events
-     WHERE event->'after'->>'origin' IS NOT NULL GROUP BY 1";
+/// Rows written to the sink per `origin`, and how many of them a snapshot read; a DELETE has
+/// no row after it and is not counted. Only the last snapshot of a table counts: one that
+/// was given up left rows that are read again.
+const SINK_ORIGINS: &str = "WITH last AS (
+       SELECT DISTINCT ON (relation_oid) relation_oid, commit_lsn, event_index
+       FROM public.row_events WHERE event->>'op' = 'SNAPSHOT_BEGIN'
+       ORDER BY relation_oid, commit_lsn DESC, event_index DESC)
+     SELECT e.event->'after'->>'origin', count(*), count(*) FILTER (WHERE e.event->>'op' = 'READ')
+     FROM public.row_events e LEFT JOIN last l ON l.relation_oid = e.relation_oid
+     WHERE e.event->'after'->>'origin' IS NOT NULL
+       AND (e.event->>'op' <> 'READ' OR (e.commit_lsn, e.event_index) > (l.commit_lsn, l.event_index))
+     GROUP BY 1";
 
+/// `{before}` is `true` when the journals are of a load that ran before a snapshot.
 const COMPARE: &str = r"
 -- origin -> the transaction it names: the marker itself, or the marker and `.n<statement>`.
 CREATE UNLOGGED TABLE verifier_work.journal_sink AS
-SELECT origin, n, regexp_replace(origin, '\.n\d+$', '') AS marker FROM verifier_work.sink_origins;
+SELECT origin, n, reads, regexp_replace(origin, '\.n\d+$', '') AS marker FROM verifier_work.sink_origins;
+-- The transactions whose marker row a change delivered: they committed after the snapshot.
+CREATE UNLOGGED TABLE verifier_work.journal_streamed AS
+SELECT origin AS marker FROM verifier_work.journal_sink WHERE origin = marker AND n > reads;
 CREATE UNLOGGED TABLE verifier_work.journal_differences AS
 -- A committed transaction whose marker row is not in the sink, or is there more than once.
 SELECT CASE WHEN s.n IS NULL THEN 'missing' ELSE 'duplicated' END AS kind, t.marker AS origin,
        1::bigint AS expected, coalesce(s.n, 0) AS found
 FROM verifier_work.journal_transactions t LEFT JOIN verifier_work.journal_sink s ON s.origin = t.marker
-WHERE t.outcome = 'committed' AND s.n IS DISTINCT FROM 1
+WHERE t.outcome = 'committed' AND s.n IS DISTINCT FROM 1 AND (s.n IS NOT NULL OR NOT {before})
 UNION ALL
 -- Anything of a transaction that was rolled back.
 SELECT 'rolled_back_present', s.origin, 0, s.n
@@ -52,7 +73,18 @@ JOIN verifier_work.journal_transactions t USING (marker)
 LEFT JOIN verifier_work.journal_sink s ON s.origin = st.origin
 WHERE t.outcome = 'committed' AND st.n > 1
   AND CASE WHEN st.undone THEN s.n IS NOT NULL
+           WHEN {before} AND NOT EXISTS (SELECT FROM verifier_work.journal_streamed d WHERE d.marker = t.marker)
+             THEN st.writes AND st.rows IS NOT NULL AND st.rows < coalesce(s.n, 0)
            ELSE st.writes AND st.rows IS NOT NULL AND st.rows <> coalesce(s.n, 0) END
+UNION ALL
+-- A transaction of which a snapshot read rows and the changes delivered rows.
+SELECT 'split', s.origin, 0, s.n
+FROM verifier_work.journal_sink s
+JOIN verifier_work.journal_transactions t USING (marker)
+LEFT JOIN verifier_work.journal_sink m ON m.origin = s.marker
+WHERE t.outcome = 'committed'
+  AND (s.reads > 0 AND coalesce(m.n - m.reads, 0) > 0
+       OR s.n > s.reads AND coalesce(m.reads, 0) > 0 AND m.n = m.reads)
 UNION ALL
 -- A transaction of one of the journal's runs that the journal does not know.
 SELECT 'unrecorded', s.origin, 0, s.n
@@ -66,18 +98,21 @@ pub struct Outcome {
     committed: i64,
     rolled_back: i64,
     unknown: i64,
+    /// Committed transactions taken for ones from before the snapshot.
+    before: Option<i64>,
     /// `(kind, count)` for every kind, also those without a difference.
     differences: Vec<(&'static str, i64)>,
     examples: Vec<String>,
 }
 
-const KINDS: [&str; 6] = [
+const KINDS: [&str; 7] = [
     "missing",
     "duplicated",
     "rolled_back_present",
     "undone_present",
     "statement_rows",
     "unrecorded",
+    "split",
 ];
 
 impl Outcome {
@@ -95,6 +130,9 @@ impl fmt::Display for Outcome {
         )?;
         for (kind, count) in &self.differences {
             write!(f, " {kind}={count}")?;
+        }
+        if let Some(before) = self.before {
+            write!(f, " before_snapshot={before}")?;
         }
         writeln!(f)?;
         for example in &self.examples {
@@ -137,16 +175,23 @@ fn rows(line: &str, transactions: &mut String, statements: &mut String) -> Resul
     Ok(())
 }
 
-pub fn run(files: &[PathBuf], sink: &mut Client, work: &mut Client) -> Result<Outcome> {
+pub fn run(
+    files: &[PathBuf],
+    before: bool,
+    sink: &mut Client,
+    work: &mut Client,
+) -> Result<Outcome> {
     work.batch_execute(
         "CREATE SCHEMA IF NOT EXISTS verifier_work;
          DROP TABLE IF EXISTS verifier_work.journal_transactions, verifier_work.journal_statements,
-           verifier_work.sink_origins, verifier_work.journal_sink, verifier_work.journal_differences;
+           verifier_work.sink_origins, verifier_work.journal_sink, verifier_work.journal_differences,
+           verifier_work.journal_streamed;
          CREATE UNLOGGED TABLE verifier_work.journal_transactions (marker text PRIMARY KEY, outcome text NOT NULL);
          CREATE UNLOGGED TABLE verifier_work.journal_statements (
            marker text NOT NULL, n integer NOT NULL, origin text NOT NULL, undone boolean NOT NULL,
            writes boolean NOT NULL, rows bigint);
-         CREATE UNLOGGED TABLE verifier_work.sink_origins (origin text NOT NULL, n bigint NOT NULL)",
+         CREATE UNLOGGED TABLE verifier_work.sink_origins (
+           origin text NOT NULL, n bigint NOT NULL, reads bigint NOT NULL)",
     )
     .context("creating the work tables")?;
     let (mut transactions, mut statements) = (String::new(), String::new());
@@ -168,7 +213,20 @@ pub fn run(files: &[PathBuf], sink: &mut Client, work: &mut Client) -> Result<Ou
             .with_context(|| format!("storing {table}"))?;
     }
     copy(sink, SINK_ORIGINS, work, "verifier_work.sink_origins")?;
-    work.batch_execute(COMPARE).context("comparing")?;
+    work.batch_execute(&COMPARE.replace("{before}", &before.to_string()))
+        .context("comparing")?;
+    let before = match before {
+        false => None,
+        true => Some(
+            work.query_one(
+                "SELECT count(*) FROM verifier_work.journal_transactions t
+                 WHERE t.outcome = 'committed' AND NOT EXISTS (
+                   SELECT FROM verifier_work.journal_streamed d WHERE d.marker = t.marker)",
+                &[],
+            )?
+            .get(0),
+        ),
+    };
 
     let counts = work.query_one(
         "SELECT count(*), count(*) FILTER (WHERE outcome = 'committed'),
@@ -202,6 +260,7 @@ pub fn run(files: &[PathBuf], sink: &mut Client, work: &mut Client) -> Result<Ou
         committed: counts.get(1),
         rolled_back: counts.get(2),
         unknown: counts.get(3),
+        before,
         differences,
         examples,
     })
@@ -255,6 +314,7 @@ mod tests {
             committed: 2,
             rolled_back: 1,
             unknown: 0,
+            before: None,
             differences: KINDS.iter().map(|kind| (*kind, 0)).collect(),
             examples: vec![],
         };
@@ -262,8 +322,12 @@ mod tests {
         assert_eq!(
             outcome.to_string(),
             "journal transactions=3 committed=2 rolled_back=1 unknown=0 missing=0 duplicated=0 \
-             rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0\n"
+             rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0\n"
         );
+        outcome.before = Some(2);
+        assert!(outcome
+            .to_string()
+            .ends_with(" split=0 before_snapshot=2\n"));
         outcome.differences[2].1 = 1;
         assert!(!outcome.matches());
     }

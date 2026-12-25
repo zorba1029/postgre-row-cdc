@@ -630,6 +630,7 @@ pub async fn stored(config: Arc<Config>) -> Result<Stored, Error> {
                 source: SourceId::new(text("system")?, text("database")?),
                 timeline: record["timeline"].as_u64().ok_or_else(bad)? as u32,
                 checkpoint: parse_lsn(text("end_lsn")?).ok_or_else(bad)?,
+                snapshots: vec![],
             },
             holder: Some(Holder {
                 generation: record["generation"].as_u64().ok_or_else(bad)?,
@@ -659,7 +660,7 @@ pub async fn initialise(config: Arc<Config>) -> Result<(), Error> {
 pub fn event(shape: &Shape, transaction: u64, row: u64) -> RowEvent {
     RowEvent {
         position: Shape::commit_lsn(transaction),
-        index: row as u32,
+        index: row as u64,
         tx: Some(TxInfo {
             xid: 1000 + transaction as u32,
             commit_time: Shape::commit_time(transaction),

@@ -97,7 +97,7 @@ fn catalog(source: &mut Client) -> Result<HashMap<u32, Value>> {
                                                                           ELSE i.indisprimary END)
                                  END) ORDER BY a.attnum)::text
                  FROM pg_attribute a
-                 WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped)
+                 WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = '')
          FROM pg_publication_tables p
          JOIN pg_namespace n ON n.nspname = p.schemaname
          JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = p.tablename
