@@ -50,6 +50,9 @@ pub enum Violation {
         recorded: usize,
         expected: usize,
     },
+    /// What the pipeline said of its work (notes/v0.8-spec.md 3.2) is not what happened: it
+    /// reported a commit beyond the position the sink holds.
+    Measured { end: Lsn, checkpoint: Lsn },
     /// The snapshot of a table (notes/v0.7-spec.md 3.1) is not what the server showed, or
     /// its events and the sink's record of it do not fit each other.
     Snapshot { oid: u32, what: &'static str },
@@ -365,6 +368,18 @@ pub fn check(world: &World, limit: usize) -> Vec<Violation> {
             confirmed: state.confirmed,
             end,
         });
+    }
+    // A commit is reported when the sink said that it is durable, and the sink's position
+    // never moves back (S3).
+    for measured in &state.measured {
+        if let cdc_core::Measured::Committed { end, .. } = measured {
+            if *end > state.checkpoint.max(state.durable) {
+                violations.push(Violation::Measured {
+                    end: *end,
+                    checkpoint: state.checkpoint,
+                });
+            }
+        }
     }
     violations
 }

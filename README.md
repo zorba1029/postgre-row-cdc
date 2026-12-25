@@ -40,8 +40,8 @@ Debezium은 도달하려는 수준의 기준이다. 출력 형식을 지금 맞�
 | 초기 스냅샷 | 두 Sink에서 처음 시작할 때, 읽기 연결 여럿, 중단 뒤 테이블 단위로 재개, 테이블을 지정한 재스냅샷(`cdc snapshot`) | 증분 스냅샷 (v1.0 이후) |
 | Kafka 전달 | 엔진의 커밋 하나가 Kafka 트랜잭션 하나. 테이블별 토픽, 키는 행의 식별자. `read_committed` 소비자에게 중복이 없다 | 삭제 표식(tombstone), 여러 브로커와 복제에서의 검증, Debezium 호환 형식 (Phase 10) |
 | 전달 보장 | 최소 한 번. 모든 이벤트에 키 `(commit_lsn, event_index)` | exactly-once (v1.0 이후) |
-| 장애 복구 | 저장이 확인된 위치에서 재시작, 일시 오류의 재시도, 시작할 때 원본과 Sink의 짝 검사, Sink마다 파이프라인 하나 | 원본의 장애 조치 뒤 재개, 엔진의 고가용성 (Phase 8에서 조사) |
-| 운영 | 환경 변수 설정, 로그 | 설정 파일, 지표, 상태 조회, 운영 중 대조 (Phase 8). TLS와 인증 |
+| 장애 복구 | 저장이 확인된 위치에서 재시작, 일시 오류의 재시도, 시작할 때 원본과 Sink의 짝 검사, Sink마다 파이프라인 하나 | 원본의 장애 조치 뒤 재개, 엔진의 고가용성. 조사했고 구현하지 않았다([notes/failover-report.md](notes/failover-report.md)) |
+| 운영 | 설정 파일(TOML)과 환경 변수, 슬롯과 Publication의 이름, 지표(Prometheus 형식)와 `/health`, JSON 로그, `cdc status`, 쓰기를 멈추지 않는 대조(`verifier state --online`), PostgreSQL과 Kafka 접속의 TLS, 파일의 비밀번호 ([notes/operations.md](notes/operations.md)) | 실행 중 설정 변경, 관리 주소의 인증, 클라이언트 인증서, 건수와 체크섬만의 가벼운 대조 |
 | 성능 | 지연과 처리량의 측정([notes/measurement.md](notes/measurement.md)) | 병목 분석, 72시간 실행, Debezium과의 비교 측정 (Phase 9) |
 | 소스 | PostgreSQL 15–19 | MySQL (v1.0 이후) |
 | 변환과 생태계 | 없음 | Kafka Connect의 변환(SMT)에 해당하는 기능과 다른 도구와의 연동은 미정이다. 진행 결과를 보고 정한다 |
@@ -55,8 +55,8 @@ Debezium은 도달하려는 수준의 기준이다. 출력 형식을 지금 맞�
 | 4 | 소스와 Sink의 분리, Sink 계약, `verifier`, 부하 생성기, 고장 주입 | 완료 |
 | 5 | 여러 테이블, 복제 식별자, 타입, 스키마 변경, PostgreSQL 15–19 | 완료 |
 | 6 | Kafka Sink | 완료 |
-| 7 | 초기 스냅샷 | 완료 ([notes/v0.7-spec.md](notes/v0.7-spec.md), [notes/dev-log-v0.7.md](notes/dev-log-v0.7.md)) |
-| 8 | 운영 기능: 설정, 지표, 상태 조회, 운영 중 대조 | 계획 |
+| 7 | 초기 스냅샷 | 완료 |
+| 8 | 운영 기능: 설정, 지표, 상태 조회, 운영 중 대조, TLS | 완료 ([notes/v0.8-spec.md](notes/v0.8-spec.md), [notes/dev-log-v0.8.md](notes/dev-log-v0.8.md), [notes/operations.md](notes/operations.md)) |
 | 9 | 성능과 장시간 검증, Debezium과의 비교 측정 | 계획 |
 | 10 | v1.0 릴리스 후보: Debezium 호환 인코더, 보안 점검, 운영 문서 | 계획 |
 
@@ -209,21 +209,23 @@ Cargo 워크스페이스다. 실행 파일은 `cdc`(v0.2까지의 이름은 `con
 
 | 경로 | 내용 |
 |---|---|
-| `crates/cdc-core` | 공용 타입(`Change`, `Relation` 등)과 인터페이스(`Source`, `Sink`, `Connector`, `Snapshot`), 스냅샷의 진행 상태(`Progress`). 표준 라이브러리에만 의존한다 |
+| `crates/cdc-core` | 공용 타입(`Change`, `Relation` 등)과 인터페이스(`Source`, `Sink`, `Connector`, `Snapshot`, 측정값을 받는 `Meter`), 스냅샷의 진행 상태(`Progress`), 슬롯과 Publication의 이름. 표준 라이브러리에만 의존한다 |
 | `crates/cdc-engine` | Receiver Actor, Sink Actor, Supervisor, 스냅샷 단계. DB 드라이버에 의존하지 않는다 |
 | `crates/source-postgres` | 복제 스트림(`PgSource`), pgoutput 디코더, 슬롯 상태 조회, 초기 스냅샷(`PgSnapshot`: 슬롯 생성, 내보낸 스냅샷으로 테이블 읽기) |
 | `crates/sink-postgres` | 결과 저장(`PgSink`): 이벤트, 스키마 버전, 체크포인트, 스냅샷의 진행 상태 |
 | `crates/cdc-json` | 이벤트와 스키마 버전을 JSON으로 바꾼다(형식 2). 레코드를 저장하는 Sink에 주는 `JsonEncoder` |
 | `crates/sink-kafka` | Kafka Sink(`KafkaSink`): 커밋 하나가 Kafka 트랜잭션 하나, 테이블마다 토픽, 위치 토픽과 스키마 토픽과 스냅샷 토픽 |
-| `crates/cdc-telemetry` | 로그 초기화 |
+| `crates/cdc-telemetry` | 로그 초기화(텍스트, JSON), 지표의 집계와 Prometheus 텍스트 |
+| `crates/pg-connect` | PostgreSQL 접속의 TLS: URL의 `sslmode`와 `sslrootcert`. 파이프라인, `verifier`, `producer`가 함께 쓴다 |
 | `crates/cdc-testkit` | 시험용: 가짜 소스, 메모리 Sink, 메모리 스냅샷 원천, 고장 주입, 불변식 검사기. DB 없이 엔진을 실행한다 |
-| `apps/cdc` | CLI, 소스와 Sink의 조합(`PgConnector`, `KafkaConnector`), `setup`, `tap` |
+| `apps/cdc` | CLI, 설정 파일, 소스와 Sink의 조합(`PgConnector`, `KafkaConnector`), `setup`, `tap`, `status`, 실행 중의 `/metrics`, `/status`, `/health` |
 | `apps/producer` | 주문 생성기. `load`는 시드로 정해지는 부하를 만들고 트랜잭션마다 결과를 기록한다 |
-| `apps/verifier` | Sink를 원본과 대조한다: 최종 상태, 건별(`test_decoding` 기준 슬롯), 부하 기록, 스키마 기록, 스냅샷. Kafka Sink는 직접 읽어 사본을 만든 뒤 대조한다. 엔진의 코드를 쓰지 않는다 |
+| `apps/verifier` | Sink를 원본과 대조한다: 최종 상태(쓰기가 멈춘 뒤, 또는 `--online`으로 쓰는 중에), 건별(`test_decoding` 기준 슬롯), 부하 기록, 스키마 기록, 스냅샷. Kafka Sink는 직접 읽어 사본을 만든 뒤 대조한다. 엔진의 코드를 쓰지 않는다 |
 | `experiments/kafka-contract` | Sink 계약을 Kafka에서 확인한 실험. 워크스페이스 밖이다 |
+| `experiments/*-precheck`, `experiments/failover` | 각 단계의 설계 전에 PostgreSQL과 Kafka에 물은 것, 장애 조치의 조사 |
 | `sql/` | `source.sql`(실습 테이블 넷과 Publication), `sink.sql`(이벤트, 스키마 버전, 체크포인트, 스냅샷의 진행 상태), `sink-instance.sql` |
 
-현재 단계의 스펙은 [notes/v0.7-spec.md](notes/v0.7-spec.md), 단계별 기록은 [notes/dev-log-v0.7.md](notes/dev-log-v0.7.md), 검증과 측정이 출력한 결과 줄은 [notes/results-v0.7.md](notes/results-v0.7.md)에 있다. 이전 단계의 문서도 `notes/`에 있다.
+현재 단계의 스펙은 [notes/v0.8-spec.md](notes/v0.8-spec.md), 단계별 기록은 [notes/dev-log-v0.8.md](notes/dev-log-v0.8.md), 검증과 측정이 출력한 결과 줄은 [notes/results-v0.8.md](notes/results-v0.8.md)에 있다. 실험실 밖에서 실행하는 방법은 [notes/operations.md](notes/operations.md)에 있다. 이전 단계의 문서도 `notes/`에 있다.
 
 ## 자동 검증
 
@@ -245,20 +247,21 @@ DB 없이 실행하는 고장 시뮬레이션은 `make sim SEEDS=5000`이다. �
 | 명령 | 내용 |
 |---|---|
 | `make verify` | 임시 컨테이너(포트 55433, 55443)에서 재연결, 역압력, 강제 종료, 슬롯 무효화, 100만 행 트랜잭션, 맞지 않는 Sink의 거부, 실행 하나 제한, 응답 없는 서버, 유휴 10분, 여러 테이블과 식별자와 TRUNCATE, 스키마 변경, 시드 부하를 검사한다. 약 17분 걸린다. `ONLY="4 6 load"`로 일부만, `BIG_ROWS=100000 ROUNDS=6 QUIET_SECS=120`으로 줄여 실행한다 |
-| `make verifier-check` | 이벤트, 스키마 기록, 스냅샷과 그 진행 상태를 일부러 손상시켜 `verifier`의 검사가 각각 검출하는지 본다 |
+| `make verifier-check` | 이벤트, 스키마 기록, 스냅샷과 그 진행 상태를 일부러 손상시켜 `verifier`의 검사가 각각 검출하는지 본다. 운영 중 대조(`state --online`)는 진행 중인 트랜잭션을 둔 채로 손상시킨다 |
+| `make ops` | 운영 기능(포트 55531–55536): 설정의 우선순위와 거부, 다른 이름의 슬롯과 Publication으로 처음 시작부터 대조까지(두 Sink), `/metrics`의 합과 지연, `cdc status`의 출력과 종료 코드, 조용한 파이프라인의 유휴 확인, 부하와 강제 종료 중의 운영 중 대조(두 Sink), TLS만 받는 PostgreSQL과 TLS와 SCRAM만 받는 Kafka. 약 10분. `ONLY="names status"`로 일부만 |
 | `make snapshot` | 초기 스냅샷(포트 55451, 55452): 슬롯 없이 처음 시작해 기존 행을 읽고 이어서 변경을 받는다. 식별자 네 가지와 타입 전부, `CDC_SNAPSHOT=never`, 스냅샷과 읽기 사이의 DDL, 읽기 연결 사이에서 기다리는 DDL(`wait`), 스냅샷 전과 도중과 뒤의 부하, 원본에 쓰는 것, 처음 시작의 일곱 지점에서 강제 종료한 뒤의 재개(`crash`), `cdc snapshot`으로 테이블을 다시 읽기(`again`: 행을 바꾸는 DDL 뒤, 나중에 발행한 테이블, 도중의 종료, `--all`, 삭제된 테이블, 거부되는 요청). 약 7분 |
 | `make snapshot-faults` | 스냅샷 도중의 고장(포트 55511–55515, Toxiproxy): 읽기 연결 종료, 원본 재시작, Sink 단절, 두 번째 파이프라인, 지연과 연결 초기화, 열린 트랜잭션이 있을 때의 시작. 끝난 테이블은 다시 읽지 않고 읽던 테이블은 새 스냅샷으로 다시 읽는다. 약 7분. CI에 없다 |
 | `make snapshot-bench` | 스냅샷의 측정(포트 55453, 55454): 읽기 연결 1, 2, 4, 8개의 시간(Sink가 있을 때와 없을 때), 청크 크기, 서버의 `COPY` 단독, 붙잡힌 WAL, Sink를 멈춘 동안의 메모리. 약 7분. CI에 없다 |
 | `make faults` | 부하(DDL 포함)가 계속 쓰는 동안 엔진 종료, 서버 재시작, 네트워크 고장(Toxiproxy)을 차례로 주고 네 검사를 한다. 약 12분 |
 | `make bench` | 릴리스 빌드로 지연, 유휴 비용, 적재 처리량을 측정한다. `RTT_MS=20`은 엔진과 각 서버 사이에 왕복 지연을 준다. 결과는 [notes/measurement.md](notes/measurement.md) |
 | `make round-trips` | 왕복 지연을 준 실행과 주지 않은 실행의 지연을 비교해 Sink 트랜잭션이 왕복 2회인지 본다 |
-| `make versions` | PostgreSQL 15–19 각각에서 `verifier-check`, 줄인 `verify`, `faults`, `snapshot`을 실행한다. 버전 하나에 약 24분. `PG_VERSION=16 make verify`처럼 한 버전만 줄 수도 있다 |
+| `make versions` | PostgreSQL 15–19 각각에서 `verifier-check`, 줄인 `verify`, `faults`, `snapshot`, `ops`를 실행한다. 버전 하나에 약 36분. `PG_VERSION=16 make verify`처럼 한 버전만 줄 수도 있다 |
 | `make kafka-sink` | Kafka Sink를 임시 소스와 브로커(포트 55439, 55449, 55497–55499)에서 확인한다: 브로커에서의 Sink 계약, 느린 브로커에서 트랜잭션 도중에 만든 토픽(`new`), 초기화와 시작 검사, 키와 파티션과 TRUNCATE와 스키마 버전, 네 중단 지점, 묶음 상한, 다른 파이프라인의 인수, 그리고 `verifier`가 Kafka를 읽어 하는 검사(`multi`, 파티션 1개와 3개에서의 `load`, 손상 검출 `damage`), 초기 스냅샷(`snapshot`: 부하 중에 슬롯 없이 처음 시작, `cdc snapshot`과 도중의 종료, 한 파티션에만 있는 표식). 약 20분 |
 | `make kafka-faults` | Kafka 경로의 고장 주입(포트 55461–55467): 부하가 계속되는 동안 파이프라인 강제 종료, 원본과 브로커의 재시작, 네트워크 단절과 지연, 다른 파이프라인의 인수를 일으키고, 브로커를 멈춘 채 100만 행 트랜잭션을 넣는다. 끝에 `verifier`가 Kafka를 읽어 검사한다. 그 뒤 모든 테이블을 다시 요청하고(`snapshot`), 읽는 도중에 파이프라인을 강제 종료하고 브로커를 재시작한다. 약 30분 |
 | `make kafka-bench` | Kafka 경로의 지연, 유휴 비용, 적재 처리량을 릴리스 빌드로 측정한다(포트 55468, 55469, 55481–55483). `BATCHES="1 1000"`은 묶음 상한별로 잰다. 결과는 [notes/measurement.md](notes/measurement.md) |
 | `make kafka-contract` | (Phase 4의 실험) Sink 계약을 임시 Kafka 브로커에서 확인한다. 약 25분. 결과는 [notes/kafka-contract-report.md](notes/kafka-contract-report.md) |
 
-CI(`.github/workflows/ci.yml`)는 push와 PR마다 일곱 작업을 실행한다: `check`, `sim`(실행마다 다른 20,000 시드), `verify`(`verifier-check`와 줄인 `verify`), `faults`, `snapshot`, `kafka-sink`, `kafka-faults`(큰 트랜잭션은 10만 행).
+CI(`.github/workflows/ci.yml`)는 push와 PR마다 여덟 작업을 실행한다: `check`, `sim`(실행마다 다른 20,000 시드), `verify`(`verifier-check`와 줄인 `verify`), `faults`, `snapshot`, `ops`, `kafka-sink`, `kafka-faults`(큰 트랜잭션은 10만 행).
 
 위 명령은 모두 전용 임시 컨테이너를 쓰며 실습 환경을 건드리지 않는다. 긴 실행 중에 장비가 절전에 들어가면 컨테이너 런타임이 멈출 수 있으므로 macOS에서는 `caffeinate -i make faults`처럼 실행한다. 실행 중에 컨테이너 런타임을 다시 시작하면 검사가 실패한다.
 
@@ -286,4 +289,5 @@ smoke.sh는 직접 SQL 변경, 롤백, 결과 저장 직후 강제 종료 및 �
 - `cdc`가 오래 멈춰 있으면 슬롯이 WAL을 붙잡는다. 접속은 로컬 실습용이며 TLS를 사용하지 않는다.
 - Kafka Sink: 엔진의 커밋 하나가 Kafka 트랜잭션 하나이며 이벤트, 새 스키마 버전, 위치 레코드를 함께 쓴다. 테이블마다 토픽 하나, 키는 행의 식별자다. 식별자가 `FULL`이나 `NOTHING`인 테이블은 키가 없어 파티션 0만 쓴다. TRUNCATE는 모든 파티션에 하나씩 쓴다. 스냅샷의 `READ`는 행의 식별자를 키로 하고, 표식 `SNAPSHOT_BEGIN`과 `SNAPSHOT_END`는 TRUNCATE처럼 모든 파티션에 쓴다. 중단된 스냅샷이 쓴 `READ`는 토픽에 남으므로 유효한 것은 마지막 `SNAPSHOT_BEGIN` 뒤의 것이다. 진행 상태는 `<접두어>.snapshots` 토픽에 이벤트와 같은 Kafka 트랜잭션으로 쓴다. 소비자는 `isolation.level=read_committed`로 읽어야 하며, 그렇게 읽으면 중복이 없다. 원본 트랜잭션 하나는 Kafka 트랜잭션의 제한 시간(기본 15분) 안에 끝나야 한다. 삭제 표식(tombstone)은 쓰지 않는다. 브로커 한 대, 복제 없음, 암호화와 인증 없음에서만 검증했다. 남은 것은 [notes/v0.6-spec.md](notes/v0.6-spec.md) 6장에 있다.
 - Kafka Sink의 알려진 결함: 커밋 도중에 강제 종료된 브로커가 다시 뜨면서 트랜잭션을 그 표식 없이 완료로 기록한 경우가 CI에서 한 번 있었다(Kafka 4.4.0, 브로커 한 대). 그 트랜잭션의 이벤트가 토픽에 두 번 쓰였다(잃은 것은 없다). `verifier kafka`가 `duplicated`로 보고한다. 고치지 않았다(`notes/dev-log-v0.7.md`, `notes/v0.6-spec.md` 6장).
-- 상용 수준과의 차이는 [notes/v0.7-spec.md](notes/v0.7-spec.md), [notes/v0.6-spec.md](notes/v0.6-spec.md), [notes/v0.5-spec.md](notes/v0.5-spec.md), [notes/v0.4-spec.md](notes/v0.4-spec.md)의 6장에 단계별로 적혀 있다.
+- 운영 기능(Phase 8, `notes/v0.8-spec.md`): 설정은 시작할 때만 읽는다. Sink 하나는 슬롯 하나의 것이며 다른 슬롯 이름으로는 거부된다. 관리 주소(`/metrics` 등)에는 인증이 없다. 운영 중 대조는 테이블 전체를 복사하고, 그동안 그 테이블의 `TRUNCATE`와 `ALTER TABLE`이 기다린다. TLS는 `disable`(기본), `require`, `verify-full`만 받는다. 원본이 대기 서버로 넘어가면 시작 검사가 거부하며, 이어 가는 방법은 조사만 했다(`notes/failover-report.md`).
+- 상용 수준과의 차이는 [notes/v0.8-spec.md](notes/v0.8-spec.md), [notes/v0.7-spec.md](notes/v0.7-spec.md), [notes/v0.6-spec.md](notes/v0.6-spec.md), [notes/v0.5-spec.md](notes/v0.5-spec.md), [notes/v0.4-spec.md](notes/v0.4-spec.md)의 6장에 단계별로 적혀 있다.

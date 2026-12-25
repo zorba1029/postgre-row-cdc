@@ -1,14 +1,14 @@
 #!/bin/sh
-# Condition 13 of notes/v0.5-spec.md and 15 of notes/v0.7-spec.md: the checks against each
+# Condition 13 of notes/v0.5-spec.md, 15 of notes/v0.7-spec.md and 15 of notes/v0.8-spec.md: the checks against each
 # major version of PostgreSQL,
 # source and sink of the same version. One line per version and check; the logs stay in
 # target/versions-logs.
 #   VERSIONS="15 16 17 18 19"
-#   CHECKS="verifier-check verify faults snapshot"
+#   CHECKS="verifier-check verify faults snapshot ops"
 # `make verify` runs with the shortened settings CI uses.
 set -u
 VERSIONS=${VERSIONS:-"15 16 17 18 19"}
-CHECKS=${CHECKS:-"verifier-check verify faults snapshot"}
+CHECKS=${CHECKS:-"verifier-check verify faults snapshot ops"}
 logs=target/versions-logs
 mkdir -p "$logs"
 failed=0

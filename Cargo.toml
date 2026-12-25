@@ -16,17 +16,30 @@ sink-kafka = { path = "crates/sink-kafka" }
 cdc-telemetry = { path = "crates/cdc-telemetry" }
 source-postgres = { path = "crates/source-postgres" }
 sink-postgres = { path = "crates/sink-postgres" }
+pg-connect = { path = "crates/pg-connect" }
 
 anyhow = "1"
 # The stream of rows a COPY sends; the PostgreSQL driver depends on it already.
 futures-util = { version = "0.3", default-features = false }
-pgwire-replication = { version = "0.5", default-features = false, features = ["scram"] }
+# The status address of `cdc`: three pages over HTTP/1.
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false, features = ["server", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+# TLS of the replication connection is rustls with ring; the SQL connections use the same.
+pgwire-replication = { version = "0.5", default-features = false, features = ["scram", "tls-rustls"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
 postgres = { version = "0.19", features = ["with-serde_json-1"] }
 # librdkafka is built from the source the crate carries: a C compiler and make, no cmake.
-rdkafka = { version = "0.40", default-features = false, features = ["libz", "tokio"] }
+# ssl-vendored: TLS and SCRAM need OpenSSL, which is built from source as well (perl).
+rdkafka = { version = "0.40", default-features = false, features = ["libz", "tokio", "ssl-vendored"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "sync", "macros", "time", "signal"] }
+# The configuration file of `cdc`: read into a table of values, no derive.
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
+tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "chrono"] }
+# The public certificate authorities, for sslmode=verify-full without sslrootcert.
+webpki-roots = "0.26"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "chrono", "json"] }

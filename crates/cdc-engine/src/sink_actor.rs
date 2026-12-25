@@ -4,9 +4,10 @@
 //! commit of the sink. It gives every row its key `(commit_lsn, index)` and commits only
 //! between two source transactions. It leaves out what a snapshot of the table already
 //! showed (notes/v0.7-spec.md 3.2).
+use crate::Env;
 use anyhow::{ensure, Context, Result};
 use cdc_core::{
-    lsn, Change, Durable, Error, Lsn, Old, Op, Relation, RowEvent, Sink, Tuple, TxInfo,
+    lsn, Change, Durable, Error, Lsn, Measured, Old, Op, Relation, RowEvent, Sink, Tuple, TxInfo,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -20,24 +21,17 @@ use tokio::{
 };
 use tracing::{debug, trace, warn};
 
-/// A batch is committed at a source transaction boundary once it holds as many rows as the
-/// settings say, or has been open this long, or the mailbox is empty.
-const BATCH_AGE: Duration = Duration::from_millis(50);
-
-/// How long one call of the sink may take. A sink that is connected but does not answer
-/// would otherwise stop the pipeline without an error. Starting again can help, and what
-/// the given-up call did or will still do is covered by the contract (S2).
-pub const SINK_CALL_TIMEOUT: Duration = Duration::from_secs(30);
-
+/// A call of the sink, given up after `limit` (`Settings::sink_call`).
 pub(crate) async fn bounded<T>(
+    limit: Duration,
     what: &str,
     call: impl Future<Output = Result<T, Error>>,
 ) -> Result<T, Error> {
-    match tokio::time::timeout(SINK_CALL_TIMEOUT, call).await {
+    match tokio::time::timeout(limit, call).await {
         Ok(result) => result,
         Err(_) => Err(Error::transient(format!(
             "the sink did not answer `{what}` within {} s",
-            SINK_CALL_TIMEOUT.as_secs()
+            limit.as_secs()
         ))),
     }
 }
@@ -60,8 +54,11 @@ struct SinkActor<K> {
     since: Option<Instant>,
     /// Rows written since the last commit,
     rows: usize,
-    /// and how many of them close the batch at the next transaction boundary.
-    batch_rows: usize,
+    /// and how many of them close the batch at the next transaction boundary
+    /// (`Settings::batch_rows`), with the other limits.
+    env: Env,
+    /// When the last of the transactions of the open batch committed on the source.
+    commit_time: Option<i64>,
     /// Source transactions completed since the last commit.
     transactions: usize,
     /// For each table whose snapshot is done, the position it was made at: an event of the
@@ -78,7 +75,15 @@ impl<K: Sink> SinkActor<K> {
             return Ok(());
         };
         let with_events = self.rows > 0;
-        bounded("commit", self.sink.commit(end)).await?;
+        let began = Instant::now();
+        bounded(self.env.settings.sink_call, "commit", self.sink.commit(end)).await?;
+        self.env.meter.record(Measured::Committed {
+            rows: self.rows as u64,
+            transactions: self.transactions as u64,
+            took: began.elapsed(),
+            end,
+            commit_time: self.commit_time.take(),
+        });
         debug!(
             checkpoint = %lsn(end),
             rows = self.rows,
@@ -141,7 +146,7 @@ impl<K: Sink> SinkActor<K> {
             old,
             new,
         };
-        bounded("write", self.sink.write(event)).await?;
+        bounded(self.env.settings.sink_call, "write", self.sink.write(event)).await?;
         self.rows += 1;
         self.since.get_or_insert_with(Instant::now);
         Ok(())
@@ -193,9 +198,13 @@ impl<K: Sink> SinkActor<K> {
                     lsn(current.commit_lsn)
                 );
                 self.transactions += 1;
+                self.commit_time = Some(current.tx.commit_time);
                 self.pending = Some(end_lsn);
-                let aged = self.since.is_some_and(|t| t.elapsed() >= BATCH_AGE);
-                if mailbox_empty || aged || self.rows >= self.batch_rows {
+                let settings = &self.env.settings;
+                let aged = self
+                    .since
+                    .is_some_and(|t| t.elapsed() >= settings.batch_age);
+                if mailbox_empty || aged || self.rows >= settings.batch_rows {
                     self.close().await?;
                 }
             }
@@ -216,9 +225,9 @@ impl<K: Sink> SinkActor<K> {
 /// the next start.
 ///
 /// `from`: for each table whose snapshot is done, the position the snapshot was made at.
-pub async fn run<K: Sink>(
+pub(crate) async fn run<K: Sink>(
     sink: K,
-    batch_rows: usize,
+    env: Env,
     from: HashMap<u32, Lsn>,
     mut mailbox: mpsc::Receiver<Change>,
     durable: watch::Sender<Durable>,
@@ -230,27 +239,48 @@ pub async fn run<K: Sink>(
         pending: None,
         since: None,
         rows: 0,
-        batch_rows,
+        env,
+        commit_time: None,
         transactions: 0,
         from,
         unrecorded: HashSet::new(),
     };
 
-    while let Some(change) = mailbox.recv().await {
+    let (call, idle_check) = (me.env.settings.sink_call, me.env.settings.idle_check);
+    // When the sink was last asked something that would have failed had it been taken.
+    let mut asked = Instant::now();
+    loop {
+        let change = tokio::select! {
+            biased;
+            change = mailbox.recv() => change,
+            // Only between batches: inside one, the next commit says it.
+            _ = tokio::time::sleep_until(asked + idle_check),
+                if !idle_check.is_zero() && me.pending.is_none() && me.rows == 0 =>
+            {
+                bounded(call, "check", me.sink.check()).await?;
+                trace!("the sink is still this pipeline's");
+                asked = Instant::now();
+                continue;
+            }
+        };
+        let Some(change) = change else { break };
         let empty = mailbox.is_empty();
         me.handle(change, empty).await?;
+        if me.pending.is_none() && me.rows == 0 {
+            asked = Instant::now();
+        }
     }
 
     if me.current.is_some() {
         // The rows of the unfinished source transaction share the batch with completed
         // ones, so the whole batch goes.
-        bounded("discard", me.sink.discard()).await?;
+        bounded(call, "discard", me.sink.discard()).await?;
         debug!("mailbox closed inside a transaction; batch discarded");
     } else {
         me.close().await?;
     }
     let SinkActor { sink, durable, .. } = me;
-    bounded("close", sink.close()).await?;
+    bounded(call, "close", sink.close()).await?;
     // The Receiver Actor waits for this watch to close before it closes the source.
     drop(durable);
     debug!("sink stopped");

@@ -95,6 +95,27 @@ jobs:
           path: target/snapshot-logs
           retention-days: 7
 
+  # What an operator uses (Phase 8): settings, names, /metrics, `cdc status`, the comparison
+  # while the source is written to, TLS to PostgreSQL and to Kafka.
+  ops:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Operations
+        run: make ops
+      - name: Keep the logs of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ops-logs
+          path: target/ops-logs
+          retention-days: 7
+
   # The Kafka sink against a real broker (Apache Kafka 4.4.0) and a real PostgreSQL 17: the
   # sink contract, setup, events, crash points, one writer, then the verifier reading Kafka,
   # then the initial snapshot into Kafka.

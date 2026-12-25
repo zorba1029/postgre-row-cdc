@@ -4,11 +4,11 @@
 //! One piece of the snapshot is one transaction of the sink: the marker or the rows of a
 //! chunk together with the change of the record. A run that is cut short leaves the record
 //! at the last piece that was stored, and the next run reads the record first.
-use crate::{sink_actor::bounded, supervisor::Stop, Settings, SnapshotMode};
+use crate::{sink_actor::bounded, supervisor::Stop, Env, SnapshotMode};
 use anyhow::{bail, ensure, Context, Result};
 use cdc_core::{
-    lsn, snapshot_position, Advance, Error, Lsn, Old, Op, Opened, Piece, Progress, Relation,
-    RowEvent, Sink, Snapshot, TableId, TableProgress, Tuple, SLOT, SNAPSHOT_INDEX,
+    lsn, slot, snapshot_position, Advance, Error, Lsn, Measured, Old, Op, Opened, Piece, Progress,
+    Relation, RowEvent, Sink, Snapshot, TableId, TableProgress, Tuple, SNAPSHOT_INDEX,
 };
 use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
 use tracing::{debug, info, warn};
@@ -51,10 +51,11 @@ struct Writer<K> {
     serial: HashMap<Lsn, u64>,
     /// The tables being read, each with the position of its snapshot.
     open: HashMap<u32, (Arc<Relation>, Lsn)>,
+    env: Env,
 }
 
 impl<K: Sink> Writer<K> {
-    fn new(sink: K, tables: Vec<TableProgress>) -> Self {
+    fn new(sink: K, tables: Vec<TableProgress>, env: Env) -> Self {
         // Numbers go on where the record says, also for a table that starts again under a
         // snapshot at the same position: a number is never used for two events.
         let mut serial: HashMap<Lsn, u64> = HashMap::new();
@@ -70,6 +71,7 @@ impl<K: Sink> Writer<K> {
             tables,
             serial,
             open: HashMap::new(),
+            env,
         }
     }
 
@@ -95,14 +97,15 @@ impl<K: Sink> Writer<K> {
             new,
         };
         *index += 1;
-        bounded("write", self.sink.write(event)).await?;
+        bounded(self.env.settings.sink_call, "write", self.sink.write(event)).await?;
         Ok(())
     }
 
     /// Stores what was written with the change of the record.
     async fn save(&mut self, advance: Advance) -> Result<()> {
         cdc_core::advance(&mut self.tables, &advance)?;
-        bounded("advance", self.sink.advance(advance)).await?;
+        let call = self.env.settings.sink_call;
+        bounded(call, "advance", self.sink.advance(advance)).await?;
         Ok(())
     }
 
@@ -154,6 +157,7 @@ impl<K: Sink> Writer<K> {
                     format!("a chunk of table {oid}, whose snapshot has not begun")
                 })?;
                 let count = rows.len();
+                let began = tokio::time::Instant::now();
                 for row in rows {
                     self.write(&relation, at, Op::Read, Some(row)).await?;
                 }
@@ -164,6 +168,11 @@ impl<K: Sink> Writer<K> {
                     next_index,
                 };
                 self.save(stored).await?;
+                self.env.meter.record(Measured::Chunk {
+                    table: oid,
+                    rows: count as u64,
+                    took: began.elapsed(),
+                });
                 debug!(
                     table = %format_args!("{}.{}", relation.schema, relation.name),
                     chunk,
@@ -178,6 +187,7 @@ impl<K: Sink> Writer<K> {
                 self.write(&relation, at, Op::SnapshotEnd, None).await?;
                 let next_index = self.next_index(at);
                 self.save(Advance::Finished { oid, next_index }).await?;
+                self.env.meter.record(Measured::TableDone { table: oid });
                 info!(
                     table = %format_args!("{}.{}", relation.schema, relation.name),
                     relation = oid,
@@ -205,11 +215,12 @@ async fn published<P: Snapshot>(snapshot: &mut P) -> Result<Vec<TableId>> {
 pub(crate) async fn run<P: Snapshot, K: Sink>(
     opened: Opened<P, K>,
     task: Task,
-    settings: Settings,
+    env: Env,
     stop: &mut Stop<'_, impl Future<Output = ()>>,
 ) -> Result<()> {
+    let settings = env.settings;
     let mut snapshot = opened.snapshot;
-    let mut me = Writer::new(opened.sink, opened.tables);
+    let mut me = Writer::new(opened.sink, opened.tables, env);
     let limit = settings.snapshot_start;
     let mut position = task.record;
     if task.create_slot {
@@ -236,10 +247,10 @@ pub(crate) async fn run<P: Snapshot, K: Sink>(
             _ = stop.requested() => return Ok(()),
             created = created => created?,
         };
-        info!(slot = %SLOT, at = %lsn(at), "replication slot created");
+        info!(slot = %slot(), at = %lsn(at), "replication slot created");
         position = Some(at);
     } else if let Some(at) = task.record {
-        info!(slot = %SLOT, at = %lsn(at), "the sink starts at the position of the slot");
+        info!(slot = %slot(), at = %lsn(at), "the sink starts at the position of the slot");
     }
     if let Some(at) = position {
         // A table that was published after the tables were asked for and before the slot
@@ -265,7 +276,7 @@ pub(crate) async fn run<P: Snapshot, K: Sink>(
                 me.save(Advance::Requested { tables: late }).await?;
             }
         }
-        bounded("commit", me.sink.commit(at)).await?;
+        bounded(settings.sink_call, "commit", me.sink.commit(at)).await?;
     }
 
     // A table that was dropped or taken out of the publication after its snapshot was asked
@@ -315,6 +326,6 @@ pub(crate) async fn run<P: Snapshot, K: Sink>(
         }
     }
     within(CALL_TIMEOUT, "closing the snapshot", snapshot.close()).await?;
-    bounded("close", me.sink.close()).await?;
+    bounded(settings.sink_call, "close", me.sink.close()).await?;
     Ok(())
 }

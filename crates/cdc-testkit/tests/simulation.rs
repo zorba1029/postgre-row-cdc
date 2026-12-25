@@ -9,7 +9,7 @@ use cdc_testkit::{
     check, Disaster, FakeConnector, Faults, Mark, Plan, Record, Rng, Script, Shape, SinkMode,
     Violation, World,
 };
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use tokio::runtime::Builder;
 
 /// The mailbox (1,024) plus the change each actor holds in its hands.
@@ -234,7 +234,7 @@ fn live(world: &World, settings: Settings, plan: Plan, seed: u64, finish: bool) 
         tokio::select! {
             biased;
             _ = world.crashed() => End::Crashed,
-            result = supervisor::run(&mut connector, settings, false, seed, stop) => match result {
+            result = supervisor::run_metered(&mut connector, settings, Arc::new(world.clone()), false, seed, stop) => match result {
                 Err(e) => End::Fatal(format!("{e:#}")),
                 Ok(()) if world.caught_up() => End::CaughtUp,
                 Ok(()) => End::Stopped,
@@ -310,6 +310,7 @@ fn play(world: &World, scenario: &Scenario, seed: u64) -> Result<(), String> {
         // one gets: a table of a thousand chunks is read in many runs here, and each of
         // them may meet one.
         snapshot_start: Duration::from_secs(20),
+        ..Settings::default()
     };
 
     for (n, plan) in scenario.lives.iter().enumerate() {
@@ -322,9 +323,6 @@ fn play(world: &World, scenario: &Scenario, seed: u64) -> Result<(), String> {
             End::Fatal(e) if plan.rival_at.is_some() && e.contains("superseded") => {}
             End::Fatal(e) if struck.is_some_and(|d| e.contains(d.refusal())) => break,
             End::Fatal(e) => return fail(format!("life {n} failed: {e}")),
-            // Tables were asked for while this pipeline had nothing left to commit: it
-            // learns that it was superseded at its next commit only, and none comes.
-            End::Stuck if plan.rival_requests != 0 && world.idle() => {}
             End::Stuck => return fail(format!("life {n} made no progress")),
         }
     }
@@ -606,6 +604,10 @@ fn a_seed_repeats_exactly() {
         assert!(
             a.record == b.record,
             "seed {seed}: the records of two runs differ"
+        );
+        assert!(
+            a.measured == b.measured,
+            "seed {seed}: what the pipeline measured differs between two runs"
         );
         assert!(
             a.store == b.store,

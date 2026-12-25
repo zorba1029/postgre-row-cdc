@@ -3,7 +3,7 @@
 //! again. It needs the source only.
 use crate::source_url;
 use anyhow::{anyhow, bail, Result};
-use cdc_core::{lsn, Change, SLOT};
+use cdc_core::{lsn, slot, Change};
 use cdc_json as event;
 use pgwire_replication::{Lsn, ReplicationEvent};
 use postgres::Client;
@@ -22,8 +22,8 @@ pub fn run(db: &mut Client, once: bool) -> Result<()> {
         .query_one("SELECT pg_current_wal_lsn()::text", &[])?
         .get(0);
     let target = Lsn::parse(&target).map_err(|e| anyhow!("wal lsn: {e:?}"))?;
-    let config = replication_config(&source_url(), start)?;
-    info!(slot = %SLOT, server_wal = %target, "tap ready (nothing is stored)");
+    let config = replication_config(&source_url()?, start)?;
+    info!(slot = %slot(), server_wal = %target, "tap ready (nothing is stored)");
 
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

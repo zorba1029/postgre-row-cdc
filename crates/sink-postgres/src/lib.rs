@@ -3,4 +3,4 @@
 //! from `cdc-core`: other sinks use the same.
 mod sink;
 
-pub use sink::{connect, owner, state, PgSink};
+pub use sink::{connect, owner, state, PgSink, INSERT_ROWS};

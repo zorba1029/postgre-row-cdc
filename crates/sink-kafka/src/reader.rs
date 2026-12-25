@@ -11,7 +11,7 @@ use crate::{
     progress::Recorded,
     sink::{failed, failed_for_listed},
 };
-use cdc_core::{Error, SLOT};
+use cdc_core::{slot, Error};
 use rdkafka::{
     consumer::{BaseConsumer, Consumer, ConsumerContext},
     error::{KafkaError, RDKafkaErrorCode as Code},
@@ -45,13 +45,18 @@ impl ClientContext for Reading {
 impl ConsumerContext for Reading {}
 
 fn consumer(config: &Config) -> Result<BaseConsumer<Reading>, Error> {
-    ClientConfig::new()
+    let mut client = ClientConfig::new();
+    client
         .set("bootstrap.servers", &config.brokers)
         .set("client.id", "pg-row-cdc-sink-control")
         .set("group.id", "pg-row-cdc-sink-control")
         .set("enable.auto.commit", "false")
         .set("enable.partition.eof", "true")
-        .set("isolation.level", "read_committed")
+        .set("isolation.level", "read_committed");
+    for (name, value) in config.connection() {
+        client.set(name, value);
+    }
+    client
         .create_with_context(Reading)
         .map_err(|e| failed("creating a consumer", e))
 }
@@ -167,9 +172,12 @@ fn last_position(config: &Config) -> Result<Option<Position>, Error> {
         let (low, end) = ends[0];
         let from = (end - back).max(low);
         let mut last = None;
+        let mut other = None;
         read(consumer, &topic, &[(0, from, end)], deadline, |message| {
-            if message.key() == Some(SLOT.as_bytes()) {
+            if message.key() == Some(slot().as_bytes()) {
                 last = message.payload().map(<[u8]>::to_vec);
+            } else if let Some(key) = message.key() {
+                other = Some(String::from_utf8_lossy(key).into_owned());
             }
             Ok(())
         })?;
@@ -181,6 +189,16 @@ fn last_position(config: &Config) -> Result<Option<Position>, Error> {
             });
         }
         if from <= low {
+            // The topics of a prefix carry no slot: a sink belongs to one. A pipeline whose
+            // slot was renamed must not take a sink in use for a new one.
+            if let Some(other) = other {
+                return Err(Error::fatal(format!(
+                    "the sink holds the position of the replication slot {other}, and this \
+                     pipeline's slot is {}: a sink belongs to one slot. Use the name the sink \
+                     was initialised with, or another prefix",
+                    slot()
+                )));
+            }
             return Ok(None);
         }
         back *= 8;

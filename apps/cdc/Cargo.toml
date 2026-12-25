@@ -14,9 +14,14 @@ source-postgres.workspace = true
 sink-postgres.workspace = true
 sink-kafka.workspace = true
 anyhow.workspace = true
+pg-connect.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 pgwire-replication.workspace = true
 postgres.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "net"] }
 tokio-postgres.workspace = true
+toml.workspace = true
 tracing.workspace = true

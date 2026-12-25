@@ -13,18 +13,19 @@
 //! so a transaction that is sent again after a restart finds the version it made, or none.
 use anyhow::{bail, Context, Result};
 use cdc_core::{
-    lsn, parse_lsn, Advance, Chunks, Claim, Error, Lsn, Point, Probe, Progress, Relation, RowEvent,
-    Sink, SinkState, SourceId, TableId, TableProgress, Versions, SLOT,
+    lsn, parse_lsn, slot, Advance, Chunks, Claim, Error, Lsn, Point, Probe, Progress, Relation,
+    RowEvent, Sink, SinkState, SourceId, TableId, TableProgress, Versions,
 };
 use cdc_json as event;
 use serde_json::Value;
 use std::sync::Arc;
 use tokio::task::JoinHandle;
-use tokio_postgres::{error::SqlState, Client, NoTls, Statement};
+use tokio_postgres::{error::SqlState, Client, Statement};
 use tracing::{debug, info, trace};
 
-/// Rows held in memory before they are sent as one INSERT.
-const INSERT_ROWS: usize = 500;
+/// Rows held in memory before they are sent as one INSERT, unless set otherwise
+/// ([`PgSink::insert_rows`]).
+pub const INSERT_ROWS: usize = 500;
 
 /// Connection-level SQLSTATEs: connection exceptions (class 08), server shutting down or
 /// starting, too many connections.
@@ -33,6 +34,10 @@ fn transient_state(code: &str) -> bool {
 }
 
 fn classify(error: anyhow::Error) -> Error {
+    // A certificate that is not accepted comes as an I/O error of the connection.
+    if error.chain().any(pg_connect::tls_failure) {
+        return Error::fatal(error);
+    }
     let transient = error.chain().any(|cause| {
         if let Some(e) = cause.downcast_ref::<tokio_postgres::Error>() {
             return match e.code() {
@@ -52,9 +57,9 @@ fn classify(error: anyhow::Error) -> Error {
 /// SQL connection for the start check.
 pub async fn connect(url: &str) -> Result<Client, Error> {
     let opened = async {
-        let mut config: tokio_postgres::Config = url.parse()?;
+        let (mut config, tls) = pg_connect::open(url)?;
         config.application_name("pg-row-cdc-sink-control");
-        let (db, connection) = config.connect(NoTls).await?;
+        let (db, connection) = config.connect(tls).await?;
         tokio::spawn(connection);
         Ok(db)
     };
@@ -67,7 +72,7 @@ pub async fn owner(db: &Client) -> Result<Option<String>, Error> {
     let row = db
         .query_opt(
             "SELECT owner FROM public.row_checkpoint WHERE slot_name=$1",
-            &[&SLOT],
+            &[&slot()],
         )
         .await;
     match row {
@@ -75,6 +80,28 @@ pub async fn owner(db: &Client) -> Result<Option<String>, Error> {
         Err(e) if e.code() == Some(&SqlState::UNDEFINED_TABLE) => Ok(None),
         Err(e) => Err(classify(e.into())),
     }
+}
+
+/// Refuses a sink that holds the position of a slot with another name. Its events, schema
+/// versions and snapshots carry no slot: a sink belongs to one. Without this a pipeline
+/// whose slot was renamed would take a sink in use for a new one (notes/v0.8-spec.md 3.1).
+pub async fn other_slot(db: &Client) -> Result<()> {
+    let other = db
+        .query_opt(
+            "SELECT slot_name FROM public.row_checkpoint WHERE slot_name<>$1 LIMIT 1",
+            &[&slot()],
+        )
+        .await?;
+    if let Some(row) = other {
+        let other: String = row.get(0);
+        bail!(
+            "the sink holds the position of the replication slot {other}, and this pipeline's \
+             slot is {}: a sink belongs to one slot. Use the name the sink was initialised \
+             with, or another sink",
+            slot()
+        );
+    }
+    Ok(())
 }
 
 /// What the sink says about itself: the source it was set up for and the position up to
@@ -86,12 +113,15 @@ pub async fn state(db: &Client) -> Result<SinkState, Error> {
             .query_opt(
                 "SELECT system_identifier, database, timeline, end_lsn::text
                  FROM public.row_checkpoint WHERE slot_name=$1",
-                &[&SLOT],
+                &[&slot()],
             )
             .await;
         let row = match row {
             Ok(Some(row)) => row,
-            Ok(None) => return Ok(SinkState::Uninitialised),
+            Ok(None) => {
+                other_slot(db).await?;
+                return Ok(SinkState::Uninitialised);
+            }
             Err(e) if e.code() == Some(&SqlState::UNDEFINED_TABLE) => {
                 return Ok(SinkState::Uninitialised)
             }
@@ -236,6 +266,8 @@ pub struct PgSink {
     versions: Versions,
     /// The record of snapshots as it is stored.
     snapshots: Vec<TableProgress>,
+    /// Rows held in memory before they are sent as one INSERT.
+    insert_rows: usize,
 }
 
 impl PgSink {
@@ -247,9 +279,9 @@ impl PgSink {
     }
 
     async fn start(url: &str, probe: Arc<dyn Probe>, claim: &Claim) -> Result<Self> {
-        let mut config: tokio_postgres::Config = url.parse()?;
+        let (mut config, tls) = pg_connect::open(url)?;
         config.application_name("pg-row-cdc-sink");
-        let (db, connection) = config.connect(NoTls).await?;
+        let (db, connection) = config.connect(tls).await?;
         let connection = tokio::spawn(connection);
         debug!("sink connected");
         let insert = db
@@ -308,7 +340,7 @@ impl PgSink {
                 "UPDATE public.row_checkpoint SET generation=generation+1, owner=$2
  WHERE slot_name=$1 AND ($3::text[] IS NULL OR owner = ANY($3))
  RETURNING generation, end_lsn::text",
-                &[&SLOT, &claim.owner(), &claim.from()],
+                &[&slot(), &claim.owner(), &claim.from()],
             )
             .await?;
         let (generation, floor): (i64, String) = match opened {
@@ -369,7 +401,15 @@ impl PgSink {
             floor,
             versions,
             snapshots,
+            insert_rows: INSERT_ROWS,
         })
+    }
+
+    /// Rows held in memory before they are sent as one INSERT (at least 1). The memory of
+    /// the sink grows with it, and every INSERT is answered before more rows are sent.
+    pub fn insert_rows(mut self, rows: usize) -> Self {
+        self.insert_rows = rows.max(1);
+        self
     }
 
     /// One exchange with the server: the start of the sink transaction if it has not
@@ -456,7 +496,7 @@ impl PgSink {
                 async {
                     match &position {
                         Some(position) => {
-                            db.execute(&self.checkpoint, &[&SLOT, position, &self.generation])
+                            db.execute(&self.checkpoint, &[&slot(), position, &self.generation])
                                 .await
                         }
                         None => Ok(0),
@@ -559,10 +599,29 @@ impl PgSink {
             .push(row.tx.map(|tx| tx.commit_time));
         self.buffer.event.push(json);
         self.buffer.relation.push(row.relation);
-        if self.buffer.event.len() >= INSERT_ROWS {
+        if self.buffer.event.len() >= self.insert_rows {
             // Answered before more is sent: what is held stays bounded, and an error is
             // known after 500 rows at most.
             self.send(None).await?;
+        }
+        Ok(())
+    }
+
+    /// Whether the generation of the sink is still the one this sink was opened with.
+    async fn still_newest(&mut self) -> Result<()> {
+        let row = self
+            .db
+            .query_opt(
+                "SELECT generation FROM public.row_checkpoint WHERE slot_name=$1",
+                &[&slot()],
+            )
+            .await?;
+        if row.map(|row| row.get::<_, i64>(0)) != Some(self.generation) {
+            bail!(
+                "superseded: another pipeline opened this sink after this one (generation {}), \
+                 or the sink was initialised again. Only one pipeline may write to a sink",
+                self.generation
+            );
         }
         Ok(())
     }
@@ -674,8 +733,14 @@ impl PgSink {
                 .execute(
                     &self.record,
                     &[
-                        &columns.0, &columns.1, &columns.2, &columns.3, &columns.4, &columns.5,
-                        &columns.6, &SLOT,
+                        &columns.0,
+                        &columns.1,
+                        &columns.2,
+                        &columns.3,
+                        &columns.4,
+                        &columns.5,
+                        &columns.6,
+                        &slot(),
                     ],
                 )
                 .await
@@ -736,6 +801,10 @@ impl Sink for PgSink {
 
     async fn discard(&mut self) -> Result<(), Error> {
         self.roll_back().await.map_err(classify)
+    }
+
+    async fn check(&mut self) -> Result<(), Error> {
+        self.still_newest().await.map_err(classify)
     }
 
     async fn close(self) -> Result<(), Error> {

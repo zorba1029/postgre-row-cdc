@@ -88,7 +88,13 @@ pub fn stop(source: &mut Client) -> Result<bool> {
 }
 
 /// The publication whose tables the pipeline collects.
-pub const PUBLICATION: &str = "row_lab_pub";
+/// The publication whose tables are compared: `VERIFIER_PUBLICATION`, or the lab's.
+pub fn publication() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        std::env::var("VERIFIER_PUBLICATION").unwrap_or_else(|_| "row_lab_pub".into())
+    })
+}
 
 /// The published tables with how each identifies its rows, and the domains with the type
 /// under each: what the lines of the reference are read with. The publication and the
@@ -116,7 +122,7 @@ fn catalog(source: &mut Client, sink: &mut Client, from: &str) -> Result<Catalog
          JOIN pg_namespace n ON n.nspname = p.schemaname
          JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = p.tablename
          WHERE p.pubname = $1",
-        &[&PUBLICATION],
+        &[&publication()],
     )? {
         let identity: String = row.get(1);
         published.insert(row.get::<_, u32>(3));
@@ -130,7 +136,8 @@ fn catalog(source: &mut Client, sink: &mut Client, from: &str) -> Result<Catalog
     }
     ensure!(
         !catalog.tables.is_empty(),
-        "the publication {PUBLICATION} has no table, or does not exist"
+        "the publication {} has no table, or does not exist",
+        publication()
     );
     for row in source.query(
         "WITH RECURSIVE base(oid, under) AS (
@@ -407,6 +414,11 @@ impl fmt::Display for Outcome {
         }
         Ok(())
     }
+}
+
+/// `(position, whether it has reached target)` of the sink.
+pub fn position(sink: &mut Client, target: &str) -> Result<(String, bool)> {
+    sink::position(sink, target)
 }
 
 /// The sink as the comparison needs it: its events with their key and transaction id, and

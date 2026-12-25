@@ -1,12 +1,15 @@
+mod admin;
+mod config;
 mod connector;
 mod kafka;
+mod status;
 mod tap;
 
 use anyhow::{bail, ensure, Context, Result};
-use cdc_core::{NoProbe, Point, Probe, SLOT};
+use cdc_core::{slot, NoProbe, Point, Probe};
 use cdc_engine::{supervisor, Settings, SnapshotMode};
 use cdc_telemetry as logging;
-use postgres::{config::Host, Client, NoTls};
+use postgres::{config::Host, Client};
 use std::sync::{
     atomic::{AtomicU32, Ordering},
     Arc,
@@ -34,12 +37,40 @@ cdc snapshot --all    the same for every table of the publication
 cdc inspect           print the events stored in the sink
 cdc inspect --last N  a Kafka sink: the newest N records of each partition (default 20; 0: all)
 cdc tap [--once]      print the replication stream, store nothing
+cdc status [--json] [--max-lag-bytes N]
+                      what the source and the sink say: the slot, the sink's position and
+                      owner, how far behind it is, each table's snapshot and schema versions.
+                      It only reads. Exit code 0: nothing to do; 1: something needs
+                      attention (each reason in a line `attention ...`); 2: could not ask
+cdc config            print every setting with its value and where the value comes from
 cdc [--once] [--crash-at before-sink|mid-sink|after-sink|after-feedback|after-slot[:N]]
+
+Before any of them: --config FILE (or CDC_CONFIG=FILE), a TOML file of settings. A setting
+of the environment comes before the file, the file before the default; `cdc config` lists
+the names a setting has in the file.
 
   CDC_SOURCE_URL        the database changes are read from, as a role that may replicate
                         and nothing else (`setup source` creates cdc_replicator)
   CDC_SINK_URL          the database events and the checkpoint are stored in, or a Kafka
                         sink: kafka://<host:port>[,<host:port>...]/<prefix>
+  CDC_SLOT, CDC_PUBLICATION
+                        the replication slot and the publication (default row_lab_slot,
+                        row_lab_pub): lower-case letters, digits and _. A sink belongs to
+                        the slot it was initialised with
+  CDC_SOURCE_PASSWORD_FILE, CDC_SINK_PASSWORD_FILE
+                        a file whose first line is the password of the URL's user
+  CDC_BATCH_AGE_MS, CDC_SINK_CALL_SECS, CDC_CONNECT_SECS, CDC_BACKOFF_MIN_SECS,
+  CDC_BACKOFF_MAX_SECS, CDC_IDLE_SECS, CDC_IDLE_CHECK_SECS
+                        limits of the pipeline (default 50, 30, 10, 1, 30, 10, 10): how long
+                        rows wait for a commit, a call of the sink, opening an end, the wait
+                        before a restart, the pause between idle advances, and how long a
+                        quiet pipeline goes without asking the sink whether it was
+                        superseded (0: never)
+  CDC_ADMIN_LISTEN      host:port on which the running pipeline answers GET /metrics
+                        (Prometheus text), /status (JSON) and /health; unset: it does not
+                        listen. No authentication: a local address or a trusted network
+  CDC_STATS_SECS        a line of statistics in the log this often (default 60; 0: none)
+  CDC_LOG_FORMAT        text (default) or json: one JSON object a line on stderr
   CDC_BATCH_ROWS        rows after which the pipeline commits at the end of the source
                         transaction it is in (default 1000); it also commits when nothing
                         is waiting, so this matters only while the source is faster
@@ -75,28 +106,80 @@ const REPLICATOR: (&str, &str) = ("cdc_replicator", "CDC_REPLICATOR_PASSWORD");
 const VERIFIER: (&str, &str) = ("cdc_verifier", "CDC_VERIFIER_PASSWORD");
 const LAB_SINK: &str = "postgresql://postgres:local_only@127.0.0.1:55436/row_sink";
 
+/// The URL with the password a file holds: its first line. The password of a URL that has
+/// one is replaced. A file anyone but its owner may read is said, not refused.
+fn with_password(url: String, file: Option<String>) -> Result<String> {
+    let Some(file) = file.filter(|file| !file.is_empty()) else {
+        return Ok(url);
+    };
+    let content = std::fs::read_to_string(&file)
+        .with_context(|| format!("the password file {file} cannot be read"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&file)?.permissions().mode();
+        if mode & 0o077 != 0 {
+            warn!(%file, mode = %format_args!("{:o}", mode & 0o777),
+                "the password file can be read by others than its owner");
+        }
+    }
+    let password = content.lines().next().unwrap_or_default();
+    ensure!(!password.is_empty(), "the password file {file} is empty");
+    insert_password(&url, password)
+        .with_context(|| format!("the URL the password of {file} belongs to"))
+}
+
+/// Puts a password into a connection URL (`scheme://user[:password]@host...`).
+fn insert_password(url: &str, password: &str) -> Result<String> {
+    let (scheme, rest) = url
+        .split_once("://")
+        .context("a password file needs a connection URL (postgresql://user@host/db)")?;
+    let end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(end);
+    let (user, host) = authority
+        .rsplit_once('@')
+        .context("a password file needs a URL that names the user (postgresql://user@host/db)")?;
+    let user = user.split_once(':').map_or(user, |(user, _)| user);
+    // Everything but letters and digits is written as %XX: any password is then valid.
+    let mut encoded = String::new();
+    for byte in password.bytes() {
+        match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(byte as char)
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    Ok(format!("{scheme}://{user}:{encoded}@{host}{path}"))
+}
+
 /// Where changes are read from.
-pub fn source_url() -> String {
-    env::var("CDC_SOURCE_URL").unwrap_or_else(|_| LAB_SOURCE.into())
+pub fn source_url() -> Result<String> {
+    let url = config::get("CDC_SOURCE_URL").unwrap_or_else(|| LAB_SOURCE.into());
+    with_password(url, config::get("CDC_SOURCE_PASSWORD_FILE"))
 }
 
 /// Where events and the checkpoint are stored.
-fn sink_url() -> String {
-    env::var("CDC_SINK_URL").unwrap_or_else(|_| LAB_SINK.into())
+fn sink_url() -> Result<String> {
+    let url = config::get("CDC_SINK_URL").unwrap_or_else(|| LAB_SINK.into());
+    if url.starts_with(sink_kafka::SCHEME) {
+        return Ok(url);
+    }
+    with_password(url, config::get("CDC_SINK_PASSWORD_FILE"))
 }
 
 /// The connection `setup source` creates the source's objects with.
 fn source_admin_url() -> String {
-    env::var("CDC_SOURCE_ADMIN_URL").unwrap_or_else(|_| LAB_SOURCE_ADMIN.into())
+    config::get("CDC_SOURCE_ADMIN_URL").unwrap_or_else(|| LAB_SOURCE_ADMIN.into())
 }
 
 fn connect(url: &str, what: &str) -> Result<Client> {
-    Client::connect(url, NoTls).with_context(|| format!("connecting to the {what}"))
+    pg_connect::client(url).with_context(|| format!("connecting to the {what}"))
 }
 
 /// Host, port and database a URL points at.
 fn target(url: &str) -> Result<(Vec<Host>, Vec<u16>, Option<String>)> {
-    let config: postgres::Config = url.parse().context("invalid connection URL")?;
+    let (config, _) = pg_connect::open(url).context("invalid connection URL")?;
     Ok((
         config.get_hosts().to_vec(),
         config.get_ports().to_vec(),
@@ -192,27 +275,95 @@ impl FromStr for CrashAt {
 }
 
 /// What the environment says about the pipeline itself, whatever the sink is.
+/// Rows the PostgreSQL sink sends as one INSERT.
+fn insert_rows() -> Result<usize> {
+    let rows = config::var::<usize>("CDC_SINK_INSERT_ROWS")?.unwrap_or(sink_postgres::INSERT_ROWS);
+    ensure!(rows > 0, "CDC_SINK_INSERT_ROWS must be at least 1");
+    Ok(rows)
+}
+
 fn settings() -> Result<Settings> {
     let mut settings = Settings::default();
-    if let Some(rows) = kafka::var::<usize>("CDC_BATCH_ROWS")? {
+    if let Some(rows) = config::var::<usize>("CDC_BATCH_ROWS")? {
         ensure!(rows > 0, "CDC_BATCH_ROWS must be at least 1");
         settings.batch_rows = rows;
     }
-    settings.snapshot = match env::var("CDC_SNAPSHOT").ok().as_deref() {
+    settings.snapshot = match config::get("CDC_SNAPSHOT").as_deref() {
         None | Some("initial") => SnapshotMode::Initial,
         Some("never") => SnapshotMode::Never,
         Some(other) => bail!("CDC_SNAPSHOT={other}: initial or never"),
     };
-    if let Some(secs) = kafka::var::<u64>("CDC_SNAPSHOT_START_SECS")? {
+    if let Some(secs) = config::var::<u64>("CDC_SNAPSHOT_START_SECS")? {
         ensure!(secs > 0, "CDC_SNAPSHOT_START_SECS must be at least 1");
         settings.snapshot_start = std::time::Duration::from_secs(secs);
     }
+    use std::time::Duration;
+    type Limit = (
+        &'static str,
+        fn(u64) -> Duration,
+        fn(&mut Settings) -> &mut Duration,
+        u64,
+    );
+    let limits: [Limit; 7] = [
+        (
+            "CDC_BATCH_AGE_MS",
+            Duration::from_millis,
+            |s| &mut s.batch_age,
+            0,
+        ),
+        (
+            "CDC_SINK_CALL_SECS",
+            Duration::from_secs,
+            |s| &mut s.sink_call,
+            1,
+        ),
+        (
+            "CDC_CONNECT_SECS",
+            Duration::from_secs,
+            |s| &mut s.connect,
+            1,
+        ),
+        (
+            "CDC_BACKOFF_MIN_SECS",
+            Duration::from_secs,
+            |s| &mut s.backoff_min,
+            1,
+        ),
+        (
+            "CDC_BACKOFF_MAX_SECS",
+            Duration::from_secs,
+            |s| &mut s.backoff_max,
+            1,
+        ),
+        (
+            "CDC_IDLE_SECS",
+            Duration::from_secs,
+            |s| &mut s.idle_interval,
+            1,
+        ),
+        (
+            "CDC_IDLE_CHECK_SECS",
+            Duration::from_secs,
+            |s| &mut s.idle_check,
+            0,
+        ),
+    ];
+    for (name, unit, field, least) in limits {
+        if let Some(value) = config::var::<u64>(name)? {
+            ensure!(value >= least, "{name} must be at least {least}");
+            *field(&mut settings) = unit(value);
+        }
+    }
+    ensure!(
+        settings.backoff_min <= settings.backoff_max,
+        "CDC_BACKOFF_MIN_SECS must not be more than CDC_BACKOFF_MAX_SECS"
+    );
     Ok(settings)
 }
 
 /// Blocks of a table that a snapshot reads as one chunk.
 fn chunk_blocks() -> Result<u32> {
-    let blocks = kafka::var::<u32>("CDC_SNAPSHOT_CHUNK_BLOCKS")?;
+    let blocks = config::var::<u32>("CDC_SNAPSHOT_CHUNK_BLOCKS")?;
     ensure!(
         blocks != Some(0),
         "CDC_SNAPSHOT_CHUNK_BLOCKS must be at least 1"
@@ -222,7 +373,7 @@ fn chunk_blocks() -> Result<u32> {
 
 /// Connections that read a snapshot.
 fn snapshot_workers() -> Result<u32> {
-    let workers = kafka::var::<u32>("CDC_SNAPSHOT_WORKERS")?;
+    let workers = config::var::<u32>("CDC_SNAPSHOT_WORKERS")?;
     ensure!(
         workers != Some(0),
         "CDC_SNAPSHOT_WORKERS must be at least 1"
@@ -239,7 +390,7 @@ fn stream(once: bool, crash_at: Option<CrashAt>) -> Result<()> {
         Some(at) => Arc::new(CrashProbe::new(at)),
         None => Arc::new(NoProbe),
     };
-    let (source, sink) = (source_url(), sink_url());
+    let (source, sink) = (source_url()?, sink_url()?);
     let settings = settings()?;
     // One name per process: start time and process id.
     let owner = format!("{seed:x}-{}", std::process::id());
@@ -249,8 +400,23 @@ fn stream(once: bool, crash_at: Option<CrashAt>) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let pause = kafka::var::<u64>("CDC_SNAPSHOT_TEST_PAUSE_MS")?.unwrap_or(0);
-    let lock_pause = kafka::var::<u64>("CDC_SNAPSHOT_TEST_LOCK_PAUSE_MS")?.unwrap_or(0);
+    // Who counts the pipeline's work, the line of the log that shows it, and the address
+    // that answers with it (notes/v0.8-spec.md 3.2, 3.4).
+    let counters = Arc::new(cdc_telemetry::metrics::Counters::new());
+    let meter: Arc<dyn cdc_core::Meter> = Arc::new(admin::Counting(counters.clone()));
+    if let Some(address) = config::get("CDC_ADMIN_LISTEN").filter(|a| !a.is_empty()) {
+        let listener = runtime.block_on(admin::listen(&address))?;
+        runtime.spawn(admin::serve(listener, counters.clone()));
+    }
+    match config::var::<u64>("CDC_STATS_SECS")?.unwrap_or(60) {
+        0 => {}
+        secs => {
+            let every = std::time::Duration::from_secs(secs);
+            runtime.spawn(admin::report(counters.clone(), every));
+        }
+    }
+    let pause = config::var::<u64>("CDC_SNAPSHOT_TEST_PAUSE_MS")?.unwrap_or(0);
+    let lock_pause = config::var::<u64>("CDC_SNAPSHOT_TEST_LOCK_PAUSE_MS")?.unwrap_or(0);
     let pause = std::time::Duration::from_millis(pause);
     let lock_pause = std::time::Duration::from_millis(lock_pause);
     if sink.starts_with(sink_kafka::SCHEME) {
@@ -258,9 +424,10 @@ fn stream(once: bool, crash_at: Option<CrashAt>) -> Result<()> {
             kafka::KafkaConnector::new(source, kafka::config(&sink)?, probe, owner)?
                 .snapshot(chunk_blocks()?, snapshot_workers()?)
                 .snapshot_pauses(pause, lock_pause);
-        return runtime.block_on(supervisor::run(
+        return runtime.block_on(supervisor::run_metered(
             &mut connector,
             settings,
+            meter,
             once,
             seed,
             stop_requested(),
@@ -270,10 +437,12 @@ fn stream(once: bool, crash_at: Option<CrashAt>) -> Result<()> {
     let mut connector = connector::PgConnector::new(source, sink, probe, owner, chunk_blocks()?)
         .snapshot_pause(pause)
         .snapshot_workers(snapshot_workers()?)
-        .snapshot_lock_pause(lock_pause);
-    runtime.block_on(supervisor::run(
+        .snapshot_lock_pause(lock_pause)
+        .insert_rows(insert_rows()?);
+    runtime.block_on(supervisor::run_metered(
         &mut connector,
         settings,
+        meter,
         once,
         seed,
         stop_requested(),
@@ -289,7 +458,7 @@ fn role(db: &mut Client, (name, variable): (&str, &str)) -> Result<()> {
         info!(role = %name, "the role exists; left unchanged");
         return Ok(());
     }
-    let password = env::var(variable).unwrap_or_else(|_| LAB_PASSWORD.into());
+    let password = config::get(variable).unwrap_or_else(|| LAB_PASSWORD.into());
     // CREATE ROLE takes no parameters; the server quotes the values.
     let create: String = db
         .query_one(
@@ -306,6 +475,15 @@ fn role(db: &mut Client, (name, variable): (&str, &str)) -> Result<()> {
 /// pipeline itself creates nothing there but its slot, and only when it is started without
 /// one (`slot` unset here).
 fn setup_source(slot: bool) -> Result<()> {
+    // It creates the tables and the publication of the lab, by their names in sql/source.sql.
+    // Another source is prepared by its administrator (notes/operations.md).
+    ensure!(
+        cdc_core::publication() == cdc_core::DEFAULT_PUBLICATION,
+        "`cdc setup source` creates the lab's tables and its publication {}; with another \
+         publication ({}) the source is prepared by hand (notes/operations.md)",
+        cdc_core::DEFAULT_PUBLICATION,
+        cdc_core::publication()
+    );
     let mut db = connect(&source_admin_url(), "source")?;
     db.batch_execute(include_str!("../../../sql/source.sql"))?;
     role(&mut db, REPLICATOR)?;
@@ -320,20 +498,20 @@ fn setup_source(slot: bool) -> Result<()> {
     let existed = db
         .query_opt(
             "SELECT 1 FROM pg_replication_slots WHERE slot_name=$1",
-            &[&SLOT],
+            &[&cdc_core::slot()],
         )?
         .is_some();
     if existed {
         // Whatever an earlier sink held of this slot is not in a sink initialised now.
-        warn!(slot = %SLOT, "the slot exists; left unchanged");
+        warn!(slot = %cdc_core::slot(), "the slot exists; left unchanged");
     } else if !slot {
-        info!(slot = %SLOT, "no slot created: the pipeline creates it at its first start");
+        info!(slot = %cdc_core::slot(), "no slot created: the pipeline creates it at its first start");
     } else {
         db.query_one(
             "SELECT slot_name FROM pg_create_logical_replication_slot($1,'pgoutput')",
-            &[&SLOT],
+            &[&cdc_core::slot()],
         )?;
-        info!(slot = %SLOT, "slot created");
+        info!(slot = %cdc_core::slot(), "slot created");
     }
     // The verifier's reference slot is dropped when its comparison ends. One that is left
     // (the verifier was killed) is read by nobody and keeps the source's WAL for ever.
@@ -354,7 +532,7 @@ fn setup_source(slot: bool) -> Result<()> {
 /// It reads the source with the pipeline's own connection: what the pipeline may not see,
 /// `setup sink` does not need.
 fn setup_sink() -> Result<()> {
-    let (source, sink) = (source_url(), sink_url());
+    let (source, sink) = (source_url()?, sink_url()?);
     let kafka = match sink.starts_with(sink_kafka::SCHEME) {
         true => Some(kafka::config(&sink)?),
         false => None,
@@ -367,18 +545,20 @@ fn setup_sink() -> Result<()> {
     // Without a slot the position is 0/0, which says that none is recorded: the pipeline
     // creates the slot at its first start and records where it begins.
     let home = db.query_one(
-        "SELECT (SELECT system_identifier::text FROM pg_control_system()),
-                current_database()::text,
-                (SELECT timeline_id FROM pg_control_checkpoint()),
-                (SELECT count(*) FROM pg_replication_slots WHERE slot_name=$1),
-                (SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name=$1)",
-        &[&SLOT],
+        &format!(
+            "SELECT (SELECT system_identifier::text FROM pg_control_system()),
+                    current_database()::text, {},
+                    (SELECT count(*) FROM pg_replication_slots WHERE slot_name=$1),
+                    (SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name=$1)",
+            source_postgres::TIMELINE
+        ),
+        &[&cdc_core::slot()],
     )?;
     let (system, database, timeline): (String, String, i32) =
         (home.get(0), home.get(1), home.get(2));
     let position = match home.get::<_, i64>(3) {
         0 => {
-            info!(slot = %SLOT, "the source has no slot: the sink starts without a position");
+            info!(slot = %slot(), "the source has no slot: the sink starts without a position");
             "0/0".to_owned()
         }
         _ => home
@@ -402,20 +582,33 @@ fn setup_sink() -> Result<()> {
         )?
         .is_some();
     if old_format {
+        let slot_name = slot();
         bail!(
             "the sink holds events in the format of an earlier version, which this version \
              does not read or convert. Start over: drop public.row_events and \
-             public.row_checkpoint in the sink and the slot {SLOT} on the source, then run \
+             public.row_checkpoint in the sink and the slot {slot_name} on the source, then run \
              `cdc setup`"
         );
     }
     db.batch_execute(include_str!("../../../sql/sink.sql"))?;
+    // A sink belongs to one slot (notes/v0.8-spec.md 3.1).
+    if let Some(row) = db.query_opt(
+        "SELECT slot_name FROM public.row_checkpoint WHERE slot_name<>$1 LIMIT 1",
+        &[&slot()],
+    )? {
+        bail!(
+            "the sink holds the position of the replication slot {}, and this pipeline's \
+             slot is {}: a sink belongs to one slot",
+            row.get::<_, String>(0),
+            slot()
+        );
+    }
     // An initialised sink is left as it is, whatever it says: only the start check decides
     // whether it fits this source.
     let initialised = db.execute(
         "INSERT INTO public.row_checkpoint(slot_name,system_identifier,database,timeline,generation,end_lsn)
          VALUES ($1,$2,$3,$4,0,$5::text::pg_lsn) ON CONFLICT (slot_name) DO NOTHING",
-        &[&SLOT, &system, &database, &timeline, &position],
+        &[&slot(), &system, &database, &timeline, &position],
     )? == 1;
     if initialised {
         info!(source = %format_args!("{system}/{database}"), %position, "sink initialised");
@@ -500,6 +693,11 @@ enum Command {
     Snapshot {
         tables: Option<Vec<String>>,
     },
+    Config,
+    Status {
+        json: bool,
+        max_lag: Option<u64>,
+    },
     Run(Options),
 }
 
@@ -516,6 +714,22 @@ fn command(args: &[String]) -> Result<Command> {
                 _ => bail!(USAGE),
             };
             Command::Setup { part, slot }
+        }
+        [cmd] if cmd == "config" => Command::Config,
+        [cmd, rest @ ..] if cmd == "status" => {
+            let (mut json, mut max_lag) = (false, None);
+            let mut rest = rest.iter();
+            while let Some(flag) = rest.next() {
+                match flag.as_str() {
+                    "--json" => json = true,
+                    "--max-lag-bytes" => {
+                        let bytes = rest.next().and_then(|n| n.parse().ok());
+                        max_lag = Some(bytes.context(USAGE)?);
+                    }
+                    _ => bail!(USAGE),
+                }
+            }
+            Command::Status { json, max_lag }
         }
         [cmd] if cmd == "inspect" => Command::Inspect { last: None },
         [cmd, flag, n] if cmd == "inspect" && flag == "--last" => Command::Inspect {
@@ -556,15 +770,21 @@ fn execute(command: Command) -> Result<()> {
             }
             Ok(())
         }
+        Command::Config => {
+            config::print();
+            Ok(())
+        }
+        // Answered in `main`: its exit code says more than done or failed.
+        Command::Status { .. } => unreachable!("`main` runs it"),
         Command::Inspect { last } => {
-            let sink = sink_url();
+            let sink = sink_url()?;
             if sink.starts_with(sink_kafka::SCHEME) {
                 return kafka::inspect(kafka::config(&sink)?, last.unwrap_or(20));
             }
             ensure!(last.is_none(), "--last is for a Kafka sink\n{USAGE}");
             inspect(&mut connect(&sink, "sink")?)
         }
-        Command::Tap { once } => tap::run(&mut connect(&source_url(), "source")?, once),
+        Command::Tap { once } => tap::run(&mut connect(&source_url()?, "source")?, once),
         Command::Snapshot { tables } => request(tables.as_deref()),
         Command::Run(options) => stream(options.once, options.crash_at),
     }
@@ -572,7 +792,7 @@ fn execute(command: Command) -> Result<()> {
 
 /// `cdc snapshot`: records the request in the sink and prints the tables.
 fn request(tables: Option<&[String]>) -> Result<()> {
-    let (source, sink) = (source_url(), sink_url());
+    let (source, sink) = (source_url()?, sink_url()?);
     let started = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -603,17 +823,68 @@ fn request(tables: Option<&[String]>) -> Result<()> {
     Ok(())
 }
 
+/// Takes `--config FILE` out of the arguments, wherever it stands.
+fn config_file(args: &mut Vec<String>) -> Result<Option<String>> {
+    let Some(at) = args.iter().position(|arg| arg == "--config") else {
+        return Ok(None);
+    };
+    ensure!(at + 1 < args.len(), "--config takes a file\n{USAGE}");
+    let file = args.remove(at + 1);
+    args.remove(at);
+    ensure!(
+        !args.iter().any(|arg| arg == "--config"),
+        "--config once\n{USAGE}"
+    );
+    Ok(Some(file))
+}
+
+/// The settings every command works with: the file, then the names.
+fn configure(file: Option<&str>) -> Result<()> {
+    config::load(file)?;
+    let slot = config::get("CDC_SLOT").unwrap_or_else(|| cdc_core::DEFAULT_SLOT.into());
+    let publication =
+        config::get("CDC_PUBLICATION").unwrap_or_else(|| cdc_core::DEFAULT_PUBLICATION.into());
+    cdc_core::set_names(&slot, &publication).map_err(anyhow::Error::msg)
+}
+
 fn main() -> ExitCode {
-    let args = env::args().skip(1).collect::<Vec<_>>();
-    // A wrong command line is answered with the usage text, not with a log line.
-    let command = match command(&args) {
+    let mut args = env::args().skip(1).collect::<Vec<_>>();
+    // A wrong command line is answered with the usage text, not with a log line, and so
+    // is a configuration that cannot be read.
+    let command = config_file(&mut args).and_then(|file| {
+        let command = command(&args)?;
+        configure(file.as_deref())?;
+        Ok(command)
+    });
+    let command = match command {
         Ok(command) => command,
         Err(e) => {
-            eprintln!("{e}");
+            eprintln!("{e:#}");
             return ExitCode::FAILURE;
         }
     };
-    logging::init();
+    let format = match config::get("CDC_LOG_FORMAT").as_deref() {
+        None | Some("text") => logging::Format::Text,
+        Some("json") => logging::Format::Json,
+        Some(other) => {
+            eprintln!("CDC_LOG_FORMAT={other}: text or json");
+            return ExitCode::FAILURE;
+        }
+    };
+    logging::init_as(format);
+    if let Command::Status { json, max_lag } = command {
+        let asked = source_url()
+            .and_then(|source| Ok((source, sink_url()?)))
+            .and_then(|(source, sink)| status::run(&source, &sink, json, max_lag));
+        return match asked {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::from(1),
+            Err(e) => {
+                error!("{e:#}");
+                ExitCode::from(2)
+            }
+        };
+    }
     match execute(command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

@@ -2,11 +2,11 @@
 //!
 //! Connection settings for the replication stream.
 use anyhow::{bail, ensure, Context, Result};
-use cdc_core::SLOT;
+use cdc_core::slot;
 use pgwire_replication::{Lsn, ReplicationClient, ReplicationConfig, TlsConfig};
 use tokio_postgres::config::Host;
 
-pub const PUBLICATION: &str = "row_lab_pub";
+use cdc_core::publication;
 /// The server prints values as text, and how it prints them follows the session: the
 /// database or the role may have set another date style. These are the settings of
 /// PostgreSQL's own subscriber, with the time zone and the form of bytea fixed as well.
@@ -56,7 +56,15 @@ pub async fn open(config: ReplicationConfig) -> Result<ReplicationClient> {
 /// Replication connection settings from the same URL the SQL connection uses.
 /// `start` is both where the server starts sending and what is reported as flushed.
 pub fn replication_config(url: &str, start: Lsn) -> Result<ReplicationConfig> {
-    let pg: tokio_postgres::Config = url.parse().context("invalid source URL")?;
+    let (url, tls) = pg_connect::split(url)?;
+    let pg: tokio_postgres::Config = url
+        .parse()
+        .map_err(|e: tokio_postgres::Error| anyhow::anyhow!("invalid source URL: {e}"))?;
+    let tls = match tls.mode {
+        pg_connect::Mode::Disable => TlsConfig::disabled(),
+        pg_connect::Mode::Require => TlsConfig::require(),
+        pg_connect::Mode::VerifyFull => TlsConfig::verify_full(tls.root),
+    };
     let host = match pg.get_hosts().first() {
         Some(Host::Tcp(host)) => host.clone(),
         _ => bail!("the source URL needs a TCP host"),
@@ -67,11 +75,11 @@ pub fn replication_config(url: &str, start: Lsn) -> Result<ReplicationConfig> {
         pg.get_user().context("the source URL needs a user")?,
         password,
         pg.get_dbname().context("the source URL needs a database")?,
-        SLOT,
-        PUBLICATION,
+        slot(),
+        publication(),
     )
     .with_port(pg.get_ports().first().copied().unwrap_or(5432))
-    .with_tls(TlsConfig::disabled())
+    .with_tls(tls)
     .with_start_lsn(start)
     .with_options(SESSION_OPTIONS)
     .with_application_name("pg-row-cdc"))
@@ -92,7 +100,7 @@ mod tests {
         );
         assert_eq!(
             (c.password.as_str(), c.database.as_str(), c.slot.as_str()),
-            ("local_only", "row_lab", SLOT)
+            ("local_only", "row_lab", slot())
         );
         assert_eq!(c.start_lsn, Lsn(0x19D_46C8));
         // Unset: the client reports `start_lsn` as flushed until told otherwise.

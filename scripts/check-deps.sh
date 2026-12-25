@@ -39,6 +39,15 @@ if [ -n "$shared" ]; then
   echo "$shared" | sort -u >&2
   exit 1
 fi
+# How a PostgreSQL connection is made (TLS) is shared by the pipeline and the verifier; it
+# is nothing of what the verifier checks, and it knows no crate of the workspace.
+own=$(cargo tree --locked -p pg-connect -e normal --prefix none | sed 1d |
+  grep -E '^(cdc-[a-z]+|source-postgres|sink-postgres|sink-kafka|pgwire-replication|rdkafka) ' || :)
+if [ -n "$own" ]; then
+  echo "pg-connect must not depend on:" >&2
+  echo "$own" | sort -u >&2
+  exit 1
+fi
 # Only a program decides to end the process. Fault injection reaches the libraries as a Probe.
 exits=$(grep -rn 'process::exit\|process::abort' crates --include='*.rs' || :)
 if [ -n "$exits" ]; then

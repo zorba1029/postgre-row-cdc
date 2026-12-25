@@ -42,7 +42,12 @@ use std::{
 use tracing::{debug, info};
 
 const SCHEME: &str = "kafka://";
-const SLOT: &str = "row_lab_slot";
+/// The key of the position record: the name of the pipeline's slot (`VERIFIER_SLOT`, or
+/// the lab's).
+fn slot() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| std::env::var("VERIFIER_SLOT").unwrap_or_else(|_| "row_lab_slot".into()))
+}
 const EXAMPLES: usize = 5;
 /// Rows of the copy are sent to the database when they are this many bytes.
 const SEND: usize = 1 << 20;
@@ -164,13 +169,24 @@ fn consumer(sink: &Sink, committed: bool) -> Result<BaseConsumer<Quiet>> {
     } else {
         "read_uncommitted"
     };
-    ClientConfig::new()
+    let mut client = ClientConfig::new();
+    client
         .set("bootstrap.servers", &sink.brokers)
         .set("client.id", "pg-row-cdc-verifier")
         .set("group.id", "pg-row-cdc-verifier")
         .set("enable.auto.commit", "false")
         .set("enable.partition.eof", "true")
-        .set("isolation.level", isolation)
+        .set("isolation.level", isolation);
+    // How the brokers are reached, as the operator says it: `name=value,...`
+    // (security.protocol, ssl.ca.location, sasl.username, ...).
+    let settings = std::env::var("VERIFIER_KAFKA_CLIENT").unwrap_or_default();
+    for setting in settings.split(',').filter(|setting| !setting.is_empty()) {
+        let (name, value) = setting
+            .split_once('=')
+            .with_context(|| format!("VERIFIER_KAFKA_CLIENT: {setting:?} is not name=value"))?;
+        client.set(name, value);
+    }
+    client
         .create_with_context(Quiet)
         .context("creating a Kafka consumer")
 }
@@ -311,6 +327,10 @@ pub struct Outcome {
     position: String,
     /// Records in the log that no consumer of committed records is given.
     uncommitted: usize,
+    /// With `--online`: committed records of transactions after the position, left out.
+    later: usize,
+    /// With `--online`: how long the position that was read took to be complete everywhere.
+    online: Option<Duration>,
     problems: Vec<(&'static str, usize)>,
     examples: Vec<String>,
 }
@@ -362,6 +382,9 @@ impl fmt::Display for Outcome {
         )?;
         for (kind, count) in &self.problems {
             write!(f, " {kind}={count}")?;
+        }
+        if let Some(waited) = self.online {
+            write!(f, " later={} waited_ms={}", self.later, waited.as_millis())?;
         }
         writeln!(f)?;
         for example in &self.examples {
@@ -518,7 +541,7 @@ fn store(copy: &mut Client, table: &str, rows: &str) -> Result<()> {
 fn position(sink: &Sink, records: &[Record], outcome: &mut Outcome) -> Result<(u64, String)> {
     let mut last: Option<(u64, i64, Value)> = None;
     for record in records {
-        if record.key.as_deref() != Some(SLOT.as_bytes()) {
+        if record.key.as_deref() != Some(slot().as_bytes()) {
             continue;
         }
         let value: Value =
@@ -556,7 +579,8 @@ fn position(sink: &Sink, records: &[Record], outcome: &mut Outcome) -> Result<(u
         .split_once('/')
         .context("position: source")?;
     let row = format!(
-        "{SLOT}\t{}\t{}\t{}\t{generation}\t{}\t{}\n",
+        "{}\t{}\t{}\t{}\t{generation}\t{}\t{}\n",
+        slot(),
         field(system),
         field(database),
         value["timeline"].as_i64().context("position: timeline")?,
@@ -684,6 +708,9 @@ struct Table<'a> {
     partitions: i32,
     /// The sink's position.
     position: u64,
+    /// The sink is written to meanwhile: what committed after the position that was read
+    /// is not damage, and is left out of the copy.
+    online: bool,
     /// Where each key was read,
     homes: HashMap<Vec<u8>, i32>,
     /// in which partitions each event that every partition gets, and what it is,
@@ -695,12 +722,13 @@ struct Table<'a> {
 }
 
 impl<'a> Table<'a> {
-    fn new(sink: &'a Sink, topic: &'a str, partitions: i32, position: u64) -> Self {
+    fn new(sink: &'a Sink, topic: &'a str, partitions: i32, position: u64, online: bool) -> Self {
         Self {
             sink,
             topic,
             partitions,
             position,
+            online,
             homes: HashMap::new(),
             everywhere: BTreeMap::new(),
             seen: HashSet::new(),
@@ -721,6 +749,12 @@ impl<'a> Table<'a> {
         };
         let id = (event.lsn, event.index);
         let name = format!("{}#{}", lsn(event.lsn), event.index);
+        // A transaction that committed after the position was read. Its records may not be
+        // readable in every partition yet, so nothing is said about it.
+        if self.online && !event.of_snapshot && event.lsn >= self.position {
+            outcome.later += 1;
+            return;
+        }
         outcome.records += 1;
 
         // The record is what its value says.
@@ -866,6 +900,16 @@ impl Everything {
     }
 }
 
+/// Whether the sink's position has reached `target` (`X/Y`), and the position.
+pub fn reached(url: &str, target: &str) -> Result<(String, bool)> {
+    let line = position_line(url)?;
+    let at = line
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("lsn="))
+        .context("a position line without lsn")?;
+    Ok((at.to_owned(), parse_lsn(at)? >= parse_lsn(target)?))
+}
+
 /// The sink's position as its newest position record gives it, in one line: for a script
 /// that waits for the pipeline. Reads the end of one topic only.
 pub fn position_line(url: &str) -> Result<String> {
@@ -879,7 +923,7 @@ pub fn position_line(url: &str) -> Result<String> {
     let mut newest = None;
     for from in [low.max(end - WINDOW), low] {
         read(&sink, true, &topic, &[(from, end)], |record| {
-            if record.key.as_deref() == Some(SLOT.as_bytes()) {
+            if record.key.as_deref() == Some(slot().as_bytes()) {
                 newest = Some(record.value);
             }
             Ok(())
@@ -899,7 +943,39 @@ pub fn position_line(url: &str) -> Result<String> {
     ))
 }
 
-pub fn run(url: &str, copy: &mut Client) -> Result<Outcome> {
+/// Where every partition of every topic ends: for a consumer of committed records, and its log.
+type Limits = BTreeMap<String, (Vec<(i64, i64)>, Vec<(i64, i64)>)>;
+
+/// The limits of all topics, and the partitions that a consumer of committed records cannot
+/// read to the end: a transaction is open there.
+fn limits(sink: &Sink, topics: &BTreeMap<String, i32>) -> Result<(Limits, Vec<String>)> {
+    let (committed, all) = (consumer(sink, true)?, consumer(sink, false)?);
+    let mut limits = BTreeMap::new();
+    let mut open = vec![];
+    for (topic, partitions) in topics {
+        let readable = ends(&committed, topic, *partitions)?;
+        let whole = ends(&all, topic, *partitions)?;
+        for (partition, (r, w)) in readable.iter().zip(&whole).enumerate() {
+            if r.1 != w.1 {
+                open.push(format!("{topic} [{partition}] {} of {}", r.1, w.1));
+            }
+        }
+        limits.insert(topic.clone(), (readable, whole));
+    }
+    Ok((limits, open))
+}
+
+/// The position record that a consumer of committed records reads last now.
+fn position_now(sink: &Sink, outcome: &mut Outcome) -> Result<(u64, String)> {
+    let topic = sink.checkpoint();
+    let ends = ends(&consumer(sink, true)?, &topic, 1)?;
+    position(sink, &read_all(sink, &topic, &ends)?, outcome)
+}
+
+/// `online`: the sink is written to meanwhile. Every partition is read as far as a consumer
+/// of committed records can read it, and the copy holds what committed up to a position
+/// that was complete in every partition; the time is how long to wait for that.
+pub fn run(url: &str, copy: &mut Client, online: Option<Duration>) -> Result<Outcome> {
     let sink = Sink::parse(url)?;
     let topics = topics(&sink)?;
     let (checkpoint, schema_topic) = (sink.checkpoint(), sink.schemas());
@@ -914,36 +990,58 @@ pub fn run(url: &str, copy: &mut Client) -> Result<Outcome> {
         ..Outcome::default()
     };
 
-    // Where each partition ends for a consumer of committed records, and where its log
-    // ends. They differ while a transaction is open: what follows it is not readable yet,
-    // so a comparison now would report events as missing that are only late.
-    let (committed, all) = (consumer(&sink, true)?, consumer(&sink, false)?);
-    let mut limits = BTreeMap::new();
-    let mut open = vec![];
-    for (topic, partitions) in &topics {
-        let readable = ends(&committed, topic, *partitions)?;
-        let whole = ends(&all, topic, *partitions)?;
-        for (partition, (r, w)) in readable.iter().zip(&whole).enumerate() {
-            if r.1 != w.1 {
-                open.push(format!("{topic} [{partition}] {} of {}", r.1, w.1));
+    let started = Instant::now();
+    let (limits, at, checkpoint_row) = match online {
+        // Where each partition ends for a consumer of committed records, and where its log
+        // ends. They differ while a transaction is open: what follows it is not readable
+        // yet, so a comparison now would report events as missing that are only late.
+        None => {
+            let (limits, open) = limits(&sink, &topics)?;
+            ensure!(
+                open.is_empty(),
+                "a transaction is open: {} partition(s) cannot be read to the end by a consumer of \
+                 committed records ({}). The pipeline ends it when it starts, the broker when its \
+                 time limit has passed; `verifier kafka --online` reads what is committed",
+                open.len(),
+                open.join(", ")
+            );
+            let records = read_all(&sink, &checkpoint, &limits[&checkpoint].0)?;
+            let (at, row) = position(&sink, &records, &mut outcome)?;
+            (limits, at, row)
+        }
+        // A position record can be read before the markers of its transaction are written
+        // to the partitions of the tables: the broker writes them one partition after the
+        // other. They are all written once the producer's next transaction is committed
+        // (the broker does not let it begin before), or when no transaction is open at all.
+        // So: a position, then a later one or a sink at rest, and only then the ends.
+        Some(wait) => {
+            let (at, row) = position_now(&sink, &mut outcome)?;
+            loop {
+                let (limits, open) = limits(&sink, &topics)?;
+                if open.is_empty() {
+                    // The position may have moved before the ends were asked for; what is
+                    // beyond the one that was read is left out either way.
+                    outcome.online = Some(started.elapsed());
+                    break (limits, at, row);
+                }
+                if !reached(url, &lsn(at))?.1 {
+                    bail!("the position went back from {}", lsn(at));
+                }
+                if reached(url, &lsn(at + 1))?.1 {
+                    outcome.online = Some(started.elapsed());
+                    break (self::limits(&sink, &topics)?.0, at, row);
+                }
+                ensure!(
+                    started.elapsed() < wait,
+                    "a transaction stayed open for {} s and the position {} did not move: \
+                     whether its records are complete cannot be told ({})",
+                    wait.as_secs(),
+                    lsn(at),
+                    open.join(", ")
+                );
+                std::thread::sleep(Duration::from_millis(200));
             }
         }
-        limits.insert(topic.clone(), (readable, whole));
-    }
-    drop((committed, all));
-    ensure!(
-        open.is_empty(),
-        "a transaction is open: {} partition(s) cannot be read to the end by a consumer of \
-         committed records ({}). The pipeline ends it when it starts, the broker when its \
-         time limit has passed",
-        open.len(),
-        open.join(", ")
-    );
-
-    let started = Instant::now();
-    let (at, checkpoint_row) = {
-        let records = read_all(&sink, &checkpoint, &limits[&checkpoint].0)?;
-        position(&sink, &records, &mut outcome)?
     };
     outcome.position = lsn(at);
     let schema_rows = {
@@ -973,7 +1071,7 @@ pub fn run(url: &str, copy: &mut Client) -> Result<Outcome> {
             continue;
         }
         let (readable, whole) = &limits[topic];
-        let mut table = Table::new(&sink, topic, *partitions, at);
+        let mut table = Table::new(&sink, topic, *partitions, at, online.is_some());
         let mut writer = tx.copy_in("COPY public.row_events FROM STDIN")?;
         let committed = read(&sink, true, topic, readable, |record| {
             table.record(&record, &mut copied, &mut outcome);

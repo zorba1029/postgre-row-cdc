@@ -1,4 +1,4 @@
-.PHONY: check sim build up smoke live verify verifier-check snapshot snapshot-faults snapshot-bench faults kafka-sink kafka-faults kafka-contract bench kafka-bench round-trips versions kafka-precheck snapshot-precheck down
+.PHONY: check sim build up smoke live verify verifier-check ops snapshot snapshot-faults snapshot-bench faults kafka-sink kafka-faults kafka-contract bench kafka-bench round-trips versions kafka-precheck snapshot-precheck ops-precheck down
 
 BIG_ROWS ?= 1000000
 ROUNDS ?= 12
@@ -125,17 +125,29 @@ round-trips:
 	cargo build --release --locked --workspace --bins
 	sh scripts/round-trips.sh
 
-# verifier-check, the shortened verify, faults and snapshot on each of PostgreSQL 15-19
-# (notes/v0.5-spec.md, condition 13; notes/v0.7-spec.md, condition 15). About 24 minutes a
-# version. VERSIONS="15 19" CHECKS="snapshot" runs some.
+# verifier-check, the shortened verify, faults, snapshot and ops on each of PostgreSQL 15-19
+# (notes/v0.5-spec.md, condition 13; notes/v0.7-spec.md, condition 15; notes/v0.8-spec.md,
+# condition 15). About 36 minutes a version. VERSIONS="15 19" CHECKS="snapshot" runs some.
 versions:
 	sh scripts/versions.sh
 
 kafka-precheck:
 	sh experiments/kafka-precheck/run.sh
 
-# What PostgreSQL does with a slot's exported snapshot (notes/v0.7-spec.md 8). VERSIONS="15 19" for some.
+# What an operator uses: the settings file, a slot and a publication with other names,
+# /metrics, `cdc status`, a quiet pipeline that learns it was superseded, the comparison
+# while the source is written to, TLS to PostgreSQL and to Kafka (notes/v0.8-spec.md).
+# ONLY="names status" runs some parts. Ports 55531-55536. About 10 minutes.
+ops:
+	sh scripts/ops.sh
+
 VERSIONS ?= 15 16 17 18 19
+# Whether the transactions of an ordinary snapshot are an exact boundary for a comparison
+# while the source is written to (notes/v0.8-spec.md 8). About a minute a version; needs python3.
+ops-precheck:
+	for v in $(VERSIONS); do PG_VERSION=$$v sh experiments/ops-precheck/run.sh || exit 1; done
+
+# What PostgreSQL does with a slot's exported snapshot (notes/v0.7-spec.md 8). VERSIONS="15 19" for some.
 snapshot-precheck:
 	for v in $(VERSIONS); do PG_VERSION=$$v sh experiments/snapshot-precheck/run.sh || exit 1; done
 

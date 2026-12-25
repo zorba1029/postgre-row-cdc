@@ -1,0 +1,17 @@
+[package]
+name = "pg-connect"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# How a program of this repository opens a PostgreSQL connection: nothing of the pipeline.
+# The verifier uses it too, so it must not depend on a crate the verifier may not use
+# (scripts/check-deps.sh).
+[dependencies]
+anyhow.workspace = true
+postgres.workspace = true
+rustls.workspace = true
+tokio-postgres.workspace = true
+tokio-postgres-rustls.workspace = true
+webpki-roots.workspace = true
