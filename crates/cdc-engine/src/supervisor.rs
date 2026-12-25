@@ -3,10 +3,13 @@
 //! Strategy is one-for-all: the two actors share the changes in flight in the channel, so when
 //! one stops the other is stopped too and both start again from the sink's checkpoint.
 //! A transient error (lost connection) is retried with backoff; anything else ends the run.
-use crate::{receiver_actor, receiver_actor::PeerStopped, sink_actor, snapshot, Settings};
+use crate::{receiver_actor, receiver_actor::PeerStopped, sink_actor, snapshot, Env, Settings};
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use cdc_core::{lsn, Connector, Durable, Lsn, Progress, Sink, SinkState, Source, StartState, SLOT};
-use std::{collections::HashMap, future::Future, pin::Pin, time::Duration};
+use cdc_core::{
+    lsn, slot, Connector, Durable, Lsn, Measured, Meter, NoMeter, Phase, Progress, Sink, SinkState,
+    Source, StartState,
+};
+use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Duration};
 use tokio::{
     sync::{mpsc, watch},
     task::JoinError,
@@ -16,8 +19,6 @@ use tracing::{debug, info, info_span, warn, Instrument};
 
 /// Bounds the memory held between the two actors and is where backpressure starts.
 const MAILBOX: usize = 1024;
-const BACKOFF_MIN: Duration = Duration::from_secs(1);
-const BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// A run this long counts as recovered: the next failure starts at the shortest backoff.
 const HEALTHY_AFTER: Duration = Duration::from_secs(60);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -26,19 +27,18 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// this belongs to another pipeline.
 const SLOT_BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 const SLOT_BUSY_POLL: Duration = Duration::from_secs(1);
-/// How long reading the start state and opening both ends may take. A server that accepts
-/// the connection and then says nothing would otherwise stop the pipeline without an error.
-pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Reading the start state or opening an end, given up after `limit` (`Settings::connect`).
 async fn bounded<T>(
+    limit: Duration,
     what: &str,
     call: impl Future<Output = Result<T, cdc_core::Error>>,
 ) -> Result<T, cdc_core::Error> {
-    match tokio::time::timeout(CONNECT_TIMEOUT, call).await {
+    match tokio::time::timeout(limit, call).await {
         Ok(result) => result,
         Err(_) => Err(cdc_core::Error::transient(format!(
             "{what} took longer than {} s",
-            CONNECT_TIMEOUT.as_secs()
+            limit.as_secs()
         ))),
     }
 }
@@ -53,13 +53,15 @@ fn is_transient(error: &anyhow::Error) -> bool {
     })
 }
 
-/// 1 s, 2 s, 4 s ... capped at 30 s, then spread over the upper half so that several
-/// pipelines do not reconnect at the same moment.
-fn backoff(attempt: u32, random: u64) -> Duration {
-    let full = BACKOFF_MIN
-        .saturating_mul(1 << attempt.min(5))
-        .min(BACKOFF_MAX)
-        .as_millis() as u64;
+/// With the settings as they come: 1 s, 2 s, 4 s ... capped at 30 s, then spread over the
+/// upper half so that several pipelines do not reconnect at the same moment.
+fn backoff(settings: &Settings, attempt: u32, random: u64) -> Duration {
+    let full = settings
+        .backoff_min
+        .saturating_mul(1 << attempt.min(16))
+        .min(settings.backoff_max.max(settings.backoff_min))
+        .as_millis()
+        .max(1) as u64;
     Duration::from_millis(full / 2 + random % (full / 2 + 1))
 }
 
@@ -113,7 +115,8 @@ enum Start {
 /// and says what the run starts with. These errors are not retried: starting again cannot
 /// bring the changes back.
 fn start_check(state: &StartState) -> Result<Start> {
-    let missing = || anyhow!("replication slot {SLOT} does not exist; run `cdc setup`");
+    let slot_name = slot();
+    let missing = || anyhow!("replication slot {slot_name} does not exist; run `cdc setup`");
     let SinkState::Initialised {
         source,
         timeline,
@@ -124,7 +127,7 @@ fn start_check(state: &StartState) -> Result<Start> {
         let slot = state.slot.ok_or_else(missing)?;
         ensure!(
             !slot.lost,
-            "replication slot {SLOT} was invalidated (wal_status=lost) and the sink is not \
+            "replication slot {slot_name} was invalidated (wal_status=lost) and the sink is not \
              initialised; drop the slot and run `cdc setup`"
         );
         bail!(
@@ -142,7 +145,7 @@ fn start_check(state: &StartState) -> Result<Start> {
     ensure!(state.slot.is_some() || unused, missing());
     ensure!(
         !state.slot.is_some_and(|slot| slot.lost),
-        "replication slot {SLOT} was invalidated (wal_status=lost): the server removed WAL the \
+        "replication slot {slot_name} was invalidated (wal_status=lost): the server removed WAL the \
          slot still needed, so changes after {durable} cannot be received. To recover, drop the \
          slot, initialise the sink again with `cdc setup` and reload the table; the stored \
          events are incomplete from {durable} on"
@@ -173,7 +176,7 @@ fn start_check(state: &StartState) -> Result<Start> {
             "the sink has no checkpoint, but it records snapshots that were begun: {snapshots:?}"
         );
         let at = slot.confirmed.with_context(|| {
-            format!("the sink has no checkpoint and replication slot {SLOT} has no position")
+            format!("the sink has no checkpoint and replication slot {slot_name} has no position")
         })?;
         return Ok(Start::Prepare(snapshot::Task {
             create_slot: false,
@@ -183,7 +186,7 @@ fn start_check(state: &StartState) -> Result<Start> {
     if let Some(confirmed) = slot.confirmed {
         ensure!(
             confirmed <= checkpoint,
-            "replication slot {SLOT} is at {}, ahead of the sink checkpoint {durable}: \
+            "replication slot {slot_name} is at {}, ahead of the sink checkpoint {durable}: \
              changes between the two were confirmed without being stored and may be missing",
             lsn(confirmed)
         );
@@ -221,11 +224,13 @@ fn start_check(state: &StartState) -> Result<Start> {
 /// with an unreliable connection would wait for a taken slot for ever.
 async fn inspect_when_free<C: Connector>(
     connector: &mut C,
+    limit: Duration,
     busy_since: &mut Option<Instant>,
     stop: &mut Stop<'_, impl Future<Output = ()>>,
 ) -> Result<Option<StartState>> {
+    let slot_name = slot();
     loop {
-        let state = bounded("reading the start state", connector.inspect()).await?;
+        let state = bounded(limit, "reading the start state", connector.inspect()).await?;
         let Some(pid) = state.slot.and_then(|slot| slot.active_pid) else {
             *busy_since = None;
             return Ok(Some(state));
@@ -233,7 +238,7 @@ async fn inspect_when_free<C: Connector>(
         let since = *busy_since.get_or_insert_with(Instant::now);
         ensure!(
             since.elapsed() < SLOT_BUSY_TIMEOUT,
-            "replication slot {SLOT} is in use by another connection (server process {pid}) \
+            "replication slot {slot_name} is in use by another connection (server process {pid}) \
              after {} s: another pipeline is running on this slot",
             SLOT_BUSY_TIMEOUT.as_secs()
         );
@@ -259,7 +264,7 @@ fn recorded(sink: &SinkState) -> &[cdc_core::TableProgress] {
 async fn pipeline<S: Source, K: Sink>(
     source: S,
     sink: K,
-    settings: Settings,
+    env: Env,
     start: Lsn,
     from: HashMap<u32, Lsn>,
     until: Option<Lsn>,
@@ -273,10 +278,10 @@ async fn pipeline<S: Source, K: Sink>(
     let (stop_tx, stop_rx) = watch::channel(false);
     // The actors' lines carry the span of this life (`stream{run=N}`).
     let mut sink = tokio::spawn(
-        sink_actor::run(sink, settings.batch_rows, from, changes_rx, durable_tx).in_current_span(),
+        sink_actor::run(sink, env.clone(), from, changes_rx, durable_tx).in_current_span(),
     );
     let mut receiver = tokio::spawn(
-        receiver_actor::run(source, changes_tx, durable_rx, stop_rx, start, until)
+        receiver_actor::run(source, env, changes_tx, durable_rx, stop_rx, start, until)
             .in_current_span(),
     );
     let (abort_sink, abort_receiver) = (sink.abort_handle(), receiver.abort_handle());
@@ -332,18 +337,21 @@ async fn pipeline<S: Source, K: Sink>(
 /// the slot or a snapshot is missing, that comes first, and then the same again.
 async fn life<C: Connector>(
     connector: &mut C,
-    settings: Settings,
+    env: &Env,
     once: bool,
     restart: bool,
     busy_since: &mut Option<Instant>,
     stop: &mut Stop<'_, impl Future<Output = ()>>,
 ) -> Result<()> {
     let mut prepared = false;
+    let limit = env.settings.connect;
     loop {
-        let Some(state) = inspect_when_free(connector, busy_since, stop).await? else {
+        env.meter.record(Measured::Phase(Phase::Starting));
+        let Some(state) = inspect_when_free(connector, limit, busy_since, stop).await? else {
             return Ok(());
         };
         debug!(?state, "start check");
+        env.meter.record(Measured::WalEnd(state.wal_end));
         let (start, from) = match start_check(&state)? {
             Start::Stream { start, from } => (start, from),
             Start::Prepare(_) if prepared => {
@@ -354,12 +362,14 @@ async fn life<C: Connector>(
             }
             Start::Prepare(task) => {
                 info!(mode = %"snapshot", ?task, "before the stream");
+                env.meter.record(Measured::Phase(Phase::Snapshot));
                 let opened = bounded(
+                    limit,
                     "opening the snapshot and the sink",
                     connector.open_snapshot(),
                 );
                 let opened = opened.await?;
-                snapshot::run(opened, task, settings, stop).await?;
+                snapshot::run(opened, task, env.clone(), stop).await?;
                 if stop.requested {
                     return Ok(());
                 }
@@ -384,23 +394,29 @@ async fn life<C: Connector>(
                 mode = %"streaming",
                 start = %lsn(start),
                 until = %lsn(until),
-                "consumer ready: public.orders"
+                "consumer ready"
             ),
             None => {
-                info!(mode = %"streaming", start = %lsn(start), "consumer ready: public.orders")
+                info!(mode = %"streaming", start = %lsn(start), "consumer ready")
             }
         }
-        let opened = bounded("opening the source and the sink", connector.open(start));
+        let opened = bounded(
+            limit,
+            "opening the source and the sink",
+            connector.open(start),
+        );
         let (source, sink) = opened.await?;
         // The record of snapshots was read before the sink was opened, and a table may
         // have been asked for in between (`cdc snapshot`): its changes would be delivered
         // now, and its rows read later. From here on nobody else can change the record.
-        let now = bounded("reading the start state again", connector.inspect()).await?;
+        let again = bounded(limit, "reading the start state again", connector.inspect());
+        let now = again.await?;
         if recorded(&now.sink) != recorded(&state.sink) {
             let changed = "the record of snapshots changed before the sink was opened";
             return Err(cdc_core::Error::transient(changed).into());
         }
-        return pipeline(source, sink, settings, start, from, until, stop).await;
+        env.meter.record(Measured::Phase(Phase::Streaming));
+        return pipeline(source, sink, env.clone(), start, from, until, stop).await;
     }
 }
 
@@ -414,6 +430,19 @@ pub async fn run<C: Connector>(
     seed: u64,
     stop: impl Future<Output = ()>,
 ) -> Result<()> {
+    run_metered(connector, settings, Arc::new(NoMeter), once, seed, stop).await
+}
+
+/// [`run`], with someone who is told what the pipeline does (notes/v0.8-spec.md 3.2).
+pub async fn run_metered<C: Connector>(
+    connector: &mut C,
+    settings: Settings,
+    meter: Arc<dyn Meter>,
+    once: bool,
+    seed: u64,
+    stop: impl Future<Output = ()>,
+) -> Result<()> {
+    let env = Env { settings, meter };
     tokio::pin!(stop);
     let mut stop = Stop {
         signal: stop,
@@ -427,16 +456,9 @@ pub async fn run<C: Connector>(
         run += 1;
         let span = info_span!("stream", run);
         let started = Instant::now();
-        let result = life(
-            connector,
-            settings,
-            once,
-            run > 1,
-            &mut busy_since,
-            &mut stop,
-        )
-        .instrument(span.clone())
-        .await;
+        let result = life(connector, &env, once, run > 1, &mut busy_since, &mut stop)
+            .instrument(span.clone())
+            .await;
         let error = match result {
             Ok(()) => {
                 span.in_scope(|| info!("consumer stopped"));
@@ -455,8 +477,10 @@ pub async fn run<C: Connector>(
         if started.elapsed() >= HEALTHY_AFTER {
             attempt = 0;
         }
-        let wait = backoff(attempt, next_random(&mut random));
+        let wait = backoff(&settings, attempt, next_random(&mut random));
         attempt += 1;
+        env.meter.record(Measured::Restart { attempt });
+        env.meter.record(Measured::Phase(Phase::Waiting));
         span.in_scope(|| {
             warn!(
                 error = %format_args!("{error:#}"),
@@ -678,7 +702,7 @@ mod tests {
     fn backoff_grows_and_is_capped() {
         for (attempt, full_ms) in [(0, 1000), (1, 2000), (4, 16000), (5, 30000), (40, 30000)] {
             for random in [0, 1, 999, u64::MAX] {
-                let ms = backoff(attempt, random).as_millis() as u64;
+                let ms = backoff(&Settings::default(), attempt, random).as_millis() as u64;
                 assert!(
                     (full_ms / 2..=full_ms).contains(&ms),
                     "{attempt} {random} {ms}"

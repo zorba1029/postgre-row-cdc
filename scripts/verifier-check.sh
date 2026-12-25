@@ -1,7 +1,7 @@
 #!/bin/sh
 # Shows that the verifier finds what it is there to find: events are damaged on purpose and
 # each damage must be reported (completion condition 7 of notes/v0.4-spec.md, 10 of
-# notes/v0.5-spec.md, 13 of notes/v0.7-spec.md).
+# notes/v0.5-spec.md, 13 of notes/v0.7-spec.md, 11 of notes/v0.8-spec.md).
 # Uses its own throw-away containers on ports 55438 (source) and 55448 (sink); the lab is not touched.
 set -eu
 C=pg-row-cdc-vcheck
@@ -18,7 +18,9 @@ fail() {
   cat "$out"
   exit 1
 }
+pp=""
 cleanup() {
+  [ -z "$pp" ] || kill -9 "$pp" 2>/dev/null || :
   pair_stop
   rm -rf "$out" "$dir"
 }
@@ -519,4 +521,108 @@ pass "a record with another position than the snapshot's events is reported as m
 
 label="restored snapshots"
 expect 0 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+
+# --- The comparison while the source is written to (condition 11 of notes/v0.8-spec.md) ---
+# A pipeline runs, and one transaction of the source stays prepared: every snapshot of the
+# verifier has it as running, older transactions before it and newer ones after it.
+PAIR_SETUP="setup --no-slot"
+pair_start -c max_prepared_transactions=5 2>/dev/null
+PAIR_SETUP=
+q "INSERT INTO orders(customer,total_cents) SELECT 'read', g FROM generate_series(1,20) g"
+CDC_IDLE_SECS=1 "$bin/cdc" >"$dir/pipeline" 2>&1 &
+pp=$!
+for _ in $(seq 1 60); do
+  grep -q "snapshot done" "$dir/pipeline" && break
+  sleep 1
+done
+grep -q "snapshot done" "$dir/pipeline" || fail "online: the pipeline did not finish its snapshot"
+q "INSERT INTO orders(customer,total_cents) VALUES ('older', 1)"
+q "BEGIN; INSERT INTO orders(customer,total_cents) VALUES ('held', 2); PREPARE TRANSACTION 'held'"
+q "INSERT INTO orders(customer,total_cents) VALUES ('newer', 3)"
+compare="state --online --wait 30"
+# The event that inserted the order of that customer.
+inserted() { echo "event->>'op' = 'INSERT' AND event#>>'{after,customer}' = '$1'"; }
+
+label="undamaged, online"
+expect 0 missing=0 extra=0 different=0 source_rows=22
+grep -q "^boundary .* running=1 " "$out" || fail "$label: the prepared transaction is not running at the boundary: $(grep '^boundary ' "$out")"
+pass "undamaged, with a transaction running at the boundary: $(grep '^boundary ' "$out") $(grep '^state ' "$out")"
+
+damage "removed event of a newer transaction" "DELETE FROM row_events WHERE $(inserted newer)"
+expect 1 missing=1 extra=0 different=0
+restore
+pass "online: a removed INSERT of a transaction that began after the one that is running is reported as missing"
+
+damage "removed event of an older transaction" "DELETE FROM row_events WHERE $(inserted older)"
+expect 1 missing=1 extra=0 different=0
+restore
+pass "online: a removed INSERT of a transaction that ended before the one that is running is reported as missing"
+
+damage "removed READ" "DELETE FROM row_events WHERE (commit_lsn, event_index) IN (
+  SELECT commit_lsn, event_index FROM row_events WHERE event->>'op' = 'READ' AND event#>>'{after,customer}' = 'read' LIMIT 1)"
+expect 1 missing=1 extra=0 different=0
+restore
+pass "online: a removed READ is reported as missing"
+
+damage "changed value" "UPDATE row_events SET event = jsonb_set(event, '{after,status}', '\"tampered\"')
+  WHERE $(inserted older)"
+expect 1 missing=0 extra=0 different=1
+restore
+pass "online: a changed value is reported as different"
+
+damage "added event" "INSERT INTO row_events(commit_lsn, event_index, xid, relation_oid, schema_version, event)
+  SELECT commit_lsn, event_index + 1, xid, relation_oid, schema_version, jsonb_set(jsonb_set(event, '{after,id}', '999999'), '{key}', 'null')
+  FROM row_events WHERE $(inserted newer)"
+expect 1 missing=0 extra=1 different=0
+restore
+pass "online: an added event of a transaction the snapshot saw is reported as extra"
+
+# The transaction that was running commits after the snapshot of a comparison was made:
+# its row is not in the tables that were read, and its event is not counted. The pipeline
+# is held meanwhile and another transaction commits before the snapshot, so that the
+# comparison waits for the sink.
+label="a transaction that commits after the snapshot"
+kill -STOP "$pp"
+q "INSERT INTO orders(customer,total_cents) VALUES ('waited-for', 5)"
+rc=0
+# shellcheck disable=SC2086
+"$bin/verifier" $compare >"$out" 2>&1 &
+vp=$!
+for _ in $(seq 1 30); do
+  grep -q "the source is copied; waiting for the sink" "$out" && break
+  sleep 1
+done
+grep -q "the source is copied; waiting for the sink" "$out" || fail "$label: the comparison did not come to wait for the sink"
+q "COMMIT PREPARED 'held'"
+kill -CONT "$pp"
+wait "$vp" || rc=$?
+[ "$rc" = 0 ] || fail "$label: exit code $rc"
+grep -q "^boundary .* running=1 .* events_after=1$" "$out" || fail "$label: the boundary is: $(grep '^boundary ' "$out")"
+grep -q "^state .* source_rows=23 .* missing=0 extra=0 different=0$" "$out" || fail "$label: $(grep '^state ' "$out")"
+pass "online: the event of a transaction that committed after the snapshot is left out: $(grep '^boundary ' "$out")"
+
+# The next comparison saw it; without its event the row is missing.
+label="undamaged, afterwards"
+expect 0 missing=0 extra=0 different=0 source_rows=24
+grep -q "^boundary .* running=0 .* events_after=0$" "$out" || fail "$label: the boundary is: $(grep '^boundary ' "$out")"
+damage "removed event of the transaction that was running" "DELETE FROM row_events WHERE $(inserted held)"
+expect 1 missing=1 extra=0 different=0
+restore
+pass "online: once the transaction is seen, its removed INSERT is reported as missing"
+
+# A table the pipeline is asked to read again cannot be compared until that is done.
+label="a table asked for again"
+qs "UPDATE row_snapshots SET state = 'pending' WHERE table_name = 'orders'" >/dev/null
+expect 2
+grep -q "compare when its snapshot is done" "$out" || fail "$label: refused without saying why"
+qs "UPDATE row_snapshots SET state = 'done' WHERE table_name = 'orders'" >/dev/null
+label="without a pipeline"
+kill -TERM "$pp"
+wait "$pp" 2>/dev/null || :
+pp=""
+q "INSERT INTO orders(customer,total_cents) VALUES ('late', 4)"
+compare="state --online --wait 2"
+expect 2
+grep -q "has not come that far within 2 s" "$out" || fail "$label: ended without saying that the sink did not come"
+pass "online: a table that is asked for again, and a sink that does not come, end with code 2, not with a verdict"
 echo "ALL PASS"

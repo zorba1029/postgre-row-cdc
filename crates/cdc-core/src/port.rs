@@ -136,6 +136,14 @@ pub trait Sink: Send + 'static {
         }
     }
 
+    /// Whether this sink is still the one that may commit (S6), asked while there is
+    /// nothing to commit: a pipeline whose source is quiet learns here that another one
+    /// opened the sink, for instance to ask for a snapshot (notes/v0.8-spec.md 3.4). It
+    /// fails as `commit` would. Nothing is written. A sink that cannot say answers `Ok`.
+    fn check(&mut self) -> impl Future<Output = Result<(), Error>> + Send {
+        async { Ok(()) }
+    }
+
     fn close(self) -> impl Future<Output = Result<(), Error>> + Send;
 }
 

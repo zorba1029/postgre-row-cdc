@@ -349,6 +349,14 @@ impl Sink for MemorySink {
         Ok(())
     }
 
+    async fn check(&mut self) -> Result<(), Error> {
+        self.world.pause().await;
+        match self.turned_down() {
+            Some(refused) => Err(refused),
+            None => Ok(()),
+        }
+    }
+
     async fn discard(&mut self) -> Result<(), Error> {
         self.world.pause().await;
         let (events, kept) = self.give_up();

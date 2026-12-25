@@ -1,7 +1,7 @@
 //! The state that outlives a run of the pipeline: the server's script and confirmed
 //! position, what the sink has stored, and the record of what happened.
 use crate::{Rng, Script};
-use cdc_core::{Advance, Lsn, Relation, RowEvent, SourceId, TableProgress};
+use cdc_core::{Advance, Lsn, Measured, Meter, Relation, RowEvent, SourceId, TableProgress};
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex, MutexGuard},
@@ -325,6 +325,8 @@ pub struct State {
     /// Times this pipeline opened the sink again after that.
     pub taken_back: u32,
     pub record: Vec<Record>,
+    /// What the pipeline said of its own work (`cdc_core::Meter`), in the order it said it.
+    pub measured: Vec<Measured>,
     /// Calls into the source, the sink and the connector since `arm`.
     calls: u64,
     plan: Plan,
@@ -598,6 +600,13 @@ impl State {
 #[derive(Clone)]
 pub struct World(Arc<Mutex<State>>, Arc<Notify>);
 
+/// The pipeline's meter in a simulated run: it keeps what it is told.
+impl Meter for World {
+    fn record(&self, measured: Measured) {
+        self.state().measured.push(measured);
+    }
+}
+
 impl World {
     /// `seed` drives the faults and delays; the script has its own seed.
     pub fn new(script: Script, mode: SinkMode, seed: u64) -> Self {
@@ -655,6 +664,7 @@ impl World {
                 superseded: false,
                 taken_back: 0,
                 record: vec![],
+                measured: vec![],
                 calls: 0,
                 plan: Plan::default(),
                 crashed: false,

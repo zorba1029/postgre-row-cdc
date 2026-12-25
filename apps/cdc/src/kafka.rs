@@ -9,7 +9,7 @@ use cdc_core::{
 use cdc_json::{JsonEncoder, Options};
 use sink_kafka::{Config, KafkaSink};
 use source_postgres::{PgSnapshot, PgSource};
-use std::{env, str::FromStr, sync::Arc};
+use std::{sync::Arc, time::Duration};
 use tokio_postgres::Client;
 use tracing::{debug, info};
 
@@ -17,15 +17,7 @@ use tracing::{debug, info};
 /// sink from can move the position once more, and start again once.
 const REQUEST_ATTEMPTS: u32 = 5;
 
-pub fn var<T: FromStr>(name: &str) -> Result<Option<T>> {
-    match env::var(name) {
-        Ok(text) => match text.parse() {
-            Ok(value) => Ok(Some(value)),
-            Err(_) => Err(anyhow!("{name}={text} cannot be read")),
-        },
-        Err(_) => Ok(None),
-    }
-}
+use crate::config::var;
 
 /// The sink `CDC_SINK_URL` names, with the settings of the environment.
 pub fn config(url: &str) -> Result<Config> {
@@ -41,6 +33,16 @@ pub fn config(url: &str) -> Result<Config> {
     }
     if let Some(kbytes) = var("CDC_KAFKA_QUEUE_KBYTES")? {
         config.queue_kbytes = kbytes;
+    }
+    // The limits of the client follow those of the pipeline, in the proportion of the
+    // defaults (30 s a call of the sink: 20 s to commit, 10 s to abort; 10 s to open: 6 s a
+    // step), so that a call the pipeline gives up has given up its own work first.
+    if let Some(secs) = var::<u64>("CDC_SINK_CALL_SECS")? {
+        config.commit_limit = Duration::from_millis(secs * 2000 / 3);
+        config.abort_limit = Duration::from_millis(secs * 1000 / 3);
+    }
+    if let Some(secs) = var::<u64>("CDC_CONNECT_SECS")? {
+        config.open_step = Duration::from_millis(secs * 600);
     }
     ensure!(
         config.partitions >= 1 && config.replication >= 1,

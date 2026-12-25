@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 cdc-telemetry.workspace = true
 anyhow.workspace = true
+pg-connect.workspace = true
 postgres.workspace = true
 # Reading a Kafka sink. The client is not the pipeline's code; `sink-kafka` is, and stays out.
 rdkafka.workspace = true

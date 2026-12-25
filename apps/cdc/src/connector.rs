@@ -60,7 +60,7 @@ pub async fn asked(source_url: &str, wanted: Option<&[String]>) -> anyhow::Resul
                         format!(
                             "{schema}.{table} is not a table of the publication {} (names \
                              are taken as the catalog has them)",
-                            source_postgres::streaming::PUBLICATION
+                            cdc_core::publication()
                         )
                     })?;
                 if !tables.contains(found) {
@@ -81,7 +81,7 @@ pub async fn publication(source: &Client) -> Result<(String, i64), Error> {
         Some(found) => Ok(found),
         None => Err(Error::fatal(anyhow!(
             "the publication {} does not exist on the source; run `cdc setup source`",
-            source_postgres::streaming::PUBLICATION
+            cdc_core::publication()
         ))),
     }
 }
@@ -90,7 +90,7 @@ pub async fn publication(source: &Client) -> Result<(String, i64), Error> {
 /// said, not refused.
 pub fn say_publication(publication: Option<&(String, i64)>) {
     if let Some((publishes, tables)) = publication {
-        info!(publication = %source_postgres::streaming::PUBLICATION, %publishes, tables,
+        info!(publication = %cdc_core::publication(), %publishes, tables,
             "collecting what the publication publishes");
     }
 }
@@ -136,6 +136,8 @@ pub struct PgConnector {
     snapshot_workers: u32,
     /// For tests: see `PgSnapshot::pause_between_locks`.
     snapshot_lock_pause: std::time::Duration,
+    /// Rows the sink sends as one INSERT.
+    insert_rows: usize,
 }
 
 impl PgConnector {
@@ -159,7 +161,13 @@ impl PgConnector {
             snapshot_pause: std::time::Duration::ZERO,
             snapshot_workers: source_postgres::WORKERS,
             snapshot_lock_pause: std::time::Duration::ZERO,
+            insert_rows: sink_postgres::INSERT_ROWS,
         }
+    }
+
+    pub fn insert_rows(mut self, rows: usize) -> Self {
+        self.insert_rows = rows;
+        self
     }
 
     pub fn snapshot_workers(mut self, workers: u32) -> Self {
@@ -192,7 +200,9 @@ impl PgConnector {
             let found = sink_postgres::owner(sink).await?.unwrap_or_default();
             self.claim.attempting(&found);
         }
-        let sink = PgSink::connect(&self.sink_url, self.probe.clone(), &self.claim).await?;
+        let sink = PgSink::connect(&self.sink_url, self.probe.clone(), &self.claim)
+            .await?
+            .insert_rows(self.insert_rows);
         // The sink is opened even if what is opened after it fails.
         self.claim.opened();
         Ok(sink)

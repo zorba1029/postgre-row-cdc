@@ -2,6 +2,8 @@
 mod claim;
 mod encode;
 mod error;
+mod meter;
+mod names;
 mod port;
 mod schema;
 mod snapshot;
@@ -9,6 +11,10 @@ mod snapshot;
 pub use claim::{superseded, Claim};
 pub use encode::{Encoded, Encoder};
 pub use error::Error;
+pub use meter::{Measured, Meter, NoMeter, Phase};
+pub use names::{
+    publication, set_names, slot, valid_name, DEFAULT_PUBLICATION, DEFAULT_SLOT, SLOT_NAME_MAX,
+};
 pub use port::{
     Connector, Durable, Opened, RowEvent, Sink, SinkState, SlotState, Source, SourceEvent,
     SourceId, StartState,
@@ -19,9 +25,6 @@ pub use snapshot::{
     TableProgress, SNAPSHOT_INDEX,
 };
 use std::{str::FromStr, sync::Arc};
-
-/// Name of the replication slot; also the key of the sink checkpoint.
-pub const SLOT: &str = "row_lab_slot";
 
 pub type Lsn = u64;
 

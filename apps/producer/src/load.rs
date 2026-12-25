@@ -9,7 +9,7 @@ use crate::plan::{
     own_tables, own_tables_sql, Again, Body, End, Session, Settings, Statement, Transaction,
 };
 use anyhow::{Context, Result};
-use postgres::{Client, NoTls};
+use postgres::Client;
 use serde_json::{json, Value};
 use std::{
     fs::{self, File},
@@ -64,7 +64,10 @@ struct Totals {
 }
 
 /// The publication the pipeline collects, and the role the verifier reads the source with.
-const PUBLICATION: &str = "row_lab_pub";
+/// The publication the tables of the load are added to: `CDC_PUBLICATION`, or the lab's.
+fn publication() -> String {
+    std::env::var("CDC_PUBLICATION").unwrap_or_else(|_| "row_lab_pub".into())
+}
 const VERIFIER: &str = "cdc_verifier";
 /// The role of the pipeline, which reads a table when it takes a snapshot of it.
 const REPLICATOR: &str = "cdc_replicator";
@@ -75,7 +78,7 @@ const RECONNECT_FOR: Duration = Duration::from_secs(180);
 const INSIST_FOR: Duration = Duration::from_secs(180);
 
 fn connect(url: &str) -> Result<Client> {
-    Client::connect(url, NoTls).context("connecting to the source")
+    pg_connect::client(url).context("connecting to the source")
 }
 
 fn reconnect(url: &str, session: u64) -> Result<Client> {
@@ -492,14 +495,15 @@ fn prepare_once(url: &str, settings: &Settings) -> Result<()> {
              WHERE EXISTS (SELECT FROM pg_publication WHERE pubname = $2)
                AND NOT EXISTS (SELECT FROM pg_publication_rel r JOIN pg_publication p ON p.oid = r.prpubid
                                WHERE p.pubname = $2 AND r.prrelid = name::regclass)",
-            &[&names, &PUBLICATION],
+            &[&names, &publication()],
         )?
         .iter()
         .map(|row| row.get(0))
         .collect();
     if !unpublished.is_empty() {
         tx.batch_execute(&format!(
-            "ALTER PUBLICATION {PUBLICATION} ADD TABLE {}",
+            "ALTER PUBLICATION {} ADD TABLE {}",
+            publication(),
             unpublished.join(", ")
         ))?;
     }

@@ -13,7 +13,6 @@ pub fn create_order(db: &mut Client, customer: &str, cents: i64) -> Result<i64, 
 
 use anyhow::{bail, ensure, Context, Result};
 use cdc_telemetry as logging;
-use postgres::NoTls;
 use std::{env, process::ExitCode, thread::sleep, time::Duration};
 use tracing::{error, info};
 
@@ -35,8 +34,8 @@ fn url() -> String {
         .unwrap_or_else(|_| "postgresql://postgres:local_only@127.0.0.1:55432/row_lab".into())
 }
 
-fn connect() -> Result<Client, postgres::Error> {
-    Client::connect(&url(), NoTls)
+fn connect() -> Result<Client> {
+    pg_connect::client(&url())
 }
 
 fn load_options(args: &[String]) -> Result<load::Options> {

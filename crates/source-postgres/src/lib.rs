@@ -13,9 +13,9 @@ pub use snapshot::{PgSnapshot, CHUNK_BLOCKS, WORKERS};
 pub use source::PgSource;
 
 use anyhow::{anyhow, Context};
-use cdc_core::{parse_lsn, Error, Lsn, SlotState, SourceId, SLOT};
+use cdc_core::{parse_lsn, slot, Error, Lsn, SlotState, SourceId};
 use pgwire_replication::PgWireError;
-use tokio_postgres::{Client, NoTls};
+use tokio_postgres::Client;
 
 /// Connection-level SQLSTATEs: connection exceptions (class 08), server shutting down or
 /// starting, too many connections, and a slot still held by the previous connection.
@@ -26,6 +26,10 @@ fn transient_state(code: &str) -> bool {
 /// Whether starting again can help. Decode errors, permission problems and anything
 /// unrecognised are not transient: they would fail the same way again.
 fn is_transient(error: &anyhow::Error) -> bool {
+    // A certificate that is not accepted comes as an I/O error of the connection.
+    if error.chain().any(pg_connect::tls_failure) {
+        return false;
+    }
     error.chain().any(|cause| {
         if let Some(e) = cause.downcast_ref::<PgWireError>() {
             return match e {
@@ -57,12 +61,22 @@ pub(crate) fn classify(error: anyhow::Error) -> Error {
 /// SQL connection for the start check. It only reads: the slot itself allows one reader,
 /// and the sink allows one writer.
 pub async fn connect(url: &str) -> Result<Client, Error> {
-    let (db, connection) = tokio_postgres::connect(url, NoTls)
-        .await
-        .map_err(|e| classify(e.into()))?;
-    tokio::spawn(connection);
-    Ok(db)
+    let opened = async {
+        let (config, tls) = pg_connect::open(url)?;
+        let (db, connection) = config.connect(tls).await?;
+        tokio::spawn(connection);
+        Ok(db)
+    };
+    opened.await.map_err(classify)
 }
+
+/// The timeline the server writes its WAL on, as an SQL expression. Not
+/// `pg_control_checkpoint()`: that is the timeline of the last checkpoint, and a server that
+/// was promoted names the old one there until the checkpoint that ends its recovery is
+/// done, which took 66 s and more (notes/failover-report.md 3.4). In that time the start
+/// check let a pipeline go on from a position the new timeline had written other things at.
+pub const TIMELINE: &str =
+    "('x' || substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8))::bit(32)::int4";
 
 /// Which server and database `db` is connected to, and the timeline the server is on.
 /// The system identifier is created with the data directory and survives restarts, so a
@@ -71,9 +85,10 @@ pub async fn identity(db: &Client) -> Result<(SourceId, u32), Error> {
     let read = async {
         let row = db
             .query_one(
-                "SELECT (SELECT system_identifier::text FROM pg_control_system()),
-                        current_database()::text,
-                        (SELECT timeline_id FROM pg_control_checkpoint())",
+                &format!(
+                    "SELECT (SELECT system_identifier::text FROM pg_control_system()),
+                            current_database()::text, {TIMELINE}"
+                ),
                 &[],
             )
             .await?;
@@ -90,7 +105,7 @@ pub async fn slot_state(db: &Client) -> Result<Option<SlotState>, Error> {
         let row = db
             .query_opt(
                 "SELECT confirmed_flush_lsn::text, wal_status, active_pid FROM pg_replication_slots WHERE slot_name=$1",
-                &[&SLOT],
+                &[&slot()],
             )
             .await?;
         let Some(row) = row else { return Ok(None) };
@@ -123,7 +138,7 @@ pub async fn publication(db: &Client) -> Result<Option<(String, i64)>, Error> {
                                   CASE WHEN pubtruncate THEN 'truncate' END),
                         (SELECT count(*) FROM pg_publication_tables t WHERE t.pubname = p.pubname)
                  FROM pg_publication p WHERE p.pubname = $1",
-                &[&streaming::PUBLICATION],
+                &[&cdc_core::publication()],
             )
             .await?;
         Ok(row.map(|row| (row.get(0), row.get(1))))

@@ -2262,3 +2262,4 @@ FAIL  load: the source server could not decode the WAL of its slot, 4 times
 | `11d8e86` | Step 8 뒤: `caught_up`이 테이블도 기다린다 | 51672403399 | 일곱 작업 통과. `snapshot` 작업은 6분, `kafka-sink` 24분, `kafka-faults` 27분 |
 | `0455842` | CI 결과 한 줄 | 51676351211(pull_request), 51676295041(push) | pull_request: 일곱 작업 통과. push: **실패**: `kafka-faults`(브로커가 강제 종료 뒤 트랜잭션을 표식 없이 완료했다: 이벤트 22건이 두 번, 위치 레코드가 뒤로), `snapshot`(`load`: 원본 서버가 슬롯의 WAL을 디코딩하지 못했다, 네 번 연속) |
 | `e255a1c` | PR 뒤의 기록 | 51681374822(push), 51681380574(pull_request) | push: 일곱 작업 통과. pull_request: **실패**: `snapshot`(`load: the pipeline restarted`. 설계된 재시작을 실패로 판정했다. 검사의 잘못) |
+| `832ab3c` | Step 8 뒤: `load`가 설계된 재시작을 허용한다 | 51685424465(push), 51685433314(pull_request) | 두 실행 모두 일곱 작업 통과 |

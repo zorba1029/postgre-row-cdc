@@ -2,8 +2,9 @@
 //!
 //! Mailbox: `Durable` from the Sink Actor (watch) and the stop signal. Sends: `Change` on the
 //! bounded channel. The only position it ever reports to the source is the sink's durable one.
+use crate::Env;
 use anyhow::Result;
-use cdc_core::{lsn, Change, Durable, Error, Lsn, Source, SourceEvent};
+use cdc_core::{lsn, Change, Durable, Error, Lsn, Measured, Source, SourceEvent};
 use std::time::Duration;
 use tokio::{
     sync::{mpsc, watch},
@@ -11,8 +12,6 @@ use tokio::{
 };
 use tracing::debug;
 
-/// An idle marker costs the sink one commit, so they are spaced out.
-const IDLE_INTERVAL: Duration = Duration::from_secs(10);
 /// How long closing the source may take: it reports the last position and says goodbye,
 /// and a source that does not answer must not keep the pipeline from starting again.
 pub const SOURCE_CLOSE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -32,8 +31,14 @@ impl std::error::Error for PeerStopped {}
 /// Whether a keepalive at `wal_end` should become an idle marker. Only outside a transaction
 /// and only when the server is past everything already forwarded: then every transaction
 /// that committed before `wal_end` is already in the channel, ahead of the marker.
-fn idle_due(in_txn: bool, wal_end: Lsn, position: Lsn, since_last: Option<Duration>) -> bool {
-    !in_txn && wal_end > position && since_last.is_none_or(|d| d >= IDLE_INTERVAL)
+fn idle_due(
+    in_txn: bool,
+    wal_end: Lsn,
+    position: Lsn,
+    since_last: Option<Duration>,
+    interval: Duration,
+) -> bool {
+    !in_txn && wal_end > position && since_last.is_none_or(|d| d >= interval)
 }
 
 struct ReceiverActor<S> {
@@ -46,6 +51,9 @@ struct ReceiverActor<S> {
     /// A `Begin` was forwarded and its `Commit` has not arrived yet.
     in_transaction: bool,
     last_idle: Option<Instant>,
+    /// When the transaction being received committed on the source.
+    commit_time: i64,
+    env: Env,
 }
 
 impl<S: Source> ReceiverActor<S> {
@@ -60,6 +68,7 @@ impl<S: Source> ReceiverActor<S> {
     async fn send(&mut self, change: Change) -> Result<bool> {
         // A permit borrows the sender; a clone keeps `self` free for `report`.
         let changes = self.changes.clone();
+        let began = Instant::now();
         loop {
             // Fixed order (see lib.rs): a stop and a durable position are never starved by
             // a mailbox that always has room.
@@ -72,6 +81,10 @@ impl<S: Source> ReceiverActor<S> {
                 }
                 permit = changes.reserve() => {
                     permit.map_err(|_| PeerStopped)?.send(change);
+                    let waited = began.elapsed();
+                    if !waited.is_zero() {
+                        self.env.meter.record(Measured::Waited(waited));
+                    }
                     return Ok(true);
                 }
             }
@@ -80,7 +93,14 @@ impl<S: Source> ReceiverActor<S> {
 
     fn idle(&mut self, wal_end: Lsn) -> Option<Change> {
         let since_last = self.last_idle.map(|t| t.elapsed());
-        if !idle_due(self.in_transaction, wal_end, self.position, since_last) {
+        let interval = self.env.settings.idle_interval;
+        if !idle_due(
+            self.in_transaction,
+            wal_end,
+            self.position,
+            since_last,
+            interval,
+        ) {
             return None;
         }
         self.position = wal_end;
@@ -91,12 +111,24 @@ impl<S: Source> ReceiverActor<S> {
 
     fn track(&mut self, change: &Change) {
         match change {
-            Change::Begin { .. } => self.in_transaction = true,
+            Change::Begin { commit_time, .. } => {
+                self.in_transaction = true;
+                self.commit_time = *commit_time;
+            }
             Change::Commit { end_lsn, .. } => {
                 self.in_transaction = false;
                 self.position = *end_lsn;
+                let commit_time = self.commit_time;
+                self.env.meter.record(Measured::Transaction { commit_time });
+                self.env.meter.record(Measured::WalEnd(*end_lsn));
             }
-            Change::Row { .. } | Change::Truncate { .. } | Change::Idle { .. } => {}
+            Change::Row { .. } => self.env.meter.record(Measured::Row),
+            Change::Truncate { relations, .. } => {
+                for _ in relations {
+                    self.env.meter.record(Measured::Row);
+                }
+            }
+            Change::Idle { .. } => {}
         }
     }
 }
@@ -104,8 +136,9 @@ impl<S: Source> ReceiverActor<S> {
 /// Runs until `stop` is signalled, the stream ends or, with `until`, until the server reports
 /// that it has sent everything up to that position. Then closes the Sink Actor's mailbox,
 /// waits for it to finish, and closes the source with the last durable position.
-pub async fn run<S: Source>(
+pub(crate) async fn run<S: Source>(
     source: S,
+    env: Env,
     changes: mpsc::Sender<Change>,
     durable: watch::Receiver<Durable>,
     stop: watch::Receiver<bool>,
@@ -125,6 +158,8 @@ pub async fn run<S: Source>(
         position: start,
         in_transaction: false,
         last_idle: None,
+        commit_time: 0,
+        env,
     };
     // The sink's checkpoint may be ahead of what the server was told (a stop between the
     // commit and the report). If nothing new arrives, no commit follows that would report
@@ -170,6 +205,7 @@ pub async fn run<S: Source>(
                         }
                     }
                     SourceEvent::KeepAlive { wal_end } => {
+                        me.env.meter.record(Measured::WalEnd(wal_end));
                         if let Some(marker) = me.idle(wal_end) {
                             if !me.send(marker).await? {
                                 break;
@@ -216,12 +252,14 @@ mod tests {
 
     #[test]
     fn idle_marker_rules() {
-        let long_ago = Some(IDLE_INTERVAL);
-        assert!(idle_due(false, 200, 100, None));
-        assert!(idle_due(false, 200, 100, long_ago));
+        let interval = Duration::from_secs(10);
+        let long_ago = Some(interval);
+        assert!(idle_due(false, 200, 100, None, interval));
+        assert!(idle_due(false, 200, 100, long_ago, interval));
         // inside a transaction, nothing new on the server, or too soon after the last marker
-        assert!(!idle_due(true, 200, 100, None));
-        assert!(!idle_due(false, 100, 100, None));
-        assert!(!idle_due(false, 200, 100, Some(Duration::from_secs(9))));
+        assert!(!idle_due(true, 200, 100, None, interval));
+        assert!(!idle_due(false, 100, 100, None, interval));
+        let soon = Some(Duration::from_secs(9));
+        assert!(!idle_due(false, 200, 100, soon, interval));
     }
 }

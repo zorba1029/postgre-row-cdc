@@ -12,7 +12,7 @@
 //!   the journal recorded after each DDL, one after the other. The load writes a row after
 //!   every DDL, so each of those schemas was sent. The schema the table had before its first
 //!   DDL is a version only if a row was written then, so it may be there or not.
-use crate::events::PUBLICATION;
+use crate::events::publication;
 use anyhow::{Context, Result};
 use postgres::Client;
 use serde_json::{json, Value};
@@ -102,7 +102,7 @@ fn catalog(source: &mut Client) -> Result<HashMap<u32, Value>> {
          JOIN pg_namespace n ON n.nspname = p.schemaname
          JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = p.tablename
          WHERE p.pubname = $1",
-        &[&PUBLICATION],
+        &[&publication()],
     )? {
         let columns: Value =
             serde_json::from_str(row.get::<_, Option<&str>>(4).unwrap_or("[]"))?;

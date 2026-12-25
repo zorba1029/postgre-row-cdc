@@ -26,14 +26,15 @@
 //! interrupted starts its tables again under a new snapshot.
 use crate::{
     classify,
-    streaming::{self, replication_config, PUBLICATION, SESSION_OPTIONS},
+    streaming::{self, replication_config, SESSION_OPTIONS},
     types::{self, Kind},
 };
 use anyhow::{ensure, Context, Result};
 use cdc_core::{
     lsn, parse_lsn, Column, Error, Lsn, NoProbe, Piece, Point, Probe, Relation, Snapshot, TableId,
-    TableProgress, Tuple, Value, SLOT,
+    TableProgress, Tuple, Value,
 };
+use cdc_core::{publication, slot};
 use futures_util::StreamExt;
 use pgwire_replication::{Lsn as WireLsn, ReplicationClient};
 use std::{
@@ -45,7 +46,7 @@ use std::{
     time::Duration,
 };
 use tokio::{sync::mpsc, task::JoinHandle};
-use tokio_postgres::{error::SqlState, Client, NoTls};
+use tokio_postgres::{error::SqlState, Client};
 use tracing::{debug, info, warn};
 
 /// The types the server names in the stream: those it does not have from its own
@@ -250,9 +251,9 @@ impl PgSnapshot {
 
     /// An SQL connection with the session settings of the stream.
     async fn session(&self, name: &str) -> Result<(Client, JoinHandle<()>)> {
-        let mut config: tokio_postgres::Config = self.url.parse().context("invalid source URL")?;
+        let (mut config, tls) = pg_connect::open(&self.url)?;
         config.options(SESSION_OPTIONS).application_name(name);
-        let (db, connection) = config.connect(NoTls).await?;
+        let (db, connection) = config.connect(tls).await?;
         let task = tokio::spawn(async move {
             let _ = connection.await;
         });
@@ -315,7 +316,7 @@ impl PgSnapshot {
                  JOIN pg_namespace n ON n.nspname = p.schemaname
                  JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = p.tablename
                  WHERE p.pubname = $1 ORDER BY c.oid",
-                &[&PUBLICATION],
+                &[&publication()],
             )
             .await?;
         let tables: Vec<TableId> = rows
@@ -333,8 +334,10 @@ impl PgSnapshot {
     async fn main_slot(&self) -> Result<Lsn> {
         let mut session = self.commands().await?;
         // Nothing is exported: the snapshots of the tables come from slots of their own.
-        let command =
-            format!("CREATE_REPLICATION_SLOT {SLOT} LOGICAL pgoutput (SNAPSHOT 'nothing')");
+        let command = format!(
+            "CREATE_REPLICATION_SLOT {} LOGICAL pgoutput (SNAPSHOT 'nothing')",
+            slot()
+        );
         let (at, _) = self.create(&mut session, &command).await?;
         self.probe.reached(Point::AfterSlot);
         Ok(at)
@@ -373,7 +376,8 @@ impl PgSnapshot {
             // A name of its own within the process: the slot of a creation that was given up
             // may still be there for a moment.
             let slot = format!(
-                "{SLOT}_snapshot_{}_{}",
+                "{}_snapshot_{}_{}",
+                slot(),
                 std::process::id(),
                 SLOTS.fetch_add(1, Ordering::Relaxed)
             );
@@ -605,7 +609,8 @@ impl Drop for GivenUp {
         let url = std::mem::take(&mut self.url);
         runtime.spawn(async move {
             let end = async {
-                let (db, connection) = tokio_postgres::connect(&url, NoTls).await?;
+                let (config, tls) = pg_connect::open(&url)?;
+                let (db, connection) = config.connect(tls).await?;
                 tokio::spawn(async move {
                     let _ = connection.await;
                 });
@@ -676,21 +681,22 @@ async fn refuse(db: &Client, oids: &[u32]) -> Result<()> {
         let generated = db
             .query_opt(
                 "SELECT pubgencols::text FROM pg_publication WHERE pubname = $1",
-                &[&PUBLICATION],
+                &[&publication()],
             )
             .await?;
         if let Some(row) = generated {
             let option: &str = row.get(0);
             ensure!(
                 option == "n",
-                "the publication {PUBLICATION} publishes generated columns \
+                "the publication {} publishes generated columns \
                  (publish_generated_columns), which a snapshot does not read. Take the option \
-                 away, or start without a snapshot (CDC_SNAPSHOT=never)"
+                 away, or start without a snapshot (CDC_SNAPSHOT=never)",
+                publication()
             );
         }
     }
     let refused: Vec<String> = db
-        .query(REFUSED, &[&oids, &PUBLICATION])
+        .query(REFUSED, &[&oids, &publication()])
         .await?
         .iter()
         .filter_map(|row| {
@@ -700,8 +706,9 @@ async fn refuse(db: &Client, oids: &[u32]) -> Result<()> {
         .collect();
     ensure!(
         refused.is_empty(),
-        "a snapshot cannot be taken of these tables of the publication {PUBLICATION} ({}). \
+        "a snapshot cannot be taken of these tables of the publication {} ({}). \
          Take them out of the publication, or start without a snapshot (CDC_SNAPSHOT=never)",
+        publication(),
         refused.join("; ")
     );
     Ok(())

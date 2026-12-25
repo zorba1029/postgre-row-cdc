@@ -1,5 +1,6 @@
 //! Where the Kafka sink writes, and the settings of its client.
 use anyhow::{ensure, Context, Result};
+use std::time::Duration;
 
 /// What the address of a Kafka sink begins with.
 pub const SCHEME: &str = "kafka://";
@@ -21,8 +22,18 @@ pub struct Config {
     /// Upper limit of what the client holds before the broker has confirmed it. When it is
     /// reached `write` waits, and the pipeline stops reading the source.
     pub queue_kbytes: u64,
-    /// Further settings of the producing client.
+    /// Further settings of the producing client. Those that say how a broker is reached
+    /// ([`Config::connection`]) are given to every client of the sink.
     pub client: Vec<(String, String)>,
+    /// One call of the client while the sink is opened. The pipeline gives the whole
+    /// opening its own limit (10 s unless changed), and the client waits for as long as it
+    /// is told when the broker cannot be reached: this must be shorter.
+    pub open_step: Duration,
+    /// Committing and aborting a transaction. Shorter than the pipeline's limit of one call
+    /// of the sink (30 s unless changed), so that a commit that failed for taking too long
+    /// can still find out who holds the sink.
+    pub commit_limit: Duration,
+    pub abort_limit: Duration,
 }
 
 impl Config {
@@ -53,7 +64,26 @@ impl Config {
             transaction_timeout_ms: 900_000,
             queue_kbytes: 32 * 1024,
             client: vec![],
+            open_step: Duration::from_secs(6),
+            commit_limit: Duration::from_secs(20),
+            abort_limit: Duration::from_secs(10),
         })
+    }
+
+    /// The settings of `client` that every client needs to reach the brokers at all:
+    /// encryption, authentication and the socket. The others belong to the producer.
+    pub fn connection(&self) -> impl Iterator<Item = &(String, String)> {
+        const PREFIXES: [&str; 6] = [
+            "security.",
+            "ssl.",
+            "sasl.",
+            "enable.ssl.",
+            "socket.",
+            "broker.address.",
+        ];
+        self.client
+            .iter()
+            .filter(|(name, _)| PREFIXES.iter().any(|prefix| name.starts_with(prefix)))
     }
 
     /// The position, the source this sink belongs to, and who holds it.

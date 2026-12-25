@@ -22,8 +22,8 @@ use crate::{
     reader::{schema_records, snapshots, stored},
 };
 use cdc_core::{
-    lsn, superseded, Advance, Claim, Encoder, Error, Lsn, Op, Point, Probe, Relation, RowEvent,
-    Sink, SourceId, TableProgress, Versions, SLOT,
+    lsn, slot, superseded, Advance, Claim, Encoder, Error, Lsn, Op, Point, Probe, Relation,
+    RowEvent, Sink, SourceId, TableProgress, Versions,
 };
 use rdkafka::{
     admin::{AdminClient, AdminOptions, NewTopic, TopicReplication},
@@ -44,13 +44,6 @@ use std::{
 use tokio::{sync::Notify, task::spawn_blocking};
 use tracing::{debug, info, trace, warn};
 
-/// One call of the client while the sink is opened. The pipeline gives the whole opening
-/// 10 s, and the client waits for as long as it is told when the broker cannot be reached.
-const OPEN_STEP: Duration = Duration::from_secs(6);
-/// The pipeline gives one call of the sink 30 s. Shorter, so that a commit that failed for
-/// taking too long can still find out who holds the sink.
-const COMMIT_LIMIT: Duration = Duration::from_secs(20);
-const ABORT_LIMIT: Duration = Duration::from_secs(10);
 /// One question to the broker about topics.
 const STEP: Duration = Duration::from_secs(5);
 
@@ -351,9 +344,14 @@ impl Writer {
 }
 
 fn admin(config: &Config) -> Result<AdminClient<DefaultClientContext>, Error> {
-    ClientConfig::new()
+    let mut client = ClientConfig::new();
+    client
         .set("bootstrap.servers", &config.brokers)
-        .set("client.id", "pg-row-cdc-sink-admin")
+        .set("client.id", "pg-row-cdc-sink-admin");
+    for (name, value) in config.connection() {
+        client.set(name, value);
+    }
+    client
         .create()
         .map_err(|e| failed("creating the admin client", e))
 }
@@ -473,7 +471,7 @@ impl KafkaSink {
         claim: &Claim,
         start: Lsn,
     ) -> Result<Self, Error> {
-        let mut writer = Writer::connect(&config, OPEN_STEP).await?;
+        let mut writer = Writer::connect(&config, config.open_step).await?;
         // After the producer above: no other writer can change what is read here.
         let (found, versions, recorded) = tokio::join!(
             stored(config.clone()),
@@ -518,14 +516,14 @@ impl KafkaSink {
             .send(
                 &config.checkpoint_topic(),
                 0,
-                Some(SLOT.as_bytes()),
+                Some(slot().as_bytes()),
                 &record.to_bytes(),
                 &[],
             )
             .await
             .map_err(|e| failed(what, e))?;
         // Not `failure`: until this is committed the record names the holder before.
-        writer.commit(OPEN_STEP).await?;
+        writer.commit(config.open_step).await?;
         debug!(
             generation = record.generation,
             floor = %lsn(record.lsn),
@@ -602,7 +600,7 @@ impl KafkaSink {
         if self.spent {
             // The newest producer of this sink is still this pipeline's: who holds the
             // sink is in the position record, which this does not write.
-            self.writer = Writer::connect(&self.config, OPEN_STEP).await?;
+            self.writer = Writer::connect(&self.config, self.config.open_step).await?;
             self.spent = false;
             debug!("a new producer after an aborted transaction");
         }
@@ -815,13 +813,13 @@ impl KafkaSink {
             ..self.record.clone()
         };
         let topic = self.config.checkpoint_topic();
-        self.send(&topic, 0, Some(SLOT.as_bytes()), &record.to_bytes(), &[])
+        self.send(&topic, 0, Some(slot().as_bytes()), &record.to_bytes(), &[])
             .await?;
         self.writer.delivered().await;
         if with_events {
             self.probe.reached(Point::MidSink);
         }
-        if let Err(error) = self.writer.commit(COMMIT_LIMIT).await {
+        if let Err(error) = self.writer.commit(self.config.commit_limit).await {
             return Err(self.held(error).await);
         }
         self.record = record;
@@ -892,7 +890,7 @@ impl KafkaSink {
         self.sources.clear();
         self.versions.rolled_back();
         self.spent |= self.writer.open;
-        self.writer.abort(ABORT_LIMIT).await
+        self.writer.abort(self.config.abort_limit).await
     }
 }
 
@@ -907,6 +905,17 @@ impl Sink for KafkaSink {
 
     async fn discard(&mut self) -> Result<(), Error> {
         self.roll_back().await
+    }
+
+    /// The position record names the owner: a producer that was fenced learns of it only
+    /// when it sends something.
+    async fn check(&mut self) -> Result<(), Error> {
+        match stored(self.config.clone()).await? {
+            Some(now) if now.owner != self.record.owner => {
+                Err(Error::fatal(superseded(&now.owner, &self.record.owner)))
+            }
+            _ => Ok(()),
+        }
     }
 
     async fn advance(&mut self, advance: Advance) -> Result<(), Error> {
@@ -935,6 +944,10 @@ pub async fn initialise(
     timeline: u32,
     position: Lsn,
 ) -> Result<bool, Error> {
+    // A reader first. When the brokers cannot be reached (a certificate that is not
+    // accepted, a wrong password) its client says why in the log; the admin client's
+    // lines are not delivered, and it only reports that it waited in vain.
+    stored(config.clone()).await?;
     let admin = admin(&config)?;
     let (checkpoint, schemas) = (config.checkpoint_topic(), config.schemas_topic());
     let snapshots = config.snapshots_topic();
@@ -963,7 +976,7 @@ pub async fn initialise(
         .send(
             &checkpoint,
             0,
-            Some(SLOT.as_bytes()),
+            Some(slot().as_bytes()),
             &record.to_bytes(),
             &[],
         )

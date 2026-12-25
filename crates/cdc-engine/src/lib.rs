@@ -13,7 +13,15 @@ pub mod sink_actor;
 mod snapshot;
 pub mod supervisor;
 
-use std::time::Duration;
+use cdc_core::Meter;
+use std::{sync::Arc, time::Duration};
+
+/// What every part of a running pipeline is handed: its settings and who counts its work.
+#[derive(Clone)]
+pub(crate) struct Env {
+    pub settings: Settings,
+    pub meter: Arc<dyn Meter>,
+}
 
 /// What a pipeline does when it finds neither a replication slot nor anything in the sink
 /// that says it ran before (notes/v0.7-spec.md 3.4).
@@ -40,6 +48,28 @@ pub struct Settings {
     /// transaction that is open at that moment, so this is longer than other calls get.
     /// Beyond it the call is given up and tried again.
     pub snapshot_start: Duration,
+    /// A batch that has been open this long is committed at the next end of a source
+    /// transaction.
+    pub batch_age: Duration,
+    /// How long one call of the sink may take. A sink that is connected but does not
+    /// answer would otherwise stop the pipeline without an error. Starting again can help,
+    /// and what the given-up call did or will still do is covered by the contract (S2).
+    pub sink_call: Duration,
+    /// How long reading the start state and opening both ends may take. A server that
+    /// accepts the connection and then says nothing would otherwise stop the pipeline
+    /// without an error.
+    pub connect: Duration,
+    /// The wait before the first restart, doubled for each one that follows,
+    pub backoff_min: Duration,
+    /// up to this.
+    pub backoff_max: Duration,
+    /// An idle marker costs the sink one commit, so they are this far apart at least.
+    pub idle_interval: Duration,
+    /// A Sink Actor that has committed nothing for this long asks the sink whether it is
+    /// still the one that may commit: a pipeline whose source is quiet would otherwise
+    /// never learn that it was superseded, and keep the slot (notes/v0.8-spec.md 3.4).
+    /// Zero: it does not ask.
+    pub idle_check: Duration,
 }
 
 impl Default for Settings {
@@ -48,6 +78,13 @@ impl Default for Settings {
             batch_rows: 1000,
             snapshot: SnapshotMode::Initial,
             snapshot_start: Duration::from_secs(300),
+            batch_age: Duration::from_millis(50),
+            sink_call: Duration::from_secs(30),
+            connect: Duration::from_secs(10),
+            backoff_min: Duration::from_secs(1),
+            backoff_max: Duration::from_secs(30),
+            idle_interval: Duration::from_secs(10),
+            idle_check: Duration::from_secs(10),
         }
     }
 }
