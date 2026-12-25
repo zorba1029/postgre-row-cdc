@@ -93,6 +93,15 @@ fn ends(consumer: &BaseConsumer<Reading>, topic: &str) -> Result<Option<Vec<(i64
         .map(Some)
 }
 
+/// Whether the error only says that a broker cannot be reached now.
+fn away(e: &KafkaError) -> bool {
+    use rdkafka::types::RDKafkaErrorCode as Code;
+    matches!(
+        e.rdkafka_error_code(),
+        Some(Code::BrokerTransportFailure | Code::AllBrokersDown | Code::Resolve)
+    )
+}
+
 /// Hands every committed record in `[from, end)` of the given partitions of one topic to
 /// `each`, in the order of each partition.
 ///
@@ -144,6 +153,12 @@ fn read(
                 (message.offset() + 1 >= end).then_some(partition)
             }
             Some(Err(KafkaError::PartitionEOF(partition))) => Some(partition),
+            // The client says so of a connection to one broker and goes on with the
+            // others, or connects again. With one of three brokers away every reading
+            // was given up on this, and the pipeline did not open its sink until the
+            // broker was back (notes/dev-log-v0.9.md, Step 4). The deadline ends a
+            // reading that no broker serves.
+            Some(Err(e)) if away(&e) => continue,
             Some(Err(e)) => return Err(failed("reading", e)),
         };
         if let Some(partition) = finished {

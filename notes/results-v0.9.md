@@ -813,9 +813,220 @@ ALL PASS: config names metrics status idle kafka online tls ktls
 ALL PASS
 ```
 
+## Step 4: 브로커 세 대 (`make kafka-cluster`)
+
+전체 실행의 결과 줄을 실행 순서대로 둔다. 실패한 실행도 둔다. 줄은 460자에서 잘랐다.
+
+**실행 1** — `make kafka-cluster`. 첫 전체 실행. `minisr`의 끝에서 스크립트의 결함(`min.insync.replicas`를 지울 수 없다)으로 실패. 다시 시작의 사유는 대부분 `reading: … BrokerTransportFailure`였다.
+
+```text
+PASS  start: three brokers, the topics of the sink with three replicas; the pipeline stores the load
+PASS  leader: the leader of a partition of cluster.public.orders killed and started again 3 times (nodes 2 3 1); the pipeline started again 15 times: 14x reading: Message consumption error: BrokerTransportFailure (Local: Broker transport failure) [Some(BrokerTransportFailure)] attempt=N;1x sink stopped: creating a topic: Admin operation error: OperationTimedOut (Local: Timed out) [None] attempt=N
+PASS  coordinator: the coordinator of the pipeline's transactions killed and started again 3 times (nodes 2 1 2); the pipeline started again 10 times: 9x reading: Message consumption error: BrokerTransportFailure (Local: Broker transport failure) [Some(BrokerTransportFailure)] attempt=N;1x sink stopped: creating a topic: Admin operation error: OperationTimedOut (Local: Timed out) [None] attempt=N
+PASS  two: two of three brokers down for 45 s (the sink was at 0/704D378); the pipeline started again 3 times meanwhile and went on when they were back: 3x asking for the end of a partition: Meta data fetch error: OperationTimedOut (Local: Timed out) [Some(OperationTimedOut)] attempt=N;1x sink stopped: the sink did not answer `commit` within N s attempt=N;1x asking for the end of a partition: Meta data fetch error: DestroyBroker (Local: Broker handle destr
+PASS  two, after the survivor was restarted: two of three brokers down for 45 s (the sink was at 0/7B937B0); the pipeline started again 1 times meanwhile and went on when they were back: 2x asking for the end of a partition: Meta data fetch error: OperationTimedOut (Local: Timed out) [Some(OperationTimedOut)] attempt=N;1x sink stopped: asking for a topic: Meta data fetch error: OperationTimedOut (Local: Timed out) [Some(OperationTimedOut)] attempt=N
+FAIL  minisr: min.insync.replicas was not set back: Caused by: org.apache.kafka.common.errors.InvalidConfigurationException: Cluster-level min.insync.replicas cannot be removed while ELR is enabled.
+rc=2
+```
+
+**실행 2** — `make kafka-cluster`. 읽기에서 브로커 하나와의 연결 실패를 넘기도록 고친 뒤. 노드가 없는 동안 새 테이블을 만드는 단계를 더했다. `minisr`에서 파이프라인이 끝났다(`UNKNOWN_TOPIC_OR_PART`).
+
+```text
+PASS  start: three brokers, the topics of the sink with three replicas; the pipeline stores the load
+PASS  leader: the leader of a partition of cluster.public.orders killed and started again 3 times (nodes 3 1 2); the pipeline started again 4 times: 4x sink stopped: creating a topic: Admin operation error: OperationTimedOut (Local: Timed out) [None] attempt=N
+PASS  coordinator: the coordinator of the pipeline's transactions killed and started again 3 times (nodes 3 1 3); the pipeline started again 2 times: 2x sink stopped: creating a topic: Admin operation error: OperationTimedOut (Local: Timed out) [None] attempt=N
+PASS  two: two of three brokers down for 45 s (the sink was at 0/49B72E8); the pipeline started again 3 times meanwhile and went on when they were back: 4x asking for the end of a partition: Meta data fetch error: OperationTimedOut (Local: Timed out) [Some(OperationTimedOut)] attempt=N;1x sink stopped: the sink did not answer `commit` within N s attempt=N
+PASS  two, after the survivor was restarted: two of three brokers down for 45 s (the sink was at 0/52AA188); the pipeline started again 2 times meanwhile and went on when they were back: 2x asking for the end of a partition: Meta data fetch error: OperationTimedOut (Local: Timed out) [Some(OperationTimedOut)] attempt=N;1x sink stopped: creating a topic: Admin operation error: OperationTimedOut (Local: Timed out) [None] attempt=N
+FAIL  minisr: the pipeline ended: 2026-12-26 01:07:12.070 ERROR cdc: sink stopped: committing: Failed to add partition(s) to transaction on broker TxnCoordinator/3: Broker: Unknown topic or partition (after 39 ms) [UNKNOWN_TOPIC_OR_PART fatal=false retriable=false requires_abort=true]
+rc=2
+```
+
+**실행 3** — `make kafka-cluster`. 트랜잭션 안의 "unknown topic"을 일시적 오류로 분류한 뒤. `rolling`에서 파이프라인이 끝났다(`InvalidReplicationFactor`).
+
+```text
+PASS  start: three brokers, the topics of the sink with three replicas; the pipeline stores the load
+PASS  leader: the leader of a partition of cluster.public.orders killed and started again 3 times (nodes 3 1 2); the pipeline started again 2 times: 2x sink stopped: creating a topic: Admin operation error: OperationTimedOut (Local: Timed out) [None] attempt=N
+PASS  coordinator: the coordinator of the pipeline's transactions killed and started again 3 times (nodes 3 2 3); the pipeline started again 0 times: 
+PASS  two: two of three brokers down for 45 s (the sink was at 0/49C77A8); the pipeline started again 3 times meanwhile and went on when they were back: 4x asking for the end of a partition: Meta data fetch error: OperationTimedOut (Local: Timed out) [Some(OperationTimedOut)] attempt=N;1x sink stopped: the sink did not answer `commit` within N s attempt=N
+PASS  two, after the survivor was restarted: two of three brokers down for 45 s (the sink was at 0/52FF768); the pipeline started again 1 times meanwhile and went on when they were back: 2x asking for the end of a partition: Meta data fetch error: OperationTimedOut (Local: Timed out) [Some(OperationTimedOut)] attempt=N;1x sink stopped: asking for a topic: Meta data fetch error: OperationTimedOut (Local: Timed out) [Some(OperationTimedOut)] attempt=N
+PASS  minisr: with min.insync.replicas=3 and node 1 down the pipeline started again 1 times (the sink was at 0/63FD660) and went on when the node was back: 1x sink stopped: the sink did not answer `commit` within N s attempt=N;1x asking for the end of a partition: Meta data fetch error: OffsetNotAvailable (Broker: Leader high watermark is not caught up) [Some(OffsetNo
+FAIL  rolling, round 1: the pipeline ended: 2026-12-26 01:19:44.738 ERROR cdc: sink stopped: creating a topic: cluster.public.load_r35_s2_log: InvalidReplicationFactor (Broker: Invalid replication factor)
+rc=2
+```
+**실행 4** — `make kafka-cluster`. 새 토픽의 `InvalidReplicationFactor`를 쓰는 중인 Sink에서는 일시적 오류로 분류한 뒤. 약 32분.
+
+```text
+PASS  start: three brokers, the topics of the sink with three replicas; the pipeline stores the load
+PASS  leader: the leader of a partition of cluster.public.orders killed and started again 3 times (nodes 1 2 3); the pipeline started again 2 times: 2x sink stopped: creating a topic: Admin operation error: OperationTimedOut (Local: Timed out) [None] attempt=N
+PASS  coordinator: the coordinator of the pipeline's transactions killed and started again 3 times (nodes 1 3 1); the pipeline started again 4 times: 3x sink stopped: creating a topic: Admin operation error: OperationTimedOut (Local: Timed out) [None] attempt=N;1x sink stopped: asking for a topic: Meta data fetch error: OperationTimedOut (Local: Timed out) [Some(OperationTimedOut)] attempt=N
+PASS  two: two of three brokers down for 45 s (the sink was at 0/4AD8F60); the pipeline started again 3 times meanwhile and went on when they were back: 4x asking for the end of a partition: Meta data fetch error: OperationTimedOut (Local: Timed out) [Some(OperationTimedOut)] attempt=N;1x sink stopped: the sink did not answer `commit` within N s attempt=N
+PASS  two, after the survivor was restarted: two of three brokers down for 45 s (the sink was at 0/5513C68); the pipeline started again 2 times meanwhile and went on when they were back: 1x sink stopped: the sink did not answer `commit` within N s attempt=N;1x asking for the end of a partition: Meta data fetch error: OperationTimedOut (Local: Timed out) [Some(OperationTimedOut)] attempt=N
+PASS  minisr: with min.insync.replicas=3 and node 1 down the pipeline started again 1 times (the sink was at 0/6449FE8) and went on when the node was back: 1x sink stopped: asking for a topic: Meta data fetch error: OperationTimedOut (Local: Timed out) [Some(OperationTimedOut)] attempt=N
+PASS  rolling: each broker stopped and started in turn, 3 times; the pipeline started again 3 times: 2x sink stopped: creating a topic: cluster.public.load_rN_sN_log: InvalidReplicationFactor (Broker: Invalid replication factor): N replicas nee;1x sink stopped: creating a topic: cluster.public.load_rN_sN: InvalidReplicationFactor (Broker: Invalid replication factor): N replicas need th
+PASS  load: 40 runs; the pipeline restarted 17 times
+PASS  kafka topics=333 partitions=993 records=167826 events=166410 schemas=1090 position=0/84E19C0 uncommitted=1762 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  state tables=330 source_rows=135363 events=166410 rebuilt_rows=135363 missing=0 extra=0 different=0
+PASS  events from=0/19999D0 upto=0/84E19C0 reference_transactions=18840 reference_events=166410 sink_transactions=18840 sink_events=166410 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  journal transactions=22088 committed=18834 rolled_back=3254 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  schemas tables=330 versions=1090 events=166410 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  snapshot: 330 tables asked for again and read with node 1 killed meanwhile (all read before the kill: no; 1 restarts of the pipeline)
+PASS  kafka topics=333 partitions=993 records=528897 events=526159 schemas=1090 position=0/9AF7D08 uncommitted=1762 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  snapshot tables=330 done=330 reads=259087 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  state tables=330 source_rows=235365 events=526159 rebuilt_rows=235365 missing=0 extra=0 different=0
+ALL PASS: leader coordinator two minisr rolling snapshot
+rc=0
+```
+
+**되풀이 1** — `ONLY="leader coordinator" KILLS=15 sh scripts/kafka-cluster.sh`. 브로커의 힙 512 MB. 리더 15회 뒤, 조정자를 종료하던 중 다시 시작한 브로커가 `java.lang.OutOfMemoryError: Java heap space`로 끝났다(부하의 실행 101번, 테이블의 토픽 713개). 끝의 대조에 이르지 못했다.
+
+```text
+PASS  start: three brokers, the topics of the sink with three replicas; the pipeline stores the load
+PASS  leader: the leader of a partition of cluster.public.orders killed and started again 15 times (nodes 3 1 2 3 1 2 3 1 2 3 1 2 3 1 2); the pipeline started again 13 times: 13x sink stopped: creating a topic: Admin operation error: OperationTimedOut (Local: Timed out) [None] attempt=N
+FAIL  coordinator: the cluster was not whole again within 180 s (running: 1 2 , registered: 2)
+rc=1
+```
+
+**되풀이 2** — `KAFKA_HEAP="-Xmx1536m -Xms1536m" ONLY="leader coordinator" KILLS=15 sh scripts/kafka-cluster.sh`. 강제 종료 30회, 약 49분(그중 `verifier kafka`가 약 17분).
+
+```text
+PASS  start: three brokers, the topics of the sink with three replicas; the pipeline stores the load
+PASS  leader: the leader of a partition of cluster.public.orders killed and started again 15 times (nodes 2 3 1 2 3 1 2 3 1 2 3 1 2 3 1); the pipeline started again 11 times: 11x sink stopped: creating a topic: Admin operation error: OperationTimedOut (Local: Timed out) [None] attempt=N
+PASS  coordinator: the coordinator of the pipeline's transactions killed and started again 15 times (nodes 3 1 3 1 3 1 3 1 3 1 3 1 3 1 3); the pipeline started again 1 times: 1x sink stopped: creating a topic: Admin operation error: OperationTimedOut (Local: Timed out) [None] attempt=N
+PASS  load: 92 runs; the pipeline restarted 12 times
+PASS  kafka topics=773 partitions=2313 records=392627 events=389255 schemas=2453 position=0/1198F6D0 uncommitted=3936 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  state tables=770 source_rows=316442 events=389255 rebuilt_rows=316442 missing=0 extra=0 different=0
+PASS  events from=0/19999D0 upto=0/1198F6D0 reference_transactions=43396 reference_events=389255 sink_transactions=43396 sink_events=389255 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  journal transactions=50850 committed=43366 rolled_back=7484 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  schemas tables=770 versions=2453 events=389255 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+ALL PASS: leader coordinator
+rc=0
+```
+
+**`min.insync.replicas=3`만** — `ONLY=minisr sh scripts/kafka-cluster.sh`. 파이프라인의 로그에 `NOT_ENOUGH_REPLICAS`는 없다(0줄): 클라이언트가 그 답을 받고 안에서 다시 보내며, 파이프라인에는 커밋의 시간 초과와 `OffsetNotAvailable`로 보인다.
+
+```text
+PASS  start: three brokers, the topics of the sink with three replicas; the pipeline stores the load
+PASS  minisr: with min.insync.replicas=3 and node 2 down the pipeline started again 5 times (the sink was at 0/1BFA220) and went on when the node was back: 3x asking for the end of a partition: Meta data fetch error: OffsetNotAvailable (Broker: Leader high watermark is not caught up) [Some(OffsetNo;1x sink stopped: creating a topic: Admin operation error: BrokerTransportFailure (Local: Broker transport failure) [None] attempt=N;1x opening the sink: Failed to initialize Producer ID: Broker: Producer attempted to update a transaction while another concurrent operation on
+PASS  load: 4 runs; the pipeline restarted 5 times
+PASS  kafka topics=39 partitions=111 records=16081 events=15911 schemas=105 position=0/23EC290 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  state tables=36 source_rows=12729 events=15911 rebuilt_rows=12729 missing=0 extra=0 different=0
+PASS  events from=0/19999D0 upto=0/23EC290 reference_transactions=1903 reference_events=15911 sink_transactions=1903 sink_events=15911 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  journal transactions=2213 committed=1903 rolled_back=310 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  schemas tables=36 versions=105 events=15911 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+ALL PASS: minisr
+rc=0
+```
+
+## Step 5: 디스크 부족 (`make disk-full`)
+
+실행 순서대로 둔다. 실패한 실행도 둔다. 줄은 700자에서 잘랐다.
+
+**수정 전의 바이너리로** — `BIN=target/old-bin ONLY=sinkwal sh scripts/disk-full.sh` (이때의 `sinkwal`은 지금의 `sinkdata`다: WAL이 다른 파일 시스템에 있고 데이터만 가득 찬다). SQLSTATE 53100을 치명적으로 분류하던 때다.
+
+```text
+FAIL  sinkwal: the pipeline ended when the disk of its sink was full: HINT: Check free disk space.
+2026-12-26 01:53:59.951 ERROR cdc: sink stopped: db error: ERROR: could not extend file "base/16384/16391": No space left on device
+```
+
+**53100을 일시적으로 분류한 뒤, 같은 부분** — `ONLY=sinkwal sh scripts/disk-full.sh`
+
+```text
+PASS  sinkwal: after 13 transactions the sink's disk was full (0 MB free); the sink's server did not end; the pipeline started again 6 times and did not end: 6x sink stopped: db error: ERROR: could not extend file "base/N/N": No space left on device; the source kept up to 6 MB of WAL for it; after space was made it stored everything
+PASS  state tables=4 source_rows=80000 events=80000 rebuilt_rows=80000 missing=0 extra=0 different=0
+PASS  sinkwal: the sink's server reported the full disk to the pipeline (SQLSTATE 53100)
+ALL PASS: sinkwal
+```
+
+**실행 1** — `sh scripts/disk-full.sh` 전체. `wal`에서 스크립트의 판정이 틀렸다: `pg_wal`의 크기를 쟀는데, 서버는 쓸 일이 없는 세그먼트도 `min_wal_size`만큼 남긴다. 슬롯이 붙잡은 WAL을 재도록 고쳤다.
+
+```text
+PASS  slot: nobody read the slot; `cdc status --max-lag-bytes 8000000` warned after 4 transactions, the server invalidated the slot (max_slot_wal_keep_size=32MB) after 19, and the pipeline refuses to run (exit code 1)
+FAIL  wal: the source still keeps 80 MB of WAL after the pipeline stored everything (80 MB before)
+rc=1
+```
+
+**실행 2** — `ONLY="wal sink broker" sh scripts/disk-full.sh`
+
+```text
+PASS  wal: nobody read the slot; `cdc status --max-lag-bytes 16000000` warned after 8 transactions; after 25 the source's disk was full (9 MB free): PANIC:  could not write to file "pg_wal/xlogtemp.276": No space left on device; the server ended (`cdc status` then: exit code 2); a pipeline started then tried 5 times and did not end; after space was made and the server was started again it stored everything, and the WAL the source keeps for the slot went from 54 MB to 0 MB
+PASS  state tables=4 source_rows=130000 events=130000 rebuilt_rows=130000 missing=0 extra=0 different=0
+PASS  sink: after 15 transactions the sink's disk was full (0 MB free); the sink's server did not end; the pipeline started again 6 times and did not end: 6x sink stopped: db error: ERROR: could not extend file "base/N/N": No space left on device; the source kept up to 6 MB of WAL for it; after space was made it stored everything
+PASS  state tables=4 source_rows=90000 events=90000 rebuilt_rows=90000 missing=0 extra=0 different=0
+PASS  broker: after 11 transactions the broker's disk was full (0 MB free); the broker ended; the pipeline started again 4 times and did not end: 3x asking for a topic: Meta data fetch error: BrokerTransportFailure (Local: Broker transport failure) [Some(BrokerTransportFailure)];1x sink stopped: the sink did not answer `commit` within N s; the source kept up to 4 MB of WAL for it; after space was made and the broker was started again it stored everything
+PASS  kafka topics=4 partitions=4 records=65000 events=65000 schemas=1 position=0/343CDC8 uncommitted=718 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  state tables=4 source_rows=65000 events=65000 rebuilt_rows=65000 missing=0 extra=0 different=0
+ALL PASS: wal sink broker
+rc=0
+```
+
+**실행 3** — `ONLY="sinkdata sinkwal" sh scripts/disk-full.sh`. WAL의 파일 시스템이 차는 경우(`sinkwal`)를 더한 뒤. 파이프라인은 이어 갔으나 `verifier`의 작업 DB가 같은 서버의 400 MB 디스크에 들어가지 못했다(스크립트의 크기 문제). 데이터 디스크를 1,000 MB로 했다.
+
+```text
+PASS  sinkdata: after 13 transactions the sink's /disk was full (0 MB free); the sink's server did not end; the pipeline started again 6 times and did not end: 6x sink stopped: db error: ERROR: could not extend file "base/N/N": No space left on device; the source kept up to 6 MB of WAL for it; after space was made it stored everything
+PASS  state tables=4 source_rows=80000 events=80000 rebuilt_rows=80000 missing=0 extra=0 different=0
+PASS  sinkdata: the sink's server reported the full disk to the pipeline (SQLSTATE 53100) and went on
+FAIL  sinkwal: the state differs: 2026-12-26 02:04:24.260 ERROR verifier: comparing public.orders: db error: ERROR: could not write to file "base/pgsql_tmp/pgsql_tmp533.1": No space left on device
+rc=1
+```
+
+**실행 4** — `ONLY=sinkwal sh scripts/disk-full.sh`
+
+```text
+PASS  sinkwal: after 20 transactions the sink's /wal was full (0 MB free); the sink's server ended; the pipeline started again 6 times and did not end: 5x connection closed;1x sink stopped: db error: PANIC: could not write to file "pg_wal/xlogtemp.N": No space left on device; the source kept up to 6 MB of WAL for it; after space was made and the server was started again it stored everything
+PASS  state tables=4 source_rows=115000 events=115000 rebuilt_rows=115000 missing=0 extra=0 different=0
+PASS  sinkwal: the sink's server ended when it could not write its WAL; the pipeline tried again until the server was started
+ALL PASS: sinkwal
+rc=0
+```
+
+**실행 5** — `make disk-full` 전체. 6분 42초.
+
+```text
+PASS  slot: nobody read the slot; `cdc status --max-lag-bytes 8000000` warned after 4 transactions, the server invalidated the slot (max_slot_wal_keep_size=32MB) after 18, and the pipeline refuses to run (exit code 1)
+PASS  wal: nobody read the slot; `cdc status --max-lag-bytes 16000000` warned after 8 transactions; after 25 the source's disk was full (9 MB free): PANIC:  could not write to file "pg_wal/xlogtemp.277": No space left on device; the server ended (`cdc status` then: exit code 2); a pipeline started then tried 5 times and did not end; after space was made and the server was started again it stored everything, and the WAL the source keeps for the slot went from 54 MB to 0 MB
+PASS  state tables=4 source_rows=130000 events=130000 rebuilt_rows=130000 missing=0 extra=0 different=0
+PASS  sink: after 15 transactions the sink's /disk was full (0 MB free); the sink's server did not end; the pipeline started again 6 times and did not end: 6x sink stopped: db error: ERROR: could not extend file "base/N/N": No space left on device; the source kept up to 6 MB of WAL for it; after space was made it stored everything
+PASS  state tables=4 source_rows=90000 events=90000 rebuilt_rows=90000 missing=0 extra=0 different=0
+PASS  sinkdata: after 13 transactions the sink's /disk was full (0 MB free); the sink's server did not end; the pipeline started again 5 times and did not end: 5x sink stopped: db error: ERROR: could not extend file "base/N/N": No space left on device; the source kept up to 6 MB of WAL for it; after space was made it stored everything
+PASS  state tables=4 source_rows=80000 events=80000 rebuilt_rows=80000 missing=0 extra=0 different=0
+PASS  sinkdata: the sink's server reported the full disk to the pipeline (SQLSTATE 53100) and went on
+PASS  sinkwal: after 20 transactions the sink's /wal was full (0 MB free); the sink's server ended; the pipeline started again 6 times and did not end: 5x connection closed;1x sink stopped: db error: PANIC: could not write to file "pg_wal/xlogtemp.N": No space left on device; the source kept up to 6 MB of WAL for it; after space was made and the server was started again it stored everything
+PASS  state tables=4 source_rows=115000 events=115000 rebuilt_rows=115000 missing=0 extra=0 different=0
+PASS  sinkwal: the sink's server ended when it could not write its WAL; the pipeline tried again until the server was started
+PASS  broker: after 11 transactions the broker's disk was full (0 MB free); the broker ended; the pipeline started again 4 times and did not end: 3x asking for a topic: Meta data fetch error: BrokerTransportFailure (Local: Broker transport failure) [Some(BrokerTransportFailure)];1x sink stopped: the sink did not answer `commit` within N s; the source kept up to 4 MB of WAL for it; after space was made and the broker was started again it stored everything
+PASS  kafka topics=4 partitions=4 records=65000 events=65000 schemas=1 position=0/343CA88 uncommitted=838 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  state tables=4 source_rows=65000 events=65000 rebuilt_rows=65000 missing=0 extra=0 different=0
+ALL PASS: slot wal sink sinkdata sinkwal broker
+rc=0
+```
+
+## Step 4, 5: 고친 뒤의 기존 검사
+
+`sink-kafka`, `sink-postgres`, `source-postgres`의 분류를 고친 뒤. 모두 종료 코드 0.
+
+```text
+make check                          rc=0 (04:13:25 – 04:14:57)
+make kafka-sink                     PASS 49줄, FAIL 0줄   ALL PASS: contract new setup events crash batch one multi load damage snapshot
+make kafka-faults BIG_ROWS=100000   PASS 17줄, FAIL 0줄   ALL PASS: crash servers down net two big snapshot
+```
+
+## Step 6: 장시간 실행의 스크립트 (짧은 시험)
+
+`SOAK_DIR=target/soak-test CYCLES=2 EPOCH=2 HARD=1 GAP=5 LOAD_TX=1200 HOURS=1 sh scripts/soak.sh`. 스크립트가 도는지를 본 것이고 장시간 실행이 아니다.
+
+```text
+2026-12-26 03:54:25 START hours=1 epoch=2 hard=1 gap=5 load_tx=1200 passed=0 seconds=0
+2026-12-26 04:00:14 RESOURCE cycle=1 epoch=1 kind=hard a_rss_mb=28 a_fds=17 a_age_s=302 b_rss_mb=31 b_fds=40 b_age_s=297 slot_a_mb=1 slot_b_mb=1 source_mb=120 sink_mb=215 brokers_mb=163 events_a=78227 topics=31 a_restarts=7 b_restarts=5 a_rows=73202 b_rows=72119
+2026-12-26 04:02:45 CYCLE cycle=1 epoch=1 kind=hard seconds=500 runs=2 online=4 unmade=0 events=a state_a=64413/78227 state_b=64413/78227 kafka_records=146081 duplicated=0 position_back=0 journal_committed=7573 journal_unknown=0 PASS
+2026-12-26 04:10:28 RESOURCE cycle=2 epoch=1 kind=steady a_rss_mb=17 a_fds=17 a_age_s=540 b_rss_mb=20 b_fds=38 b_age_s=540 slot_a_mb=0 slot_b_mb=0 source_mb=186 sink_mb=572 brokers_mb=498 events_a=250371 topics=55 a_restarts=7 b_restarts=5 a_rows=107492 b_rows=106492
+2026-12-26 04:13:11 CYCLE cycle=2 epoch=1 kind=steady seconds=626 runs=3 online=4 unmade=0 events=b state_a=154583/250371 state_b=154583/250771 kafka_records=252235 duplicated=0 position_back=0 journal_committed=11347 journal_unknown=0 PASS
+2026-12-26 04:13:11 END passed=2 seconds=1126
+```
+
 ## CI
 
 | 커밋 | 실행 | 결과 |
 |---|---|---|
 | `21c5670` (Step 2) | 51799468691 | 여덟 작업 통과 |
 | `21c5670` (Step 2) | 51799447855 | `ops` 실패(`failed to bind host port 127.0.0.1:55534/tcp: address already in use`), 나머지 일곱 통과 |
+| `ff88a78` (Step 3) | 51807779337, 51807784215 | 여덟 작업 통과(두 실행 모두) |

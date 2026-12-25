@@ -1,4 +1,4 @@
-.PHONY: check sim build up smoke live verify verifier-check ops snapshot snapshot-faults snapshot-bench faults kafka-sink kafka-faults kafka-contract bench kafka-bench stages online-bench round-trips versions kafka-precheck snapshot-precheck ops-precheck down
+.PHONY: check sim build up smoke live verify verifier-check ops snapshot snapshot-faults snapshot-bench faults kafka-sink kafka-faults kafka-cluster disk-full soak kafka-contract bench kafka-bench stages online-bench round-trips versions kafka-precheck snapshot-precheck ops-precheck down
 
 BIG_ROWS ?= 1000000
 ROUNDS ?= 12
@@ -130,6 +130,24 @@ stages:
 # the verifier's memory, how long the source's xmin is held (ports 55591, 55592). Not in CI.
 online-bench:
 	sh scripts/online-bench.sh
+
+# The Kafka sink on three brokers: leaders and the transaction coordinator killed, two of
+# three down, min.insync.replicas not met, rolling restarts, a snapshot (ports 55601, 55602,
+# 55605-55607). About 25 minutes. KILLS=1 ROLLS=1 is the short run of CI.
+kafka-cluster:
+	sh scripts/kafka-cluster.sh
+
+# A server without disk space left (notes/v0.9-spec.md 3.6): the source's WAL with and
+# without max_slot_wal_keep_size, a PostgreSQL sink (three cases), a broker. Ports 55611,
+# 55612, 55615. About 8 minutes; not in CI.
+disk-full:
+	sh scripts/disk-full.sh
+
+# The long run (notes/v0.9-spec.md 3.7): two pipelines on one source, faults, comparisons,
+# cycle after cycle until the passed cycles add up to HOURS. Resumable; the record is
+# target/soak/results. Ports 55621-55629, 55631, 55632. Not in CI.
+soak:
+	sh scripts/soak.sh
 
 round-trips:
 	cargo build --release --locked --workspace --bins

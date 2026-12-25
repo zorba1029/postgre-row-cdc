@@ -31,9 +31,10 @@ use tracing::{debug, info, trace};
 pub const INSERT_ROWS: usize = 2000;
 
 /// Connection-level SQLSTATEs: connection exceptions (class 08), server shutting down or
-/// starting, too many connections.
+/// starting, too many connections. And a full disk (53100): an operator can make space, and
+/// the server takes the same statement then (notes/v0.9-spec.md 3.6).
 fn transient_state(code: &str) -> bool {
-    code.starts_with("08") || matches!(code, "57P01" | "57P02" | "57P03" | "53300")
+    code.starts_with("08") || matches!(code, "57P01" | "57P02" | "57P03" | "53300" | "53100")
 }
 
 fn classify(error: anyhow::Error) -> Error {
@@ -838,5 +839,22 @@ impl Sink for PgSink {
             }
         };
         ended.await.map_err(classify)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_disk_is_worth_another_try() {
+        // An operator can make space, and the same statement is taken then.
+        assert!(transient_state("53100"));
+        assert!(transient_state("08006"));
+        assert!(transient_state("57P03"));
+        // What the statement itself is refused for stays fatal.
+        assert!(!transient_state("42P01"));
+        assert!(!transient_state("23505"));
+        assert!(!transient_state("25006"));
     }
 }
