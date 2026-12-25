@@ -13,14 +13,30 @@ pub mod sink_actor;
 mod snapshot;
 pub mod supervisor;
 
-use cdc_core::Meter;
+use cdc_core::{Measured, Meter, Stage};
 use std::{sync::Arc, time::Duration};
+use tokio::time::Instant;
 
 /// What every part of a running pipeline is handed: its settings and who counts its work.
 #[derive(Clone)]
 pub(crate) struct Env {
     pub settings: Settings,
     pub meter: Arc<dyn Meter>,
+}
+
+impl Env {
+    /// The time now, if the stages are measured (`Settings::stage_times`).
+    pub fn begin(&self) -> Option<Instant> {
+        self.settings.stage_times.then(Instant::now)
+    }
+
+    /// Records the time since `began` for `stage`.
+    pub fn end(&self, stage: Stage, began: Option<Instant>) {
+        if let Some(began) = began {
+            let took = began.elapsed();
+            self.meter.record(Measured::Stage { stage, took });
+        }
+    }
 }
 
 /// What a pipeline does when it finds neither a replication slot nor anything in the sink
@@ -70,6 +86,10 @@ pub struct Settings {
     /// never learn that it was superseded, and keep the slot (notes/v0.8-spec.md 3.4).
     /// Zero: it does not ask.
     pub idle_check: Duration,
+    /// The two actors tell the meter how long they waited for the source, for the mailbox
+    /// and for the sink (`cdc_core::Stage`, notes/v0.9-spec.md 3.2). Off unless asked for:
+    /// it reads the clock a few times for every row.
+    pub stage_times: bool,
 }
 
 impl Default for Settings {
@@ -85,6 +105,7 @@ impl Default for Settings {
             backoff_max: Duration::from_secs(30),
             idle_interval: Duration::from_secs(10),
             idle_check: Duration::from_secs(10),
+            stage_times: false,
         }
     }
 }

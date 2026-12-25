@@ -76,6 +76,7 @@ listen = "127.0.0.1:9187"
 | `pipeline.idle_secs` | `CDC_IDLE_SECS` | 10 | 원본이 조용할 때 위치를 전진시키는 간격 |
 | `pipeline.idle_check_secs` | `CDC_IDLE_CHECK_SECS` | 10 | 커밋이 없을 때 Sink의 소유권과 요청을 확인하는 간격(0: 하지 않음) |
 | `pipeline.stats_secs` | `CDC_STATS_SECS` | 60 | 로그의 통계 줄 간격(0: 없음) |
+| `pipeline.stage_times` | `CDC_STAGE_TIMES` | 0 | 1이면 구간별 시간을 잰다(아래 4장) |
 | `snapshot.mode`, `snapshot.chunk_blocks`, `snapshot.workers`, `snapshot.start_secs` | `CDC_SNAPSHOT`, `CDC_SNAPSHOT_CHUNK_BLOCKS`, `CDC_SNAPSHOT_WORKERS`, `CDC_SNAPSHOT_START_SECS` | `initial`, 512, 4, 300 | 스냅샷 |
 | `sink.postgres.insert_rows` | `CDC_SINK_INSERT_ROWS` | 500 | PostgreSQL Sink가 한 번에 보내는 행 수 |
 | `sink.kafka.*` | `CDC_KAFKA_PARTITIONS` 등 | `cdc config` 참조 | Kafka Sink |
@@ -135,6 +136,8 @@ status result=ok
 | `cdc_phase{phase}`, `cdc_up` | 단계(`starting`, `snapshot`, `streaming`, `waiting`) |
 
 지표를 수집하지 않아도 로그에 `stats_secs`마다 한 줄이 남는다: `statistics phase=streaming rows=… transactions=… commits=… commit_ms=… waited_ms=… checkpoint=… lag_bytes=… lag_s=… restarts=…`. 로그는 표준 오류로 나가며 `log.format = "json"`이면 한 줄이 JSON 객체다.
+
+**구간별 시간.** `pipeline.stage_times = 1`이면 파이프라인이 구간마다 걸린 시간을 더한다. `/metrics`에 `cdc_stage_seconds_total{stage}`와 `cdc_stage_measurements_total{stage}`가 생기고, 단계(스냅샷, 스트림)를 떠날 때와 끝날 때 로그에 `stages phase=… seconds=… rows=… … times=source=… mailbox=… write=… commit=… drain=… close=… prepare=… shut=… decode=… encode=… exchange=… finish=…` 한 줄이 남는다. 앞의 여덟(`source`: 원본을 기다림, `mailbox`: Sink 쪽이 받을 것을 기다림, `write`, `commit`: Sink의 쓰기와 커밋, `drain`, `close`, `prepare`, `shut`: 시작과 끝)은 두 액터의 시간을 나눈 것이고, 뒤의 넷은 그 일부다(`decode`는 `source`의, `encode`는 `write`의, `exchange`는 `write`와 `commit`의, `finish`는 `commit`의). 느린 곳을 찾을 때 켠다. 기본은 끔이다.
 
 ## 5. 절차
 

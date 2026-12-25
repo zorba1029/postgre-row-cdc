@@ -51,3 +51,598 @@ RESULT pg=17.12 part=resnap step=timeline_set command="cdc --once" exit=1 said="
 PASS  resnap: cdc and cdc snapshot refuse the promoted server; after three manual steps (timeline, a new slot, the sink's position) a snapshot of every table gives the tables to the verifier and to a consumer that empties a table at SNAPSHOT_BEGIN, and a consumer that does not keeps the 5 deleted rows; a new sink with a first start gives the tables too
 ALL PASS: PostgreSQL 17.12: resnap
 ```
+
+## Step 1: 선행 확인 (2026-12-25)
+
+선행 확인의 스크립트가 낸 결과 줄이다. 설명과 서버의 로그 문구는 각 디렉터리의 `REPORT.md`(영문)에 있다. Q1은 결과 줄이 없다(`/usr/bin/sample`이 릴리스 실행 파일의 함수 이름을 낸 것을 확인했다).
+
+**Q2: 브로커 세 대** (`sh experiments/v09-precheck/q2-cluster/run.sh`)
+
+```text
+RESULT layout host_sees="1 127.0.0.1 55551;2 127.0.0.1 55552;3 127.0.0.1 55553"
+RESULT layout topic=q2.plain created_without_settings ReplicationFactor=3 min.insync.replicas=2
+RESULT layout min_insync_origin="DYNAMIC_DEFAULT_BROKER_CONFIG:min.insync.replicas=2, STATIC_BROKER_CONFIG:min.insync.replicas=2, DEFAULT_CONFIG:min.insync.replicas=1"
+RESULT layout eligible.leader.replicas.version=1 metadata.version=4.4-IV2 transaction.version=2
+RESULT layout topic=__transaction_state partitions=50 replication=3 min.insync.replicas=2 partitions_fully_in_sync=50
+RESULT layout topic=__consumer_offsets partitions=50 replication=3 min.insync.replicas=2 partitions_fully_in_sync=50
+RESULT find topic=q2.l1 partition=0 leader_by_host=1 leader_by_tool=1 isr=1,2,3
+RESULT find topic=q2.l2 partition=0 leader_by_host=2 leader_by_tool=2 isr=2,3,1
+RESULT find topic=q2.l3 partition=0 leader_by_host=3 leader_by_tool=3 isr=3,1,2
+RESULT find transactional_id=q2-txn-a partition=14 leader_of_partition=1 find_coordinator=1 kafka_transactions=1
+RESULT find transactional_id=q2-txn-b partition=13 leader_of_partition=3 find_coordinator=3 kafka_transactions=3
+RESULT find transactional_id=pg-row-cdc.some.id partition=30 leader_of_partition=1 find_coordinator=1 kafka_transactions=1
+RESULT kill case=plain killed=1 active_controller_before=2 new_leader_after_ms=9344 leader=2 isr=2,3 active_controller_after=2
+RESULT kill case=plain while_down acks=all isr=2,3 produced="1000 records sent" errors=""
+RESULT kill case=plain started_again in_sync_after_ms=2231 answers_after_ms=3340 leader=2 isr=1,2,3
+RESULT kill case=plain data leader_after_preferred_election=1 records_read_from_it=2150 expected=2150 log_bytes_per_broker=236725,236725,236725
+RESULT kill case=controller killed=2 active_controller_before=2 new_leader_after_ms=10997 leader=3 isr=1,3 active_controller_after=3
+RESULT kill case=controller while_down acks=all isr=1,3 produced="1000 records sent" errors=""
+RESULT kill case=controller started_again in_sync_after_ms=2174 answers_after_ms=3279 leader=3 isr=1,2,3
+RESULT kill case=controller data leader_after_preferred_election=2 records_read_from_it=2000 expected=2000 log_bytes_per_broker=219958,219958,219958
+RESULT two case=at-once topic=q2.l1 leader_as_node_1_says=1/1,2,3 sent="0 records sent" broker_answers="2x REQUEST_TIMED_OUT" errors="20x org.apache.kafka.common.errors.TimeoutException: Expiring 20 record(s) for q2.l1-0:N ms has passed since batch creation. The request has not been sent, or no server response has been received yet."
+RESULT two case=at-once topic=q2.l2 leader_as_node_1_says=2/1,2,3 sent="0 records sent" broker_answers="" errors="20x org.apache.kafka.common.errors.TimeoutException: Expiring 20 record(s) for q2.l2-0:N ms has passed since batch creation. The request has not been sent, or no server response has been received yet."
+RESULT two case=in-turn topic=q2.l1 leader_as_node_1_says=1/1,3 sent="0 records sent" broker_answers="2x REQUEST_TIMED_OUT" errors="20x org.apache.kafka.common.errors.TimeoutException: Expiring 20 record(s) for q2.l1-0:N ms has passed since batch creation. The request has not been sent, or no server response has been received yet."
+RESULT two case=in-turn topic=q2.l2 leader_as_node_1_says=3/1,3 sent="0 records sent" broker_answers="" errors="20x org.apache.kafka.common.errors.TimeoutException: Expiring 20 record(s) for q2.l2-0:N ms has passed since batch creation. The request has not been sent, or no server response has been received yet."
+RESULT two case=at-once transactional topic=q2.l1 sent="" broker_answers="" errors="1x org.apache.kafka.common.errors.TimeoutException: Timeout expired after 10000ms while awaiting InitProducerId. InitTransactions timed out - did not complete coordinator discovery or receive the InitProducerId response within max.block.ms."
+RESULT two case=fresh topic=q2.l1 leader_as_node_1_says=1/1,2,3 sent="" broker_answers="" errors="1x org.apache.kafka.NoException: the producer was still waiting after 60 s and was ended"
+RESULT two case=fresh enable.idempotence=false topic=q2.l1 sent="0 records sent" broker_answers="2x REQUEST_TIMED_OUT" errors="20x org.apache.kafka.common.errors.TimeoutException: Expiring 20 record(s) for q2.l1-0:N ms has passed since batch creation. The request has not been sent, or no server response has been received yet."
+RESULT two case=at-once recovered_after_ms=18768 then q2.l1="500 records sent" q2.l2="500 records sent" transactional="100 records sent" errors=""
+RESULT two case=in-turn recovered_after_ms=18257 then q2.l1="500 records sent" q2.l2="500 records sent" transactional="100 records sent" errors=""
+RESULT two case=fresh recovered_after_ms=19916 then q2.l1="500 records sent" q2.l2="500 records sent" transactional="100 records sent" errors=""
+RESULT two case=min-3-one-down topic=q2.m3 state=1/1,2 sent="0 records sent" broker_answers="18x NOT_ENOUGH_REPLICAS" errors="20x org.apache.kafka.common.errors.TimeoutException: Expiring 20 record(s) for q2.m3-0:N ms has passed since batch creation. The request has not been sent, or no server response has been received yet."
+RESULT two case=min-3-one-down back sent="20 records sent"
+RESULT ready node=1 container_started=2026-12-25T13:00:21.081415823Z server_started="2026-12-25 13:00:23,981" answers_after_ms=4243
+RESULT ready node=2 container_started=2026-12-25T13:00:21.217661369Z server_started="2026-12-25 13:00:23,947" answers_after_ms=5145
+RESULT ready node=3 container_started=2026-12-25T13:00:21.394316659Z server_started="2026-12-25 13:00:23,946" answers_after_ms=6040
+RESULT ready image=apache/kafka:4.4.0 heap="-Xmx512m -Xms512m" three_registered_after_ms=9559 topics_created_after_ms=12435
+RESULT ready image=apache/kafka:4.4.0 heap="-Xmx1G -Xms1G" three_registered_after_ms=7579
+RESULT memory when=idle heap="-Xmx512m -Xms512m" k1=343.6MiB k2=358.1MiB k3=341.9MiB
+RESULT memory when=end heap="-Xmx512m -Xms512m" k1=639.9MiB k2=454.7MiB k3=358.1MiB
+RESULT memory when=after_600000_records heap="-Xmx1G -Xms1G" k1=566.9MiB k2=552.7MiB k3=550.9MiB
+```
+
+**Q3: 디스크 부족** (`sh experiments/v09-precheck/q3-disk/run.sh`)
+
+```text
+RESULT part=methods method=tmpfs works=yes enospc=yes content_after_stop_start=no privileged=no
+RESULT part=methods method=volume-tmpfs works=yes enospc=yes content_after_stop_start=no privileged=no
+RESULT part=methods method=storage-opt works=no
+RESULT part=methods method=loop works=yes enospc=yes content_after_stop_start=yes privileged=yes needs=mke2fs,a-loop-device-of-the-vm
+RESULT part=data step=full client_sqlstate=53100 server=up postmaster_restarted=no walsender=ended-with-error
+RESULT part=data step=checkpoint panics=1 server_after=up postmaster_restarted=no
+RESULT part=data step=freed insert_after=ok rows=99991 rows_committed=99991 postmaster_restarted=no walsender_streaming=1
+RESULT part=wal step=plain client_sqlstate=53100 severity=PANIC server=container-exited exit_code=1 data=lost-with-the-tmpfs
+RESULT part=wal step=full severity=PANIC server=server-exited rows_committed=200000
+RESULT part=wal step=start-while-full server=server-exited
+RESULT part=wal step=freed server=up rows=250000 rows_committed=250000 insert_after=ok slot=reserved
+RESULT part=one run=default step=full first_error=PANIC sqlstate=53100 what=pg_wal server=server-exited rows_committed=440000
+RESULT part=one run=default step=freed server=up rows=460000 rows_committed=460000 insert_after=ok
+RESULT part=one run=small step=full first_error=PANIC sqlstate=53100 what=pg_wal server=server-exited rows_committed=880000
+RESULT part=one run=small step=freed server=up rows=900000 rows_committed=900000 insert_after=ok
+RESULT part=slot run=keep wal_status=lost statuses=reserved,lost wal_written_mb=160 disk_used_max_mb=94 disk_mb=300 server=up writes_failed=no
+RESULT part=slot run=nokeep step=full severity=PANIC sqlstate=53100 server=server-exited wal_written_mb=130 used=292/300MB
+RESULT part=slot run=nokeep step=freed server=up rows=14 rows_committed=14 slot=extended kept_wal_mb=128.0943908691406250
+RESULT part=kafka step=plain transactions_before_failure=7 server=container-exited exit_code=1 data=lost-with-the-tmpfs
+RESULT part=kafka step=full transactions_committed_while_filling=7 server=server-exited used=300/300MB producer_error=Error,org.apache.kafka.common.errors.KafkaStorageException,org.apache.kafka.common.errors.TimeoutException,org.apache.kafka.common.errors.NetworkException,Exception
+RESULT part=kafka step=start-while-full server=server-exited
+RESULT part=kafka step=freed server=up produce_after=ok committed=36000 expected=36000 end_offset=t:0:37320
+```
+
+**Q5: Debezium 3.8.0.Final** (`sh experiments/v09-precheck/q5-debezium/run.sh`)
+
+```text
+RESULT versions postgres=17.12 kafka_image=apache/kafka:4.4.0 debezium_image=quay.io/debezium/connect:3.8.0.Final connect=4.4.0 rows=1000000
+RESULT basic mode=alo topic_records=4 records=3 key_bytes=8 value_bytes=578
+RESULT basic mode=alo converters=default records=1 key_bytes=159 value_bytes=3776
+RESULT snapshot mode=alo rows=1000000 end_offset=1000000 post_to_first_record_ms=3264 post_to_last_record_ms=12894 container_start_to_first_record_ms=14244 cpu_ms=19881 memory_now="1.982GiB / 23.5GiB" memory_peak_mb=2621
+RESULT snapshot mode=eos rows=1000000 end_offset=1000489 post_to_first_record_ms=3330 post_to_last_record_ms=15504 container_start_to_first_record_ms=13341 cpu_ms=17679 memory_now="649.6MiB / 23.5GiB" memory_peak_mb=2476
+RESULT basic mode=alo exactly.once.support=required http=400 answer="{"error_code":400,"message":"Connector configuration is invalid and contains the following 1 error(s):
+RESULT kill mode=eos batches=8778 transactional=8778 control=142 records_not_committed=0
+RESULT idle mode=alo cpu_ms_in_30s=691 cpu_now=2.85% memory_now="1020MiB / 23.5GiB" memory_peak_mb=2011
+RESULT worker mode=alo start_to_rest_ms=8465 java="-Xms256M -Xmx2G"
+RESULT worker mode=alo start_to_rest_ms=10752 java="-Xms256M -Xmx2G"
+RESULT worker mode=alo start_to_rest_ms=8460 java="-Xms256M -Xmx2G"
+RESULT worker mode=alo start_to_rest_ms=8668 java="-Xms256M -Xmx2G"
+RESULT worker mode=eos start_to_rest_ms=13986 java="-Xms256M -Xmx2G"
+RESULT worker mode=eos start_to_rest_ms=9808 java="-Xms256M -Xmx2G"
+RESULT worker mode=eos start_to_rest_ms=8429 java="-Xms256M -Xmx2G"
+RESULT kill mode=alo first_position_stored_after_ms=60057 offsets={"offsets":[{"partition":{"server":"alo_load"},"offset":{"lsn_proc":221806040,"lsn_events_processed":1,"messageType":"INSERT","lsn":221806040,"txId":773,"ts_usec":1798202205418553}}]}
+RESULT kill mode=alo offsets_at_kill=17837 end_offset=258149 transactions=60000 ids=60000 records=258149 expected=240001 missing=0 duplicates=18148 keys_twice_c=4539 keys_twice_u=4537 keys_twice_d=4536 keys_twice_tombstone=4536 most_copies=2 start_to_first_record_ms=13199 tps=763.410858
+RESULT kill mode=eos first_position_stored_after_ms=1123 offsets={"offsets":[{"partition":{"server":"eos_load"},"offset":{"lsn_proc":249695448,"lsn_events_processed":1,"messageType":"INSERT","lsn":249695448,"txId":180799,"ts_usec":1798202593059499}}]}
+RESULT kill mode=eos offsets_at_kill=45080 end_offset=240158 transactions=60000 ids=60000 records=240001 expected=240001 missing=0 duplicates=0 keys_twice_c=0 keys_twice_u=0 keys_twice_d=0 keys_twice_tombstone=0 most_copies=1 start_to_first_record_ms=14333 tps=886.459975
+RESULT kill mode=eos offsets_at_kill=46294 end_offset=240143 transactions=60000 ids=60000 records=240001 expected=240001 missing=0 duplicates=0 keys_twice_c=0 keys_twice_u=0 keys_twice_d=0 keys_twice_tombstone=0 most_copies=1 start_to_first_record_ms=14359 tps=1040.952674
+```
+
+## Step 2: 구간별 시간 (2026-12-25)
+
+**`make stages`** (릴리스 빌드, rustc 1.101.0, PostgreSQL 17, Kafka 4.4.0 한 대; 종료 코드 0)
+
+```text
+RESULT	pg rtt=0 small (50000 single-row transactions): process seconds	2.09
+RESULT	pg rtt=0 small (50000 single-row transactions): seconds of the phase, without its beginning and end / rows / rows per second	1.089 / 50000 / 45930
+RESULT	pg rtt=0 small (50000 single-row transactions): seconds of its beginning and end	0.934
+RESULT	pg rtt=0 small (50000 single-row transactions): transactions / commits	50000 / 51
+RESULT	pg rtt=0 small (50000 single-row transactions): receiver: waits for the source	0.096 (9%)
+RESULT	pg rtt=0 small (50000 single-row transactions): receiver:   of it decoding	0.019 (2%)
+RESULT	pg rtt=0 small (50000 single-row transactions): receiver: waits for room in the mailbox	0.935 (86%)
+RESULT	pg rtt=0 small (50000 single-row transactions): receiver: has stopped reading and waits for the sink actor	0.009 (1%)
+RESULT	pg rtt=0 small (50000 single-row transactions): receiver: accounted for	96%
+RESULT	pg rtt=0 small (50000 single-row transactions): sink actor: waits for the mailbox	0.026 (2%)
+RESULT	pg rtt=0 small (50000 single-row transactions): sink actor: writes	0.563 (52%)
+RESULT	pg rtt=0 small (50000 single-row transactions): sink actor:   of it encoding	0.039 (4%)
+RESULT	pg rtt=0 small (50000 single-row transactions): sink actor: commits	0.485 (45%)
+RESULT	pg rtt=0 small (50000 single-row transactions): sink actor:   of writes and commits, exchanges with the store	0.502 (46%)
+RESULT	pg rtt=0 small (50000 single-row transactions): sink actor:   of commits, the store's commit	0.129 (12%)
+RESULT	pg rtt=0 small (50000 single-row transactions): sink actor: accounted for	99%
+RESULT	pg rtt=0 big (one transaction of 500000 rows): process seconds	8.08
+RESULT	pg rtt=0 big (one transaction of 500000 rows): seconds of the phase, without its beginning and end / rows / rows per second	7.760 / 500000 / 64430
+RESULT	pg rtt=0 big (one transaction of 500000 rows): seconds of its beginning and end	0.259
+RESULT	pg rtt=0 big (one transaction of 500000 rows): transactions / commits	1 / 1
+RESULT	pg rtt=0 big (one transaction of 500000 rows): receiver: waits for the source	1.170 (15%)
+RESULT	pg rtt=0 big (one transaction of 500000 rows): receiver:   of it decoding	0.288 (4%)
+RESULT	pg rtt=0 big (one transaction of 500000 rows): receiver: waits for room in the mailbox	6.279 (81%)
+RESULT	pg rtt=0 big (one transaction of 500000 rows): receiver: has stopped reading and waits for the sink actor	0.024 (0%)
+RESULT	pg rtt=0 big (one transaction of 500000 rows): receiver: accounted for	96%
+RESULT	pg rtt=0 big (one transaction of 500000 rows): sink actor: waits for the mailbox	0.927 (12%)
+RESULT	pg rtt=0 big (one transaction of 500000 rows): sink actor: writes	6.727 (87%)
+RESULT	pg rtt=0 big (one transaction of 500000 rows): sink actor:   of it encoding	0.803 (10%)
+RESULT	pg rtt=0 big (one transaction of 500000 rows): sink actor: commits	0.004 (0%)
+RESULT	pg rtt=0 big (one transaction of 500000 rows): sink actor:   of writes and commits, exchanges with the store	5.124 (66%)
+RESULT	pg rtt=0 big (one transaction of 500000 rows): sink actor:   of commits, the store's commit	0.003 (0%)
+RESULT	pg rtt=0 big (one transaction of 500000 rows): sink actor: accounted for	99%
+RESULT	pg rtt=0 wide (one transaction of 100000 rows of 30 columns): process seconds	4.08
+RESULT	pg rtt=0 wide (one transaction of 100000 rows of 30 columns): seconds of the phase, without its beginning and end / rows / rows per second	3.812 / 100000 / 26231
+RESULT	pg rtt=0 wide (one transaction of 100000 rows of 30 columns): seconds of its beginning and end	0.197
+RESULT	pg rtt=0 wide (one transaction of 100000 rows of 30 columns): transactions / commits	1 / 1
+RESULT	pg rtt=0 wide (one transaction of 100000 rows of 30 columns): receiver: waits for the source	0.885 (23%)
+RESULT	pg rtt=0 wide (one transaction of 100000 rows of 30 columns): receiver:   of it decoding	0.197 (5%)
+RESULT	pg rtt=0 wide (one transaction of 100000 rows of 30 columns): receiver: waits for room in the mailbox	2.832 (74%)
+RESULT	pg rtt=0 wide (one transaction of 100000 rows of 30 columns): receiver: has stopped reading and waits for the sink actor	0.055 (1%)
+RESULT	pg rtt=0 wide (one transaction of 100000 rows of 30 columns): receiver: accounted for	99%
+RESULT	pg rtt=0 wide (one transaction of 100000 rows of 30 columns): sink actor: waits for the mailbox	0.789 (21%)
+RESULT	pg rtt=0 wide (one transaction of 100000 rows of 30 columns): sink actor: writes	2.985 (78%)
+RESULT	pg rtt=0 wide (one transaction of 100000 rows of 30 columns): sink actor:   of it encoding	0.806 (21%)
+RESULT	pg rtt=0 wide (one transaction of 100000 rows of 30 columns): sink actor: commits	0.024 (1%)
+RESULT	pg rtt=0 wide (one transaction of 100000 rows of 30 columns): sink actor:   of writes and commits, exchanges with the store	1.917 (50%)
+RESULT	pg rtt=0 wide (one transaction of 100000 rows of 30 columns): sink actor:   of commits, the store's commit	0.024 (1%)
+RESULT	pg rtt=0 wide (one transaction of 100000 rows of 30 columns): sink actor: accounted for	100%
+RESULT	pg rtt=0 snapshot (a table of 1000000 rows): process seconds	14.22
+RESULT	pg rtt=0 snapshot (a table of 1000000 rows): seconds of the phase, without its beginning and end / rows / rows per second	13.038 / 1000000 / 76696
+RESULT	pg rtt=0 snapshot (a table of 1000000 rows): seconds of its beginning and end	0.099
+RESULT	pg rtt=0 snapshot (a table of 1000000 rows): transactions / commits	0 / 0
+RESULT	pg rtt=0 snapshot (a table of 1000000 rows): reader: waits for the next piece	0.011 (0%)
+RESULT	pg rtt=0 snapshot (a table of 1000000 rows): sink actor: writes	12.744 (98%)
+RESULT	pg rtt=0 snapshot (a table of 1000000 rows): sink actor:   of it encoding	1.642 (13%)
+RESULT	pg rtt=0 snapshot (a table of 1000000 rows): sink actor: commits	0.137 (1%)
+RESULT	pg rtt=0 snapshot (a table of 1000000 rows): sink actor:   of writes and commits, exchanges with the store	9.574 (73%)
+RESULT	pg rtt=0 snapshot (a table of 1000000 rows): sink actor:   of commits, the store's commit	0.095 (1%)
+RESULT	pg rtt=0 snapshot (a table of 1000000 rows): sink actor: accounted for	99%
+RESULT	pg rtt=20 small (50000 single-row transactions): process seconds	8.16
+RESULT	pg rtt=20 small (50000 single-row transactions): seconds of the phase, without its beginning and end / rows / rows per second	6.475 / 50000 / 7721
+RESULT	pg rtt=20 small (50000 single-row transactions): seconds of its beginning and end	0.177
+RESULT	pg rtt=20 small (50000 single-row transactions): transactions / commits	50000 / 51
+RESULT	pg rtt=20 small (50000 single-row transactions): receiver: waits for the source	0.154 (2%)
+RESULT	pg rtt=20 small (50000 single-row transactions): receiver:   of it decoding	0.035 (1%)
+RESULT	pg rtt=20 small (50000 single-row transactions): receiver: waits for room in the mailbox	6.168 (95%)
+RESULT	pg rtt=20 small (50000 single-row transactions): receiver: has stopped reading and waits for the sink actor	0.070 (1%)
+RESULT	pg rtt=20 small (50000 single-row transactions): receiver: accounted for	99%
+RESULT	pg rtt=20 small (50000 single-row transactions): sink actor: waits for the mailbox	0.040 (1%)
+RESULT	pg rtt=20 small (50000 single-row transactions): sink actor: writes	3.444 (53%)
+RESULT	pg rtt=20 small (50000 single-row transactions): sink actor:   of it encoding	0.081 (1%)
+RESULT	pg rtt=20 small (50000 single-row transactions): sink actor: commits	2.966 (46%)
+RESULT	pg rtt=20 small (50000 single-row transactions): sink actor:   of writes and commits, exchanges with the store	4.456 (69%)
+RESULT	pg rtt=20 small (50000 single-row transactions): sink actor:   of commits, the store's commit	1.337 (21%)
+RESULT	pg rtt=20 small (50000 single-row transactions): sink actor: accounted for	100%
+RESULT	pg rtt=20 big (one transaction of 500000 rows): process seconds	36.23
+RESULT	pg rtt=20 big (one transaction of 500000 rows): seconds of the phase, without its beginning and end / rows / rows per second	34.491 / 500000 / 14496
+RESULT	pg rtt=20 big (one transaction of 500000 rows): seconds of its beginning and end	0.197
+RESULT	pg rtt=20 big (one transaction of 500000 rows): transactions / commits	1 / 1
+RESULT	pg rtt=20 big (one transaction of 500000 rows): receiver: waits for the source	0.860 (2%)
+RESULT	pg rtt=20 big (one transaction of 500000 rows): receiver:   of it decoding	0.345 (1%)
+RESULT	pg rtt=20 big (one transaction of 500000 rows): receiver: waits for room in the mailbox	33.173 (96%)
+RESULT	pg rtt=20 big (one transaction of 500000 rows): receiver: has stopped reading and waits for the sink actor	0.162 (0%)
+RESULT	pg rtt=20 big (one transaction of 500000 rows): receiver: accounted for	99%
+RESULT	pg rtt=20 big (one transaction of 500000 rows): sink actor: waits for the mailbox	0.586 (2%)
+RESULT	pg rtt=20 big (one transaction of 500000 rows): sink actor: writes	33.748 (98%)
+RESULT	pg rtt=20 big (one transaction of 500000 rows): sink actor:   of it encoding	0.925 (3%)
+RESULT	pg rtt=20 big (one transaction of 500000 rows): sink actor: commits	0.054 (0%)
+RESULT	pg rtt=20 big (one transaction of 500000 rows): sink actor:   of writes and commits, exchanges with the store	31.942 (93%)
+RESULT	pg rtt=20 big (one transaction of 500000 rows): sink actor:   of commits, the store's commit	0.026 (0%)
+RESULT	pg rtt=20 big (one transaction of 500000 rows): sink actor: accounted for	100%
+RESULT	pg rtt=20 wide (one transaction of 100000 rows of 30 columns): process seconds	11.13
+RESULT	pg rtt=20 wide (one transaction of 100000 rows of 30 columns): seconds of the phase, without its beginning and end / rows / rows per second	9.018 / 100000 / 11088
+RESULT	pg rtt=20 wide (one transaction of 100000 rows of 30 columns): seconds of its beginning and end	0.605
+RESULT	pg rtt=20 wide (one transaction of 100000 rows of 30 columns): transactions / commits	1 / 1
+RESULT	pg rtt=20 wide (one transaction of 100000 rows of 30 columns): receiver: waits for the source	0.550 (6%)
+RESULT	pg rtt=20 wide (one transaction of 100000 rows of 30 columns): receiver:   of it decoding	0.232 (3%)
+RESULT	pg rtt=20 wide (one transaction of 100000 rows of 30 columns): receiver: waits for room in the mailbox	8.253 (92%)
+RESULT	pg rtt=20 wide (one transaction of 100000 rows of 30 columns): receiver: has stopped reading and waits for the sink actor	0.167 (2%)
+RESULT	pg rtt=20 wide (one transaction of 100000 rows of 30 columns): receiver: accounted for	99%
+RESULT	pg rtt=20 wide (one transaction of 100000 rows of 30 columns): sink actor: waits for the mailbox	0.429 (5%)
+RESULT	pg rtt=20 wide (one transaction of 100000 rows of 30 columns): sink actor: writes	8.516 (94%)
+RESULT	pg rtt=20 wide (one transaction of 100000 rows of 30 columns): sink actor:   of it encoding	0.996 (11%)
+RESULT	pg rtt=20 wide (one transaction of 100000 rows of 30 columns): sink actor: commits	0.056 (1%)
+RESULT	pg rtt=20 wide (one transaction of 100000 rows of 30 columns): sink actor:   of writes and commits, exchanges with the store	7.175 (80%)
+RESULT	pg rtt=20 wide (one transaction of 100000 rows of 30 columns): sink actor:   of commits, the store's commit	0.033 (0%)
+RESULT	pg rtt=20 wide (one transaction of 100000 rows of 30 columns): sink actor: accounted for	100%
+RESULT	pg rtt=20 snapshot (a table of 1000000 rows): process seconds	73.99
+RESULT	pg rtt=20 snapshot (a table of 1000000 rows): seconds of the phase, without its beginning and end / rows / rows per second	68.374 / 1000000 / 14625
+RESULT	pg rtt=20 snapshot (a table of 1000000 rows): seconds of its beginning and end	3.131
+RESULT	pg rtt=20 snapshot (a table of 1000000 rows): transactions / commits	0 / 0
+RESULT	pg rtt=20 snapshot (a table of 1000000 rows): reader: waits for the next piece	0.001 (0%)
+RESULT	pg rtt=20 snapshot (a table of 1000000 rows): sink actor: writes	66.240 (97%)
+RESULT	pg rtt=20 snapshot (a table of 1000000 rows): sink actor:   of it encoding	1.700 (2%)
+RESULT	pg rtt=20 snapshot (a table of 1000000 rows): sink actor: commits	2.054 (3%)
+RESULT	pg rtt=20 snapshot (a table of 1000000 rows): sink actor:   of writes and commits, exchanges with the store	63.608 (93%)
+RESULT	pg rtt=20 snapshot (a table of 1000000 rows): sink actor:   of commits, the store's commit	0.745 (1%)
+RESULT	pg rtt=20 snapshot (a table of 1000000 rows): sink actor: accounted for	100%
+RESULT	kafka rtt=0 small (50000 single-row transactions): process seconds	3.53
+RESULT	kafka rtt=0 small (50000 single-row transactions): seconds of the phase, without its beginning and end / rows / rows per second	0.525 / 50000 / 95305
+RESULT	kafka rtt=0 small (50000 single-row transactions): seconds of its beginning and end	0.813
+RESULT	kafka rtt=0 small (50000 single-row transactions): transactions / commits	50000 / 50
+RESULT	kafka rtt=0 small (50000 single-row transactions): receiver: waits for the source	0.074 (14%)
+RESULT	kafka rtt=0 small (50000 single-row transactions): receiver:   of it decoding	0.019 (4%)
+RESULT	kafka rtt=0 small (50000 single-row transactions): receiver: waits for room in the mailbox	0.399 (76%)
+RESULT	kafka rtt=0 small (50000 single-row transactions): receiver: has stopped reading and waits for the sink actor	0.006 (1%)
+RESULT	kafka rtt=0 small (50000 single-row transactions): receiver: accounted for	91%
+RESULT	kafka rtt=0 small (50000 single-row transactions): sink actor: waits for the mailbox	0.043 (8%)
+RESULT	kafka rtt=0 small (50000 single-row transactions): sink actor: writes	0.150 (29%)
+RESULT	kafka rtt=0 small (50000 single-row transactions): sink actor:   of it encoding	0.098 (19%)
+RESULT	kafka rtt=0 small (50000 single-row transactions): sink actor: commits	0.319 (61%)
+RESULT	kafka rtt=0 small (50000 single-row transactions): sink actor:   of writes and commits, exchanges with the store	0.175 (33%)
+RESULT	kafka rtt=0 small (50000 single-row transactions): sink actor:   of commits, the store's commit	0.035 (7%)
+RESULT	kafka rtt=0 small (50000 single-row transactions): sink actor: accounted for	98%
+RESULT	kafka rtt=0 big (one transaction of 500000 rows): process seconds	4.92
+RESULT	kafka rtt=0 big (one transaction of 500000 rows): seconds of the phase, without its beginning and end / rows / rows per second	1.411 / 500000 / 354351
+RESULT	kafka rtt=0 big (one transaction of 500000 rows): seconds of its beginning and end	0.930
+RESULT	kafka rtt=0 big (one transaction of 500000 rows): transactions / commits	1 / 1
+RESULT	kafka rtt=0 big (one transaction of 500000 rows): receiver: waits for the source	0.250 (18%)
+RESULT	kafka rtt=0 big (one transaction of 500000 rows): receiver:   of it decoding	0.105 (7%)
+RESULT	kafka rtt=0 big (one transaction of 500000 rows): receiver: waits for room in the mailbox	1.018 (72%)
+RESULT	kafka rtt=0 big (one transaction of 500000 rows): receiver: has stopped reading and waits for the sink actor	0.006 (0%)
+RESULT	kafka rtt=0 big (one transaction of 500000 rows): receiver: accounted for	90%
+RESULT	kafka rtt=0 big (one transaction of 500000 rows): sink actor: waits for the mailbox	0.214 (15%)
+RESULT	kafka rtt=0 big (one transaction of 500000 rows): sink actor: writes	1.149 (81%)
+RESULT	kafka rtt=0 big (one transaction of 500000 rows): sink actor:   of it encoding	0.853 (60%)
+RESULT	kafka rtt=0 big (one transaction of 500000 rows): sink actor: commits	0.004 (0%)
+RESULT	kafka rtt=0 big (one transaction of 500000 rows): sink actor:   of writes and commits, exchanges with the store	0.139 (10%)
+RESULT	kafka rtt=0 big (one transaction of 500000 rows): sink actor:   of commits, the store's commit	0.001 (0%)
+RESULT	kafka rtt=0 big (one transaction of 500000 rows): sink actor: accounted for	97%
+RESULT	kafka rtt=0 wide (one transaction of 100000 rows of 30 columns): process seconds	3.49
+RESULT	kafka rtt=0 wide (one transaction of 100000 rows of 30 columns): seconds of the phase, without its beginning and end / rows / rows per second	0.836 / 100000 / 119673
+RESULT	kafka rtt=0 wide (one transaction of 100000 rows of 30 columns): seconds of its beginning and end	0.510
+RESULT	kafka rtt=0 wide (one transaction of 100000 rows of 30 columns): transactions / commits	1 / 1
+RESULT	kafka rtt=0 wide (one transaction of 100000 rows of 30 columns): receiver: waits for the source	0.132 (16%)
+RESULT	kafka rtt=0 wide (one transaction of 100000 rows of 30 columns): receiver:   of it decoding	0.103 (12%)
+RESULT	kafka rtt=0 wide (one transaction of 100000 rows of 30 columns): receiver: waits for room in the mailbox	0.665 (80%)
+RESULT	kafka rtt=0 wide (one transaction of 100000 rows of 30 columns): receiver: has stopped reading and waits for the sink actor	0.010 (1%)
+RESULT	kafka rtt=0 wide (one transaction of 100000 rows of 30 columns): receiver: accounted for	97%
+RESULT	kafka rtt=0 wide (one transaction of 100000 rows of 30 columns): sink actor: waits for the mailbox	0.080 (10%)
+RESULT	kafka rtt=0 wide (one transaction of 100000 rows of 30 columns): sink actor: writes	0.744 (89%)
+RESULT	kafka rtt=0 wide (one transaction of 100000 rows of 30 columns): sink actor:   of it encoding	0.619 (74%)
+RESULT	kafka rtt=0 wide (one transaction of 100000 rows of 30 columns): sink actor: commits	0.004 (0%)
+RESULT	kafka rtt=0 wide (one transaction of 100000 rows of 30 columns): sink actor:   of writes and commits, exchanges with the store	0.044 (5%)
+RESULT	kafka rtt=0 wide (one transaction of 100000 rows of 30 columns): sink actor:   of commits, the store's commit	0.001 (0%)
+RESULT	kafka rtt=0 wide (one transaction of 100000 rows of 30 columns): sink actor: accounted for	99%
+RESULT	kafka rtt=0 snapshot (a table of 1000000 rows): process seconds	7.05
+RESULT	kafka rtt=0 snapshot (a table of 1000000 rows): seconds of the phase, without its beginning and end / rows / rows per second	2.416 / 1000000 / 413987
+RESULT	kafka rtt=0 snapshot (a table of 1000000 rows): seconds of its beginning and end	1.473
+RESULT	kafka rtt=0 snapshot (a table of 1000000 rows): transactions / commits	0 / 0
+RESULT	kafka rtt=0 snapshot (a table of 1000000 rows): reader: waits for the next piece	0.001 (0%)
+RESULT	kafka rtt=0 snapshot (a table of 1000000 rows): sink actor: writes	2.162 (90%)
+RESULT	kafka rtt=0 snapshot (a table of 1000000 rows): sink actor:   of it encoding	1.470 (61%)
+RESULT	kafka rtt=0 snapshot (a table of 1000000 rows): sink actor: commits	0.224 (9%)
+RESULT	kafka rtt=0 snapshot (a table of 1000000 rows): sink actor:   of writes and commits, exchanges with the store	0.478 (20%)
+RESULT	kafka rtt=0 snapshot (a table of 1000000 rows): sink actor:   of commits, the store's commit	0.020 (1%)
+RESULT	kafka rtt=0 snapshot (a table of 1000000 rows): sink actor: accounted for	99%
+RESULT	kafka rtt=20 small (50000 single-row transactions): process seconds	9.78
+RESULT	kafka rtt=20 small (50000 single-row transactions): seconds of the phase, without its beginning and end / rows / rows per second	5.888 / 50000 / 8492
+RESULT	kafka rtt=20 small (50000 single-row transactions): seconds of its beginning and end	0.186
+RESULT	kafka rtt=20 small (50000 single-row transactions): transactions / commits	50000 / 50
+RESULT	kafka rtt=20 small (50000 single-row transactions): receiver: waits for the source	0.135 (2%)
+RESULT	kafka rtt=20 small (50000 single-row transactions): receiver:   of it decoding	0.038 (1%)
+RESULT	kafka rtt=20 small (50000 single-row transactions): receiver: waits for room in the mailbox	5.567 (95%)
+RESULT	kafka rtt=20 small (50000 single-row transactions): receiver: has stopped reading and waits for the sink actor	0.111 (2%)
+RESULT	kafka rtt=20 small (50000 single-row transactions): receiver: accounted for	99%
+RESULT	kafka rtt=20 small (50000 single-row transactions): sink actor: waits for the mailbox	0.099 (2%)
+RESULT	kafka rtt=20 small (50000 single-row transactions): sink actor: writes	0.374 (6%)
+RESULT	kafka rtt=20 small (50000 single-row transactions): sink actor:   of it encoding	0.241 (4%)
+RESULT	kafka rtt=20 small (50000 single-row transactions): sink actor: commits	5.393 (92%)
+RESULT	kafka rtt=20 small (50000 single-row transactions): sink actor:   of writes and commits, exchanges with the store	3.602 (61%)
+RESULT	kafka rtt=20 small (50000 single-row transactions): sink actor:   of commits, the store's commit	1.255 (21%)
+RESULT	kafka rtt=20 small (50000 single-row transactions): sink actor: accounted for	100%
+RESULT	kafka rtt=20 big (one transaction of 500000 rows): process seconds	8.83
+RESULT	kafka rtt=20 big (one transaction of 500000 rows): seconds of the phase, without its beginning and end / rows / rows per second	5.064 / 500000 / 98733
+RESULT	kafka rtt=20 big (one transaction of 500000 rows): seconds of its beginning and end	0.095
+RESULT	kafka rtt=20 big (one transaction of 500000 rows): transactions / commits	1 / 1
+RESULT	kafka rtt=20 big (one transaction of 500000 rows): receiver: waits for the source	0.234 (5%)
+RESULT	kafka rtt=20 big (one transaction of 500000 rows): receiver:   of it decoding	0.099 (2%)
+RESULT	kafka rtt=20 big (one transaction of 500000 rows): receiver: waits for room in the mailbox	3.638 (72%)
+RESULT	kafka rtt=20 big (one transaction of 500000 rows): receiver: has stopped reading and waits for the sink actor	1.062 (21%)
+RESULT	kafka rtt=20 big (one transaction of 500000 rows): receiver: accounted for	97%
+RESULT	kafka rtt=20 big (one transaction of 500000 rows): sink actor: waits for the mailbox	0.203 (4%)
+RESULT	kafka rtt=20 big (one transaction of 500000 rows): sink actor: writes	3.762 (74%)
+RESULT	kafka rtt=20 big (one transaction of 500000 rows): sink actor:   of it encoding	0.801 (16%)
+RESULT	kafka rtt=20 big (one transaction of 500000 rows): sink actor: commits	1.060 (21%)
+RESULT	kafka rtt=20 big (one transaction of 500000 rows): sink actor:   of writes and commits, exchanges with the store	3.810 (75%)
+RESULT	kafka rtt=20 big (one transaction of 500000 rows): sink actor:   of commits, the store's commit	0.023 (0%)
+RESULT	kafka rtt=20 big (one transaction of 500000 rows): sink actor: accounted for	99%
+RESULT	kafka rtt=20 wide (one transaction of 100000 rows of 30 columns): process seconds	7.08
+RESULT	kafka rtt=20 wide (one transaction of 100000 rows of 30 columns): seconds of the phase, without its beginning and end / rows / rows per second	3.761 / 100000 / 26590
+RESULT	kafka rtt=20 wide (one transaction of 100000 rows of 30 columns): seconds of its beginning and end	0.094
+RESULT	kafka rtt=20 wide (one transaction of 100000 rows of 30 columns): transactions / commits	1 / 1
+RESULT	kafka rtt=20 wide (one transaction of 100000 rows of 30 columns): receiver: waits for the source	0.118 (3%)
+RESULT	kafka rtt=20 wide (one transaction of 100000 rows of 30 columns): receiver:   of it decoding	0.092 (2%)
+RESULT	kafka rtt=20 wide (one transaction of 100000 rows of 30 columns): receiver: waits for room in the mailbox	2.506 (67%)
+RESULT	kafka rtt=20 wide (one transaction of 100000 rows of 30 columns): receiver: has stopped reading and waits for the sink actor	1.112 (30%)
+RESULT	kafka rtt=20 wide (one transaction of 100000 rows of 30 columns): receiver: accounted for	99%
+RESULT	kafka rtt=20 wide (one transaction of 100000 rows of 30 columns): sink actor: waits for the mailbox	0.071 (2%)
+RESULT	kafka rtt=20 wide (one transaction of 100000 rows of 30 columns): sink actor: writes	2.596 (69%)
+RESULT	kafka rtt=20 wide (one transaction of 100000 rows of 30 columns): sink actor:   of it encoding	0.570 (15%)
+RESULT	kafka rtt=20 wide (one transaction of 100000 rows of 30 columns): sink actor: commits	1.087 (29%)
+RESULT	kafka rtt=20 wide (one transaction of 100000 rows of 30 columns): sink actor:   of writes and commits, exchanges with the store	2.987 (79%)
+RESULT	kafka rtt=20 wide (one transaction of 100000 rows of 30 columns): sink actor:   of commits, the store's commit	0.023 (1%)
+RESULT	kafka rtt=20 wide (one transaction of 100000 rows of 30 columns): sink actor: accounted for	100%
+RESULT	kafka rtt=20 snapshot (a table of 1000000 rows): process seconds	23.26
+RESULT	kafka rtt=20 snapshot (a table of 1000000 rows): seconds of the phase, without its beginning and end / rows / rows per second	14.295 / 1000000 / 69956
+RESULT	kafka rtt=20 snapshot (a table of 1000000 rows): seconds of its beginning and end	4.497
+RESULT	kafka rtt=20 snapshot (a table of 1000000 rows): transactions / commits	0 / 0
+RESULT	kafka rtt=20 snapshot (a table of 1000000 rows): reader: waits for the next piece	0.001 (0%)
+RESULT	kafka rtt=20 snapshot (a table of 1000000 rows): sink actor: writes	3.912 (27%)
+RESULT	kafka rtt=20 snapshot (a table of 1000000 rows): sink actor:   of it encoding	2.506 (18%)
+RESULT	kafka rtt=20 snapshot (a table of 1000000 rows): sink actor: commits	10.466 (73%)
+RESULT	kafka rtt=20 snapshot (a table of 1000000 rows): sink actor:   of writes and commits, exchanges with the store	10.238 (72%)
+RESULT	kafka rtt=20 snapshot (a table of 1000000 rows): sink actor:   of commits, the store's commit	0.729 (5%)
+RESULT	kafka rtt=20 snapshot (a table of 1000000 rows): sink actor: accounted for	101%
+DONE
+```
+
+**측정을 켠 비용, PostgreSQL 경로** (`CDC_STAGE_TIMES=0|1 SMALL_TX=50000 BIG_ROWS=500000 IDLE_SECS=5 sh scripts/bench.sh`, 번갈아 세 번씩)
+
+```text
+RUN stage_times=0 round=1
+RESULT	added round trip ms	0
+RESULT	pause between transactions ms	50
+RESULT	latency ms p50 / p95 / max	3.2 / 6.5 / 9.4
+RESULT	idle 5s server CPU ms (source + sink)	0
+RESULT	idle 5s consumer CPU ms	0
+RESULT	idle 5s source WAL bytes	56
+RESULT	50000 single-row transactions: seconds	1.39
+RESULT	50000 single-row transactions: rows/s	35971
+RESULT	50000 single-row transactions: peak RSS MB	14
+RESULT	one transaction of 500000 rows: seconds	6.84
+RESULT	one transaction of 500000 rows: rows/s	73099
+RESULT	one transaction of 500000 rows: peak RSS MB	13
+RUN stage_times=1 round=1
+RESULT	added round trip ms	0
+RESULT	pause between transactions ms	50
+RESULT	latency ms p50 / p95 / max	3.6 / 6.5 / 10.3
+RESULT	idle 5s server CPU ms (source + sink)	0
+RESULT	idle 5s consumer CPU ms	0
+RESULT	idle 5s source WAL bytes	56
+RESULT	50000 single-row transactions: seconds	0.83
+RESULT	50000 single-row transactions: rows/s	60241
+RESULT	50000 single-row transactions: peak RSS MB	14
+RESULT	one transaction of 500000 rows: seconds	6.72
+RESULT	one transaction of 500000 rows: rows/s	74405
+RESULT	one transaction of 500000 rows: peak RSS MB	13
+RUN stage_times=0 round=2
+RESULT	added round trip ms	0
+RESULT	pause between transactions ms	50
+RESULT	latency ms p50 / p95 / max	3.4 / 5.5 / 12.6
+RESULT	idle 5s server CPU ms (source + sink)	0
+RESULT	idle 5s consumer CPU ms	0
+RESULT	idle 5s source WAL bytes	56
+RESULT	50000 single-row transactions: seconds	0.83
+RESULT	50000 single-row transactions: rows/s	60241
+RESULT	50000 single-row transactions: peak RSS MB	15
+RESULT	one transaction of 500000 rows: seconds	6.50
+RESULT	one transaction of 500000 rows: rows/s	76923
+RESULT	one transaction of 500000 rows: peak RSS MB	13
+RUN stage_times=1 round=2
+RESULT	added round trip ms	0
+RESULT	pause between transactions ms	50
+RESULT	latency ms p50 / p95 / max	3.5 / 6.6 / 10.8
+RESULT	idle 5s server CPU ms (source + sink)	0
+RESULT	idle 5s consumer CPU ms	0
+RESULT	idle 5s source WAL bytes	56
+RESULT	50000 single-row transactions: seconds	0.77
+RESULT	50000 single-row transactions: rows/s	64935
+RESULT	50000 single-row transactions: peak RSS MB	14
+RESULT	one transaction of 500000 rows: seconds	6.00
+RESULT	one transaction of 500000 rows: rows/s	83333
+RESULT	one transaction of 500000 rows: peak RSS MB	13
+RUN stage_times=0 round=3
+RESULT	added round trip ms	0
+RESULT	pause between transactions ms	50
+RESULT	latency ms p50 / p95 / max	3.3 / 6.0 / 45.1
+RESULT	idle 5s server CPU ms (source + sink)	0
+RESULT	idle 5s consumer CPU ms	0
+RESULT	idle 5s source WAL bytes	56
+RESULT	50000 single-row transactions: seconds	0.80
+RESULT	50000 single-row transactions: rows/s	62500
+RESULT	50000 single-row transactions: peak RSS MB	14
+RESULT	one transaction of 500000 rows: seconds	5.56
+RESULT	one transaction of 500000 rows: rows/s	89928
+RESULT	one transaction of 500000 rows: peak RSS MB	13
+RUN stage_times=1 round=3
+RESULT	added round trip ms	0
+RESULT	pause between transactions ms	50
+RESULT	latency ms p50 / p95 / max	3.5 / 7.3 / 11.5
+RESULT	idle 5s server CPU ms (source + sink)	0
+RESULT	idle 5s consumer CPU ms	0
+RESULT	idle 5s source WAL bytes	0
+RESULT	50000 single-row transactions: seconds	0.78
+RESULT	50000 single-row transactions: rows/s	64103
+RESULT	50000 single-row transactions: peak RSS MB	14
+RESULT	one transaction of 500000 rows: seconds	5.94
+RESULT	one transaction of 500000 rows: rows/s	84175
+RESULT	one transaction of 500000 rows: peak RSS MB	13
+```
+
+**측정을 켠 비용, Kafka 경로** (`CDC_STAGE_TIMES=0|1 ONLY_BACKLOGS=1 sh scripts/kafka-bench.sh`, 번갈아 세 번씩)
+
+```text
+RUN stage_times=0 round=1
+RESULT	CDC_BATCH_ROWS	1000
+RESULT	partitions / queue kbytes	1 / 32768
+RESULT	start and one row: seconds	2.34
+RESULT	start and one row: peak RSS MB	16
+RESULT	100000 single-row transactions: seconds	3.05
+RESULT	100000 single-row transactions: rows/s	32786
+RESULT	100000 single-row transactions: rows/s after the start	140845
+RESULT	100000 single-row transactions: peak RSS MB	19
+RESULT	one transaction of 1000000 rows: seconds	5.54
+RESULT	one transaction of 1000000 rows: rows/s	180505
+RESULT	one transaction of 1000000 rows: rows/s after the start	312500
+RESULT	one transaction of 1000000 rows: peak RSS MB	24
+RESULT	events stored	1100001
+RUN stage_times=1 round=1
+RESULT	CDC_BATCH_ROWS	1000
+RESULT	partitions / queue kbytes	1 / 32768
+RESULT	start and one row: seconds	2.33
+RESULT	start and one row: peak RSS MB	16
+RESULT	100000 single-row transactions: seconds	3.46
+RESULT	100000 single-row transactions: rows/s	28901
+RESULT	100000 single-row transactions: rows/s after the start	88495
+RESULT	100000 single-row transactions: peak RSS MB	19
+RESULT	one transaction of 1000000 rows: seconds	5.34
+RESULT	one transaction of 1000000 rows: rows/s	187265
+RESULT	one transaction of 1000000 rows: rows/s after the start	332225
+RESULT	one transaction of 1000000 rows: peak RSS MB	25
+RESULT	events stored	1100001
+RUN stage_times=0 round=2
+RESULT	CDC_BATCH_ROWS	1000
+RESULT	partitions / queue kbytes	1 / 32768
+RESULT	start and one row: seconds	2.21
+RESULT	start and one row: peak RSS MB	16
+RESULT	100000 single-row transactions: seconds	3.10
+RESULT	100000 single-row transactions: rows/s	32258
+RESULT	100000 single-row transactions: rows/s after the start	112359
+RESULT	100000 single-row transactions: peak RSS MB	19
+RESULT	one transaction of 1000000 rows: seconds	5.02
+RESULT	one transaction of 1000000 rows: rows/s	199203
+RESULT	one transaction of 1000000 rows: rows/s after the start	355871
+RESULT	one transaction of 1000000 rows: peak RSS MB	24
+RESULT	events stored	1100001
+RUN stage_times=1 round=2
+RESULT	CDC_BATCH_ROWS	1000
+RESULT	partitions / queue kbytes	1 / 32768
+RESULT	start and one row: seconds	2.20
+RESULT	start and one row: peak RSS MB	16
+RESULT	100000 single-row transactions: seconds	3.53
+RESULT	100000 single-row transactions: rows/s	28328
+RESULT	100000 single-row transactions: rows/s after the start	75187
+RESULT	100000 single-row transactions: peak RSS MB	19
+RESULT	one transaction of 1000000 rows: seconds	5.34
+RESULT	one transaction of 1000000 rows: rows/s	187265
+RESULT	one transaction of 1000000 rows: rows/s after the start	318471
+RESULT	one transaction of 1000000 rows: peak RSS MB	25
+RESULT	events stored	1100001
+RUN stage_times=0 round=3
+RESULT	CDC_BATCH_ROWS	1000
+RESULT	partitions / queue kbytes	1 / 32768
+RESULT	start and one row: seconds	2.20
+RESULT	start and one row: peak RSS MB	16
+RESULT	100000 single-row transactions: seconds	3.05
+RESULT	100000 single-row transactions: rows/s	32786
+RESULT	100000 single-row transactions: rows/s after the start	117647
+RESULT	100000 single-row transactions: peak RSS MB	19
+RESULT	one transaction of 1000000 rows: seconds	5.20
+RESULT	one transaction of 1000000 rows: rows/s	192307
+RESULT	one transaction of 1000000 rows: rows/s after the start	333333
+RESULT	one transaction of 1000000 rows: peak RSS MB	25
+RESULT	events stored	1100001
+RUN stage_times=1 round=3
+RESULT	CDC_BATCH_ROWS	1000
+RESULT	partitions / queue kbytes	1 / 32768
+RESULT	start and one row: seconds	2.33
+RESULT	start and one row: peak RSS MB	16
+RESULT	100000 single-row transactions: seconds	3.60
+RESULT	100000 single-row transactions: rows/s	27777
+RESULT	100000 single-row transactions: rows/s after the start	78740
+RESULT	100000 single-row transactions: peak RSS MB	19
+RESULT	one transaction of 1000000 rows: seconds	5.34
+RESULT	one transaction of 1000000 rows: rows/s	187265
+RESULT	one transaction of 1000000 rows: rows/s after the start	332225
+RESULT	one transaction of 1000000 rows: peak RSS MB	28
+RESULT	events stored	1100001
+```
+
+**같은 것, 단일 행 30만 건** (`CDC_STAGE_TIMES=0|1 ONLY_BACKLOGS=1 SMALL_TX=300000 BIG_ROWS=1000 sh scripts/kafka-bench.sh`; 걸러 낸 줄만 남겼다)
+
+```text
+RUN stage_times=0
+start and one row: seconds	2.32
+300000 single-row transactions: seconds	4.67
+RUN stage_times=1
+start and one row: seconds	2.18
+300000 single-row transactions: seconds	4.74
+RUN stage_times=0
+start and one row: seconds	2.30
+300000 single-row transactions: seconds	4.48
+RUN stage_times=1
+start and one row: seconds	2.26
+300000 single-row transactions: seconds	5.31
+```
+
+**같은 부하를 `cdc --once`로** (`STAGE_TIMES=0|1 SINKS=kafka RTTS=0 LOADS=small SMALL_TX=200000 sh scripts/stages.sh`, 번갈아 세 번씩 가운데 출력을 읽은 두 번; 걸러 낸 줄만 남겼다)
+
+```text
+kafka rtt=0 small (200000 single-row transactions): process seconds, stages not measured	4.54
+kafka rtt=0 small (200000 single-row transactions): process seconds	4.56
+kafka rtt=0 small (200000 single-row transactions): transactions / commits	200000 / 200
+kafka rtt=0 small (200000 single-row transactions): process seconds, stages not measured	4.52
+kafka rtt=0 small (200000 single-row transactions): process seconds	4.52
+kafka rtt=0 small (200000 single-row transactions): transactions / commits	200000 / 200
+```
+
+**한 번에 보내는 행 수** (`CDC_SINK_INSERT_ROWS=N SINKS=pg LOADS=big RTTS="0 20" sh scripts/stages.sh`; 걸러 낸 줄만 남겼다)
+
+```text
+RUN insert_rows=100
+pg rtt=0 big (one transaction of 500000 rows): seconds of the phase, without its beginning and end / rows / rows per second	7.186 / 500000 / 69584
+pg rtt=0 big (one transaction of 500000 rows): sink actor:   of it encoding	0.749 (10%)
+pg rtt=0 big (one transaction of 500000 rows): sink actor:   of writes and commits, exchanges with the store	5.049 (70%)
+pg rtt=20 big (one transaction of 500000 rows): seconds of the phase, without its beginning and end / rows / rows per second	137.438 / 500000 / 3638
+pg rtt=20 big (one transaction of 500000 rows): sink actor:   of it encoding	1.147 (1%)
+pg rtt=20 big (one transaction of 500000 rows): sink actor:   of writes and commits, exchanges with the store	134.888 (98%)
+RUN insert_rows=2000
+pg rtt=0 big (one transaction of 500000 rows): seconds of the phase, without its beginning and end / rows / rows per second	5.084 / 500000 / 98345
+pg rtt=0 big (one transaction of 500000 rows): sink actor:   of it encoding	0.412 (8%)
+pg rtt=0 big (one transaction of 500000 rows): sink actor:   of writes and commits, exchanges with the store	3.524 (69%)
+pg rtt=20 big (one transaction of 500000 rows): seconds of the phase, without its beginning and end / rows / rows per second	12.164 / 500000 / 41103
+pg rtt=20 big (one transaction of 500000 rows): sink actor:   of it encoding	0.693 (6%)
+pg rtt=20 big (one transaction of 500000 rows): sink actor:   of writes and commits, exchanges with the store	10.126 (83%)
+RUN insert_rows=10000
+pg rtt=0 big (one transaction of 500000 rows): seconds of the phase, without its beginning and end / rows / rows per second	5.043 / 500000 / 99144
+pg rtt=0 big (one transaction of 500000 rows): sink actor:   of it encoding	0.357 (7%)
+pg rtt=0 big (one transaction of 500000 rows): sink actor:   of writes and commits, exchanges with the store	3.599 (71%)
+pg rtt=20 big (one transaction of 500000 rows): seconds of the phase, without its beginning and end / rows / rows per second	6.136 / 500000 / 81491
+pg rtt=20 big (one transaction of 500000 rows): sink actor:   of it encoding	0.397 (6%)
+pg rtt=20 big (one transaction of 500000 rows): sink actor:   of writes and commits, exchanges with the store	4.842 (79%)
+```
+
+**CPU 프로파일** (`PROFILE=6 RTTS=0 LOADS="big wide snapshot" BIG_ROWS=1000000 WIDE_ROWS=300000 SNAP_ROWS=2000000 sh scripts/stages.sh`; 종료 코드 0. 표본을 묶은 비율은 `measurement.md`에 있다. 호출 트리의 파일은 저장소에 두지 않았다)
+
+**운영 중 대조의 비용** (`make online-bench`; 종료 코드 0)
+
+```text
+RESULT	storing 10000000 rows seconds	126.2
+RESULT	source table MB / sink events MB	788 / 2995
+boundary xmin=788 xmax=788 running=0 position=0/5FE80318 events_after=27
+state tables=4 source_rows=10000022 events=10000022 rebuilt_rows=10000022 missing=0 extra=0 different=0
+RESULT	verifier state --online seconds	58.3
+RESULT	verifier peak RSS MB	9
+RESULT	seconds a session of the verifier held an xmin / its greatest age in transactions	2.2 / 25
+RESULT	rows written to the source meanwhile	534
+RESULT	work database of the verifier MB	3130
+DONE
+```
+
+**`make check`** (구간 측정의 코드를 넣은 뒤): 종료 코드 0. **`make sim`**:
+
+```text
+simulation: seeds 1..5001 run, 0 failed
+```
+

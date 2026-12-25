@@ -1,4 +1,4 @@
-.PHONY: check sim build up smoke live verify verifier-check ops snapshot snapshot-faults snapshot-bench faults kafka-sink kafka-faults kafka-contract bench kafka-bench round-trips versions kafka-precheck snapshot-precheck ops-precheck down
+.PHONY: check sim build up smoke live verify verifier-check ops snapshot snapshot-faults snapshot-bench faults kafka-sink kafka-faults kafka-contract bench kafka-bench stages online-bench round-trips versions kafka-precheck snapshot-precheck ops-precheck down
 
 BIG_ROWS ?= 1000000
 ROUNDS ?= 12
@@ -120,6 +120,16 @@ kafka-bench:
 	cargo build --release --locked --workspace --bins
 	cargo build --release --locked -p verifier --example kafka_bench
 	sh scripts/kafka-bench.sh
+
+# Where the pipeline's time goes: backlogs stored with the times of the stages summed, both
+# sinks, with and without an added round trip (ports 55581-55588). About 10 minutes; not in CI.
+stages:
+	sh scripts/stages.sh
+
+# What `verifier state --online` costs on a table of ROWS rows (default 10 million): time,
+# the verifier's memory, how long the source's xmin is held (ports 55591, 55592). Not in CI.
+online-bench:
+	sh scripts/online-bench.sh
 
 round-trips:
 	cargo build --release --locked --workspace --bins

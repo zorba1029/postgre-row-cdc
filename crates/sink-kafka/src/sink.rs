@@ -447,6 +447,7 @@ pub struct KafkaSink {
     /// The topic of that record is there: a sink that was set up before there were
     /// snapshots gets it with the first record.
     recording: bool,
+    stages: cdc_core::Stages,
 }
 
 /// What a topic the sink keeps for itself is created with: the newest record of a key is
@@ -550,7 +551,15 @@ impl KafkaSink {
                 .collect(),
             snapshots: recorded.into_iter().map(|r| r.table).collect(),
             recording: false,
+            stages: cdc_core::Stages::default(),
         })
+    }
+
+    /// The times of encoding, of handing records to the client and waiting for the broker
+    /// to have them, and of committing are told to `stages` (`cdc_core::Stage`).
+    pub fn measured(mut self, stages: cdc_core::Stages) -> Self {
+        self.stages = stages;
+        self
     }
 
     /// The record of snapshots as it was when this sink became the only writer, and as
@@ -617,11 +626,13 @@ impl KafkaSink {
         value: &[u8],
         headers: &[(&str, &str)],
     ) -> Result<(), Error> {
-        match self
+        let began = self.stages.begin();
+        let sent = self
             .writer
             .send(topic, partition, key, value, headers)
-            .await
-        {
+            .await;
+        self.stages.end(cdc_core::Stage::Exchange, began);
+        match sent {
             Ok(()) => Ok(()),
             Err(e) => Err(self.failure("handing a record to the client", e).await),
         }
@@ -759,7 +770,9 @@ impl KafkaSink {
             );
         }
         let (topic, partitions) = self.table(&row.relation).await?;
+        let began = self.stages.begin();
         let record = self.encoder.encode(&row, version)?;
+        self.stages.end(cdc_core::Stage::Encode, began);
         // The key of the event, by which a consumer recognises one it has seen (S4), for
         // those that do not read the value.
         let (position, index) = (lsn(row.position), row.index.to_string());
@@ -815,11 +828,16 @@ impl KafkaSink {
         let topic = self.config.checkpoint_topic();
         self.send(&topic, 0, Some(slot().as_bytes()), &record.to_bytes(), &[])
             .await?;
+        let began = self.stages.begin();
         self.writer.delivered().await;
+        self.stages.end(cdc_core::Stage::Exchange, began);
         if with_events {
             self.probe.reached(Point::MidSink);
         }
-        if let Err(error) = self.writer.commit(self.config.commit_limit).await {
+        let began = self.stages.begin();
+        let committed = self.writer.commit(self.config.commit_limit).await;
+        self.stages.end(cdc_core::Stage::Finish, began);
+        if let Err(error) = committed {
             return Err(self.held(error).await);
         }
         self.record = record;

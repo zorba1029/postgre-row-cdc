@@ -147,6 +147,7 @@ pub struct PgConnector {
     snapshot_lock_pause: std::time::Duration,
     /// Rows the sink sends as one INSERT.
     insert_rows: usize,
+    stages: cdc_core::Stages,
 }
 
 impl PgConnector {
@@ -171,7 +172,14 @@ impl PgConnector {
             snapshot_workers: source_postgres::WORKERS,
             snapshot_lock_pause: std::time::Duration::ZERO,
             insert_rows: sink_postgres::INSERT_ROWS,
+            stages: cdc_core::Stages::default(),
         }
+    }
+
+    /// The source and the sink this connector opens tell `stages` the times of their work.
+    pub fn measured(mut self, stages: cdc_core::Stages) -> Self {
+        self.stages = stages;
+        self
     }
 
     pub fn insert_rows(mut self, rows: usize) -> Self {
@@ -211,7 +219,8 @@ impl PgConnector {
         }
         let sink = PgSink::connect(&self.sink_url, self.probe.clone(), &self.claim)
             .await?
-            .insert_rows(self.insert_rows);
+            .insert_rows(self.insert_rows)
+            .measured(self.stages.clone());
         // The sink is opened even if what is opened after it fails.
         self.claim.opened();
         Ok(sink)
@@ -299,7 +308,7 @@ impl Connector for PgConnector {
         let sink = self.open_sink().await?;
         let source =
             PgSource::connect(&self.source_url, start, self.probe.clone(), server_timeout).await?;
-        Ok((source, sink))
+        Ok((source.measured(self.stages.clone()), sink))
     }
 
     async fn open_snapshot(&mut self) -> Result<Opened<PgSnapshot, PgSink>, Error> {

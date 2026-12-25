@@ -29,7 +29,8 @@ broker_wait() {
 }
 
 broker_stop() {
-  docker rm -f "$K" >/dev/null 2>&1 || :
+  # -v: the image declares anonymous volumes, which would stay behind.
+  docker rm -f -v "$K" >/dev/null 2>&1 || :
 }
 
 # broker_evidence DIR TOPIC...: what the broker holds, for a failed run. Its own output, the

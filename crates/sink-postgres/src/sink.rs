@@ -268,6 +268,7 @@ pub struct PgSink {
     snapshots: Vec<TableProgress>,
     /// Rows held in memory before they are sent as one INSERT.
     insert_rows: usize,
+    stages: cdc_core::Stages,
 }
 
 impl PgSink {
@@ -401,6 +402,7 @@ impl PgSink {
             floor,
             versions,
             snapshots,
+            stages: cdc_core::Stages::default(),
             insert_rows: INSERT_ROWS,
         })
     }
@@ -409,6 +411,13 @@ impl PgSink {
     /// the sink grows with it, and every INSERT is answered before more rows are sent.
     pub fn insert_rows(mut self, rows: usize) -> Self {
         self.insert_rows = rows.max(1);
+        self
+    }
+
+    /// The times of encoding, of the exchanges with the server and of COMMIT are told to
+    /// `stages` (`cdc_core::Stage`).
+    pub fn measured(mut self, stages: cdc_core::Stages) -> Self {
+        self.stages = stages;
         self
     }
 
@@ -429,6 +438,7 @@ impl PgSink {
         let new = self.versions.take_unsent();
         let b = std::mem::take(&mut self.buffer);
         let position = checkpoint.map(lsn);
+        let exchange = self.stages.begin();
         let (began, versions, stored, moved) = {
             let schemas = (
                 new.iter().map(|n| n.relation.oid).collect::<Vec<_>>(),
@@ -504,6 +514,7 @@ impl PgSink {
                 },
             )
         };
+        self.stages.end(cdc_core::Stage::Exchange, exchange);
         if begin && began.is_ok() {
             trace!("sink transaction opened");
             self.begun = true;
@@ -563,7 +574,9 @@ impl PgSink {
     }
 
     async fn take(&mut self, row: RowEvent) -> Result<()> {
+        let began = self.stages.begin();
         let json = event::to_json(&row.relation, row.op, &row.old, row.new.as_ref())?;
+        self.stages.end(cdc_core::Stage::Encode, began);
         self.probe.reached(Point::BeforeSink);
         if self
             .sources
@@ -645,7 +658,9 @@ impl PgSink {
         if with_events {
             self.probe.reached(Point::MidSink);
         }
+        let began = self.stages.begin();
         self.db.batch_execute("COMMIT").await?;
+        self.stages.end(cdc_core::Stage::Finish, began);
         self.begun = false;
         self.versions.committed();
         for source in self.sources.drain(..) {
@@ -749,7 +764,9 @@ impl PgSink {
         if with_events {
             self.probe.reached(Point::MidSink);
         }
+        let began = self.stages.begin();
         self.db.batch_execute("COMMIT").await?;
+        self.stages.end(cdc_core::Stage::Finish, began);
         self.begun = false;
         self.versions.committed();
         self.snapshots = after;

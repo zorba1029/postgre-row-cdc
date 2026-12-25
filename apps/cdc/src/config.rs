@@ -55,6 +55,7 @@ pub const KEYS: &[Key] = &[
     key("pipeline.idle_secs", "CDC_IDLE_SECS", "10"),
     key("pipeline.idle_check_secs", "CDC_IDLE_CHECK_SECS", "10"),
     key("pipeline.stats_secs", "CDC_STATS_SECS", "60"),
+    key("pipeline.stage_times", "CDC_STAGE_TIMES", "0"),
     key("snapshot.mode", "CDC_SNAPSHOT", "initial"),
     key("snapshot.chunk_blocks", "CDC_SNAPSHOT_CHUNK_BLOCKS", "512"),
     key("snapshot.workers", "CDC_SNAPSHOT_WORKERS", "4"),

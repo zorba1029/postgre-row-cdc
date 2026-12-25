@@ -11,7 +11,7 @@ mod snapshot;
 pub use claim::{superseded, Claim};
 pub use encode::{Encoded, Encoder};
 pub use error::Error;
-pub use meter::{Measured, Meter, NoMeter, Phase};
+pub use meter::{Measured, Meter, NoMeter, Phase, Stage, Stages};
 pub use names::{
     publication, set_names, slot, valid_name, DEFAULT_PUBLICATION, DEFAULT_SLOT, SLOT_NAME_MAX,
 };

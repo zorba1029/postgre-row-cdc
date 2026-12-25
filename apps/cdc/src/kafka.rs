@@ -93,6 +93,7 @@ pub struct KafkaConnector {
     snapshot_workers: u32,
     snapshot_pause: std::time::Duration,
     snapshot_lock_pause: std::time::Duration,
+    stages: cdc_core::Stages,
 }
 
 impl KafkaConnector {
@@ -117,7 +118,14 @@ impl KafkaConnector {
             snapshot_workers: source_postgres::WORKERS,
             snapshot_pause: std::time::Duration::ZERO,
             snapshot_lock_pause: std::time::Duration::ZERO,
+            stages: cdc_core::Stages::default(),
         })
+    }
+
+    /// The source and the sink this connector opens tell `stages` the times of their work.
+    pub fn measured(mut self, stages: cdc_core::Stages) -> Self {
+        self.stages = stages;
+        self
     }
 
     /// Blocks of a table a snapshot reads as one chunk, and the connections that read.
@@ -155,7 +163,7 @@ impl KafkaConnector {
         .await?;
         // The sink is opened even if what is opened after it fails.
         self.claim.opened();
-        Ok(sink)
+        Ok(sink.measured(self.stages.clone()))
     }
 
     /// `cdc snapshot`: as `PgConnector::request`.
@@ -265,7 +273,7 @@ impl Connector for KafkaConnector {
         let sink = self.open_sink(start).await?;
         let source =
             PgSource::connect(&self.source_url, start, self.probe.clone(), server_timeout).await?;
-        Ok((source, sink))
+        Ok((source.measured(self.stages.clone()), sink))
     }
 
     async fn open_snapshot(&mut self) -> Result<Opened<PgSnapshot, KafkaSink>, Error> {

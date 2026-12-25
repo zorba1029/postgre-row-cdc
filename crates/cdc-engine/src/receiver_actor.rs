@@ -170,6 +170,7 @@ pub(crate) async fn run<S: Source>(
     });
 
     loop {
+        let began = me.env.begin();
         tokio::select! {
             biased;
             _ = me.stop.changed() => {
@@ -192,6 +193,7 @@ pub(crate) async fn run<S: Source>(
                 .into());
             }
             received = me.source.next() => {
+                me.env.end(cdc_core::Stage::Source, began);
                 let Some(received) = received? else {
                     // The engine ends a stream by stopping to read it. A source that ends
                     // it has gone away, however politely: start again from the checkpoint.
@@ -230,10 +232,16 @@ pub(crate) async fn run<S: Source>(
         mut durable,
         ..
     } = me;
+    let env = me.env.clone();
     drop(changes);
+    let began = env.begin();
     while durable.changed().await.is_ok() {}
+    env.end(cdc_core::Stage::Drain, began);
     let last = *durable.borrow();
-    match tokio::time::timeout(SOURCE_CLOSE_TIMEOUT, source.close(last)).await {
+    let began = env.begin();
+    let closed = tokio::time::timeout(SOURCE_CLOSE_TIMEOUT, source.close(last)).await;
+    env.end(cdc_core::Stage::Close, began);
+    match closed {
         Ok(closed) => closed?,
         Err(_) => {
             return Err(Error::transient(format!(
