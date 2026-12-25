@@ -24,8 +24,11 @@ use tokio_postgres::{error::SqlState, Client, Statement};
 use tracing::{debug, info, trace};
 
 /// Rows held in memory before they are sent as one INSERT, unless set otherwise
-/// ([`PgSink::insert_rows`]).
-pub const INSERT_ROWS: usize = 500;
+/// ([`PgSink::insert_rows`]). Each INSERT of a transaction that has more rows is a round
+/// trip, and a statement of more rows costs the server less a row: 2,000 stored a large
+/// transaction 1.3 times as fast as 500 without an added round trip and 2.7 times as fast
+/// with one of 20 ms (notes/measurement.md, v0.9).
+pub const INSERT_ROWS: usize = 2000;
 
 /// Connection-level SQLSTATEs: connection exceptions (class 08), server shutting down or
 /// starting, too many connections.
@@ -614,7 +617,7 @@ impl PgSink {
         self.buffer.relation.push(row.relation);
         if self.buffer.event.len() >= self.insert_rows {
             // Answered before more is sent: what is held stays bounded, and an error is
-            // known after 500 rows at most.
+            // known after that many rows at most.
             self.send(None).await?;
         }
         Ok(())

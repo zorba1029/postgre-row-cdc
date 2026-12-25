@@ -78,7 +78,7 @@ listen = "127.0.0.1:9187"
 | `pipeline.stats_secs` | `CDC_STATS_SECS` | 60 | 로그의 통계 줄 간격(0: 없음) |
 | `pipeline.stage_times` | `CDC_STAGE_TIMES` | 0 | 1이면 구간별 시간을 잰다(아래 4장) |
 | `snapshot.mode`, `snapshot.chunk_blocks`, `snapshot.workers`, `snapshot.start_secs` | `CDC_SNAPSHOT`, `CDC_SNAPSHOT_CHUNK_BLOCKS`, `CDC_SNAPSHOT_WORKERS`, `CDC_SNAPSHOT_START_SECS` | `initial`, 512, 4, 300 | 스냅샷 |
-| `sink.postgres.insert_rows` | `CDC_SINK_INSERT_ROWS` | 500 | PostgreSQL Sink가 한 번에 보내는 행 수 |
+| `sink.postgres.insert_rows` | `CDC_SINK_INSERT_ROWS` | 2000 | PostgreSQL Sink가 한 번에 보내는 행 수. 이보다 큰 트랜잭션은 이만큼마다 왕복 한 번이 든다. Sink까지의 왕복이 길면(수십 ms) 5000 이상으로 올린다: 20 ms에서 50만 행 트랜잭션이 2,000일 때 초당 약 3.8만 행, 5,000일 때 약 5.7만 행이었다. 메모리에 그만큼의 행을 둔다(행이 수십 kB이면 낮춘다) |
 | `sink.kafka.*` | `CDC_KAFKA_PARTITIONS` 등 | `cdc config` 참조 | Kafka Sink |
 | `sink.kafka.client` | `CDC_KAFKA_CLIENT=이름=값,…` | 없음 | Kafka 클라이언트 설정 |
 | `admin.listen` | `CDC_ADMIN_LISTEN` | 없음(듣지 않음) | `/metrics`, `/status`, `/health`의 주소 |

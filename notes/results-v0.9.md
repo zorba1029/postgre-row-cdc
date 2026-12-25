@@ -646,3 +646,176 @@ DONE
 simulation: seeds 1..5001 run, 0 failed
 ```
 
+
+## Step 3: 한 번에 보내는 행 수 (2026-12-25)
+
+**값마다 네 부하** (`CDC_SINK_INSERT_ROWS=N SINKS=pg sh scripts/stages.sh`; 처리량의 줄만 남겼다. 종료 코드 0)
+
+```text
+RUN insert_rows=500
+RESULT	pg rtt=0 small (50000 single-row transactions): seconds of the phase, without its beginning and end / rows / rows per second	0.819 / 50000 / 61023
+RESULT	pg rtt=0 big (one transaction of 500000 rows): seconds of the phase, without its beginning and end / rows / rows per second	7.590 / 500000 / 65879
+RESULT	pg rtt=0 wide (one transaction of 100000 rows of 30 columns): seconds of the phase, without its beginning and end / rows / rows per second	3.015 / 100000 / 33166
+RESULT	pg rtt=0 snapshot (a table of 1000000 rows): seconds of the phase, without its beginning and end / rows / rows per second	12.672 / 1000000 / 78913
+RESULT	pg rtt=20 small (50000 single-row transactions): seconds of the phase, without its beginning and end / rows / rows per second	6.675 / 50000 / 7490
+RESULT	pg rtt=20 big (one transaction of 500000 rows): seconds of the phase, without its beginning and end / rows / rows per second	36.800 / 500000 / 13587
+RESULT	pg rtt=20 wide (one transaction of 100000 rows of 30 columns): seconds of the phase, without its beginning and end / rows / rows per second	8.958 / 100000 / 11163
+RESULT	pg rtt=20 snapshot (a table of 1000000 rows): seconds of the phase, without its beginning and end / rows / rows per second	71.002 / 1000000 / 14084
+RUN insert_rows=1000
+RESULT	pg rtt=0 small (50000 single-row transactions): seconds of the phase, without its beginning and end / rows / rows per second	0.779 / 50000 / 64145
+RESULT	pg rtt=0 big (one transaction of 500000 rows): seconds of the phase, without its beginning and end / rows / rows per second	7.079 / 500000 / 70628
+RESULT	pg rtt=0 wide (one transaction of 100000 rows of 30 columns): seconds of the phase, without its beginning and end / rows / rows per second	3.194 / 100000 / 31306
+RESULT	pg rtt=0 snapshot (a table of 1000000 rows): seconds of the phase, without its beginning and end / rows / rows per second	11.576 / 1000000 / 86382
+RESULT	pg rtt=20 small (50000 single-row transactions): seconds of the phase, without its beginning and end / rows / rows per second	5.413 / 50000 / 9237
+RESULT	pg rtt=20 big (one transaction of 500000 rows): seconds of the phase, without its beginning and end / rows / rows per second	20.190 / 500000 / 24765
+RESULT	pg rtt=20 wide (one transaction of 100000 rows of 30 columns): seconds of the phase, without its beginning and end / rows / rows per second	6.055 / 100000 / 16514
+RESULT	pg rtt=20 snapshot (a table of 1000000 rows): seconds of the phase, without its beginning and end / rows / rows per second	40.279 / 1000000 / 24826
+RUN insert_rows=2000
+RESULT	pg rtt=0 small (50000 single-row transactions): seconds of the phase, without its beginning and end / rows / rows per second	0.916 / 50000 / 54594
+RESULT	pg rtt=0 big (one transaction of 500000 rows): seconds of the phase, without its beginning and end / rows / rows per second	6.140 / 500000 / 81431
+RESULT	pg rtt=0 wide (one transaction of 100000 rows of 30 columns): seconds of the phase, without its beginning and end / rows / rows per second	2.571 / 100000 / 38890
+RESULT	pg rtt=0 snapshot (a table of 1000000 rows): seconds of the phase, without its beginning and end / rows / rows per second	10.897 / 1000000 / 91764
+RESULT	pg rtt=20 small (50000 single-row transactions): seconds of the phase, without its beginning and end / rows / rows per second	4.224 / 50000 / 11836
+RESULT	pg rtt=20 big (one transaction of 500000 rows): seconds of the phase, without its beginning and end / rows / rows per second	13.085 / 500000 / 38210
+RESULT	pg rtt=20 wide (one transaction of 100000 rows of 30 columns): seconds of the phase, without its beginning and end / rows / rows per second	4.083 / 100000 / 24492
+RESULT	pg rtt=20 snapshot (a table of 1000000 rows): seconds of the phase, without its beginning and end / rows / rows per second	26.653 / 1000000 / 37519
+RUN insert_rows=5000
+RESULT	pg rtt=0 small (50000 single-row transactions): seconds of the phase, without its beginning and end / rows / rows per second	0.884 / 50000 / 56592
+RESULT	pg rtt=0 big (one transaction of 500000 rows): seconds of the phase, without its beginning and end / rows / rows per second	5.821 / 500000 / 85889
+RESULT	pg rtt=0 wide (one transaction of 100000 rows of 30 columns): seconds of the phase, without its beginning and end / rows / rows per second	2.882 / 100000 / 34700
+RESULT	pg rtt=0 snapshot (a table of 1000000 rows): seconds of the phase, without its beginning and end / rows / rows per second	10.629 / 1000000 / 94085
+RESULT	pg rtt=20 small (50000 single-row transactions): seconds of the phase, without its beginning and end / rows / rows per second	4.219 / 50000 / 11851
+RESULT	pg rtt=20 big (one transaction of 500000 rows): seconds of the phase, without its beginning and end / rows / rows per second	8.788 / 500000 / 56895
+RESULT	pg rtt=20 wide (one transaction of 100000 rows of 30 columns): seconds of the phase, without its beginning and end / rows / rows per second	3.060 / 100000 / 32676
+RESULT	pg rtt=20 snapshot (a table of 1000000 rows): seconds of the phase, without its beginning and end / rows / rows per second	17.378 / 1000000 / 57544
+RUN insert_rows=500
+RESULT	pg rtt=0 small (50000 single-row transactions): seconds of the phase, without its beginning and end / rows / rows per second	1.038 / 50000 / 48158
+RESULT	pg rtt=0 big (one transaction of 500000 rows): seconds of the phase, without its beginning and end / rows / rows per second	8.107 / 500000 / 61674
+RESULT	pg rtt=0 wide (one transaction of 100000 rows of 30 columns): seconds of the phase, without its beginning and end / rows / rows per second	3.565 / 100000 / 28052
+RESULT	pg rtt=0 snapshot (a table of 1000000 rows): seconds of the phase, without its beginning and end / rows / rows per second	13.786 / 1000000 / 72536
+RESULT	pg rtt=20 small (50000 single-row transactions): seconds of the phase, without its beginning and end / rows / rows per second	6.960 / 50000 / 7183
+RESULT	pg rtt=20 big (one transaction of 500000 rows): seconds of the phase, without its beginning and end / rows / rows per second	36.080 / 500000 / 13858
+RESULT	pg rtt=20 wide (one transaction of 100000 rows of 30 columns): seconds of the phase, without its beginning and end / rows / rows per second	9.766 / 100000 / 10239
+RESULT	pg rtt=20 snapshot (a table of 1000000 rows): seconds of the phase, without its beginning and end / rows / rows per second	73.774 / 1000000 / 13554
+RUN insert_rows=2000
+RESULT	pg rtt=0 small (50000 single-row transactions): seconds of the phase, without its beginning and end / rows / rows per second	0.853 / 50000 / 58589
+RESULT	pg rtt=0 big (one transaction of 500000 rows): seconds of the phase, without its beginning and end / rows / rows per second	6.278 / 500000 / 79644
+RESULT	pg rtt=0 wide (one transaction of 100000 rows of 30 columns): seconds of the phase, without its beginning and end / rows / rows per second	2.987 / 100000 / 33473
+RESULT	pg rtt=0 snapshot (a table of 1000000 rows): seconds of the phase, without its beginning and end / rows / rows per second	11.028 / 1000000 / 90677
+RESULT	pg rtt=20 small (50000 single-row transactions): seconds of the phase, without its beginning and end / rows / rows per second	4.278 / 50000 / 11688
+RESULT	pg rtt=20 big (one transaction of 500000 rows): seconds of the phase, without its beginning and end / rows / rows per second	13.532 / 500000 / 36950
+RESULT	pg rtt=20 wide (one transaction of 100000 rows of 30 columns): seconds of the phase, without its beginning and end / rows / rows per second	4.245 / 100000 / 23557
+RESULT	pg rtt=20 snapshot (a table of 1000000 rows): seconds of the phase, without its beginning and end / rows / rows per second	26.411 / 1000000 / 37863
+```
+
+**기본값을 2,000으로 바꾼 뒤의 검사** (차례로 실행. 모두 종료 코드 0)
+
+```text
+START check 23:51:02
+END check rc=0 23:52:28
+START sim 23:52:28
+END sim rc=0 23:52:51
+START bench 23:52:51
+END bench rc=0 23:54:17
+START bench20 23:54:17
+END bench20 rc=0 23:55:56
+START frozen 23:55:56
+END frozen rc=0 23:57:00
+START verify 23:57:00
+END verify rc=0 00:07:21
+START faults 00:07:21
+END faults rc=0 00:16:03
+START snapshot 00:16:03
+END snapshot rc=0 00:20:33
+START ops 00:20:33
+END ops rc=0 00:29:52
+START verifier-check 00:29:52
+END verifier-check rc=0 00:30:38
+```
+
+**`make sim SEEDS=20000`**
+
+```text
+simulation: seeds 1..20001 run, 0 failed
+```
+
+**`make bench SMALL_TX=50000 BIG_ROWS=500000`**
+
+```text
+RESULT	added round trip ms	0
+RESULT	pause between transactions ms	50
+RESULT	latency ms p50 / p95 / max	3.6 / 7.8 / 21.2
+RESULT	idle 30s server CPU ms (source + sink)	0
+RESULT	idle 30s consumer CPU ms	0
+RESULT	idle 30s source WAL bytes	19120
+RESULT	50000 single-row transactions: seconds	0.80
+RESULT	50000 single-row transactions: rows/s	62500
+RESULT	50000 single-row transactions: peak RSS MB	17
+RESULT	one transaction of 500000 rows: seconds	5.69
+RESULT	one transaction of 500000 rows: rows/s	87873
+RESULT	one transaction of 500000 rows: peak RSS MB	17
+```
+
+**`make bench SMALL_TX=50000 BIG_ROWS=500000 RTT_MS=20`**
+
+```text
+RESULT	added round trip ms	20
+RESULT	pause between transactions ms	50
+RESULT	latency ms p50 / p95 / max	49.4 / 80.3 / 377.8
+RESULT	idle 30s server CPU ms (source + sink)	20
+RESULT	idle 30s consumer CPU ms	10
+RESULT	idle 30s source WAL bytes	19120
+RESULT	50000 single-row transactions: seconds	5.28
+RESULT	50000 single-row transactions: rows/s	9470
+RESULT	50000 single-row transactions: peak RSS MB	16
+RESULT	one transaction of 500000 rows: seconds	13.89
+RESULT	one transaction of 500000 rows: rows/s	35997
+RESULT	one transaction of 500000 rows: peak RSS MB	17
+```
+
+**`make snapshot-bench ROWS=2000000 ONLY=frozen`**
+
+```text
+RESULT	rows	2000000
+RESULT	4 readers, the sink paused for 20 s: seconds	44.871
+RESULT	4 readers, the sink paused for 20 s: rows/s	44572
+RESULT	4 readers, the sink paused for 20 s: peak RSS MB	70
+PASS  frozen: 2000000 rows with the sink paused for 20 s: peak RSS 70 MB, below 300 MB; no restart
+```
+
+**`make verify BIG_ROWS=100000 ROUNDS=6 QUIET_SECS=120`** (PASS 26줄, FAIL 0줄; 끝의 줄)
+
+```text
+ALL PASS: 4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi ddl load i7
+```
+
+**`make faults`** (PASS 10줄, FAIL 0줄; 끝의 줄)
+
+```text
+ALL PASS: crash servers down net
+```
+
+**`make snapshot`** (PASS 41줄, FAIL 0줄; 끝의 줄)
+
+```text
+ALL PASS: rows never ddl wait load i7 crash again
+```
+
+**`make ops`** (PASS 39줄, FAIL 0줄; 끝의 줄)
+
+```text
+ALL PASS: config names metrics status idle kafka online tls ktls
+```
+
+**`make verifier-check`** (PASS 62줄, FAIL 0줄; 끝의 줄)
+
+```text
+ALL PASS
+```
+
+## CI
+
+| 커밋 | 실행 | 결과 |
+|---|---|---|
+| `21c5670` (Step 2) | 51799468691 | 여덟 작업 통과 |
+| `21c5670` (Step 2) | 51799447855 | `ops` 실패(`failed to bind host port 127.0.0.1:55534/tcp: address already in use`), 나머지 일곱 통과 |

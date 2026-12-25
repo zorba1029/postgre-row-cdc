@@ -45,7 +45,7 @@ pub const KEYS: &[Key] = &[
     ),
     key("sink.kafka.queue_kbytes", "CDC_KAFKA_QUEUE_KBYTES", "32768"),
     key("sink.kafka.int8_as_text", "CDC_KAFKA_INT8_AS_TEXT", "0"),
-    key("sink.postgres.insert_rows", "CDC_SINK_INSERT_ROWS", "500"),
+    key("sink.postgres.insert_rows", "CDC_SINK_INSERT_ROWS", "2000"),
     key("pipeline.batch_rows", "CDC_BATCH_ROWS", "1000"),
     key("pipeline.batch_age_ms", "CDC_BATCH_AGE_MS", "50"),
     key("pipeline.sink_call_secs", "CDC_SINK_CALL_SECS", "30"),
