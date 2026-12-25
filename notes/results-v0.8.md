@@ -1838,3 +1838,4 @@ ALL PASS: config names metrics status idle kafka online tls ktls
 
 | 커밋 | 내용 | 실행 | 결과 |
 |---|---|---|---|
+| `71d4d8b` | Phase 8 전체 | 51758626964(pull_request), 51758586835(push) | 두 실행 모두 여덟 작업 통과(`check`, `sim`, `verify`, `faults`, `snapshot`, `ops`, `kafka-sink`, `kafka-faults`). `ops`가 CI에서 처음 돌았다 |
