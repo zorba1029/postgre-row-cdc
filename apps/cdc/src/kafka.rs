@@ -201,10 +201,8 @@ impl Connector for KafkaConnector {
     type Snapshot = PgSnapshot;
 
     async fn inspect(&mut self) -> Result<StartState, Error> {
-        if self.source.as_ref().is_none_or(Client::is_closed) {
-            self.source = Some(source_postgres::connect(&self.source_url).await?);
-            debug!("control connection to the source opened");
-        }
+        // The sink before the source: a pipeline that was superseded must end, also while
+        // it cannot reach its source (notes/failover-report.md 6.3).
         // The sink first: what it recorded is then never newer than the WAL end read after it.
         // Two reads, not one: the opening compares the position again, and takes the
         // record of snapshots as it is when nobody else can write.
@@ -219,21 +217,31 @@ impl Connector for KafkaConnector {
             Ok(found) => found,
             Err(e) => {
                 if e.is_transient() {
+                    // Says what the source keeps meanwhile, if the source can be asked.
+                    if self.source.as_ref().is_none_or(Client::is_closed) {
+                        self.source = source_postgres::connect(&self.source_url).await.ok();
+                    }
                     report_kept(self.source.as_ref()).await;
                 }
                 return Err(e);
             }
         };
+        // A commit of a superseded sink fails by itself. This is for the pipeline that is
+        // starting again for another reason, before it opens a producer and by that turns
+        // the newer pipeline's down.
+        if let Some(record) = &found {
+            self.claim.check(&record.owner)?;
+        }
+        if self.source.as_ref().is_none_or(Client::is_closed) {
+            self.source = Some(source_postgres::connect(&self.source_url).await?);
+            debug!("control connection to the source opened");
+        }
         let source = self.source.as_ref().expect("set above");
         let (id, timeline) = source_postgres::identity(source).await?;
         self.publication = Some(publication(source).await?);
         let sink = match &found {
             None => SinkState::Uninitialised,
             Some(record) => {
-                // A commit of a superseded sink fails by itself. This is for the pipeline
-                // that is starting again for another reason, before it opens a producer
-                // and by that turns the newer pipeline's down.
-                self.claim.check(&record.owner)?;
                 self.seen = record.owner.clone();
                 self.checkpoint = record.lsn;
                 let snapshots = recorded.into_iter().map(|r| r.table).collect();

@@ -33,9 +33,18 @@ pub fn may_ask(state: &StartState) -> anyhow::Result<()> {
     // A first start decides for itself what it reads; a request that is there before it
     // would make it read these tables only.
     ensure!(
-        *checkpoint != 0 && state.slot.is_some(),
+        *checkpoint != 0,
         "no pipeline has started on this sink yet: its first start takes the snapshot \
          (CDC_SNAPSHOT), and tables can be asked for again afterwards"
+    );
+    // A sink that was in use: what is missing is the slot, and a snapshot does not bring
+    // back the changes between the sink's position and a slot that is created now.
+    ensure!(
+        state.slot.is_some(),
+        "replication slot {} does not exist, and the sink has a position: the pipeline \
+         cannot go on from it, with or without a snapshot. A source that lost its slot \
+         needs a new sink",
+        cdc_core::slot()
     );
     Ok(())
 }
@@ -234,22 +243,34 @@ impl Connector for PgConnector {
     type Snapshot = PgSnapshot;
 
     async fn inspect(&mut self) -> Result<StartState, Error> {
-        if self.source.as_ref().is_none_or(Client::is_closed) {
-            self.source = Some(source_postgres::connect(&self.source_url).await?);
-            debug!("control connection to the source opened");
-        }
+        // The sink before the source: a pipeline that was superseded must end, also while
+        // it cannot reach its source (notes/failover-report.md 6.3).
         if self.sink.as_ref().is_none_or(Client::is_closed) {
             match sink_postgres::connect(&self.sink_url).await {
                 Ok(sink) => self.sink = Some(sink),
                 Err(e) => {
+                    // Says what the source keeps meanwhile, if the source can be asked.
+                    if self.source.as_ref().is_none_or(Client::is_closed) {
+                        self.source = source_postgres::connect(&self.source_url).await.ok();
+                    }
                     report_kept(self.source.as_ref()).await;
                     return Err(e);
                 }
             }
             debug!("control connection to the sink opened");
         }
-        let source = self.source.as_ref().expect("set above");
         let sink = self.sink.as_ref().expect("set above");
+        // A commit of a superseded sink fails by itself. This is for the pipeline that was
+        // superseded while it had nothing to commit and is starting again for another reason.
+        // `PgSink::connect` compares once more, in the statement that opens the sink.
+        if let Some(now) = sink_postgres::owner(sink).await? {
+            self.claim.check(&now)?;
+        }
+        if self.source.as_ref().is_none_or(Client::is_closed) {
+            self.source = Some(source_postgres::connect(&self.source_url).await?);
+            debug!("control connection to the source opened");
+        }
+        let source = self.source.as_ref().expect("set above");
         let (id, timeline) = source_postgres::identity(source).await?;
         // The URLs can name one database in two ways; what the two servers say cannot.
         if source_postgres::identity(sink).await?.0 == id {
@@ -258,12 +279,6 @@ impl Connector for PgConnector {
             )));
         }
         self.publication = Some(publication(source).await?);
-        // A commit of a superseded sink fails by itself. This is for the pipeline that was
-        // superseded while it had nothing to commit and is starting again for another reason.
-        // `PgSink::connect` compares once more, in the statement that opens the sink.
-        if let Some(now) = sink_postgres::owner(sink).await? {
-            self.claim.check(&now)?;
-        }
         // The sink first: what it recorded is then never newer than the WAL end read after it.
         let sink = sink_postgres::state(sink).await?;
         Ok(StartState {
@@ -300,5 +315,41 @@ impl Connector for PgConnector {
             sink,
             tables,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cdc_core::{SlotState, SourceId};
+
+    fn state(checkpoint: Lsn, slot: bool) -> StartState {
+        let source = SourceId::new("7", "lab");
+        StartState {
+            source: source.clone(),
+            timeline: 1,
+            slot: slot.then_some(SlotState {
+                confirmed: Some(checkpoint),
+                lost: false,
+                active_pid: None,
+            }),
+            wal_end: checkpoint,
+            sink: SinkState::Initialised {
+                source,
+                timeline: 1,
+                checkpoint,
+                snapshots: vec![],
+            },
+        }
+    }
+
+    #[test]
+    fn a_request_is_refused_for_what_is_missing() {
+        assert!(may_ask(&state(100, true)).is_ok());
+        let never = may_ask(&state(0, false)).unwrap_err().to_string();
+        assert!(never.contains("no pipeline has started on this sink yet"));
+        // The sink was in use and the slot is gone: not "never started".
+        let gone = may_ask(&state(100, false)).unwrap_err().to_string();
+        assert!(gone.contains("does not exist") && !gone.contains("no pipeline has started"));
     }
 }
