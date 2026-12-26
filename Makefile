@@ -18,6 +18,7 @@ check:
 	cargo clippy --locked --workspace --all-targets -- -D warnings
 	cargo test --locked --workspace
 	sh scripts/check-deps.sh
+	sh scripts/check-experiments.sh
 
 # Deterministic simulation: the real pipeline against the in-memory source and sink, with
 # faults, crashes and stops drawn from each seed. Needs no database. `make check` runs 200

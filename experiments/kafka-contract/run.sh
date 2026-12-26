@@ -293,7 +293,8 @@ i6() {
   max=0
   ready=
   paused=
-  # The broker stops answering as soon as the pipeline has started to send. The client takes
+  # The broker stops answering as soon as the pipeline has started to send (not when the
+  # sink is opened: the engine asks the sink for its state once more after that). The client takes
   # several hundred thousand events a second, so the transaction must be large for most of
   # it to be written while the broker is away.
   while kill -0 "$pid" 2>/dev/null; do
@@ -301,7 +302,7 @@ i6() {
     [ -n "$rss" ] && [ "$rss" -gt "$max" ] && max=$rss
     now=$(date +%s)
     if [ -z "$ready" ]; then
-      if grep -q "sink opened" "$logs/i6.log"; then ready=$now; fi
+      if grep -q "the first event is being written" "$logs/i6.log"; then ready=$now; fi
     fi
     if [ -n "$ready" ] && [ -z "$paused" ]; then
       docker pause "$C" >/dev/null

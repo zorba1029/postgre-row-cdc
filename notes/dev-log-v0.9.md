@@ -550,3 +550,34 @@ Step 4에서 `minisr`을 여러 번 돌렸을 때 나타나지 않은 것은, �
 - `8f0ed28`을 만들 때 `inspect`를 부르는 곳을 다 보지 않았다: 시작만 생각했고, 파이프라인이 도는 중에 부르는 `cdc snapshot`과 `cdc status`를 빠뜨렸다. 그 경우가 깨질 것은 수정을 설계할 때 따져 본 내용(도는 파이프라인의 열린 트랜잭션)에서 바로 나오는 결론이었다.
 - 그 커밋의 확인으로 `make kafka-cluster`만 돌렸다. `sink-kafka`의 읽기를 고쳤으므로 `make kafka-faults`와 `make kafka-sink`도 돌렸어야 한다. CI가 한 번 통과한 것(`3ba399f`)을 충분한 확인으로 받아들였다.
 
+## 병합 뒤: 워크스페이스 밖의 실험이 빌드되지 않았다 (2026-12-27)
+
+사용자가 편집기에서 `experiments/kafka-contract/src/sink.rs`의 `use cdc_core::{…, SLOT}`가 참조되지 않는 것을 봤다. 브랜치 `fix-experiments-build`.
+
+### 찾은 것
+
+- **빌드**: Phase 8이 `cdc_core::SLOT`을 없애고 `DEFAULT_SLOT`과 `slot()`을 두었다(커밋 `71d4d8b`). `experiments/kafka-contract`는 `cdc-core`를 경로로 쓰는 별도 워크스페이스여서 `make check`와 CI가 빌드하지 않고, 그때부터 컴파일되지 않았다. clippy는 한 건을 더 냈다(`row as u64`: 이벤트의 순번이 Phase 7에서 `u64`가 됐다).
+- **실행**: 빌드를 고친 뒤 `make kafka-contract`를 돌리니 `i6`이 실패했다(`write never had to wait; the limit was not reached`, 세 번 가운데 세 번). 이전 커밋에서 같은 부분을 돌려 찾았다: `b404170`(Phase 7 Step 2)에서는 통과, Phase 7의 끝(`def42b9`)에서는 `reading the start state again took longer than 10 s`로 실패. 엔진이 Sink를 연 뒤 시작 상태를 한 번 더 읽게 된 것(Phase 7 Step 6)이 원인이다: 스크립트는 `sink opened` 줄을 보고 브로커를 멈추는데, 이제 그 시점은 쓰기 전이다. 쓰는 동안 브로커가 없는 상황이 만들어지지 않았다.
+- 다른 두 실험(`debezium-compare`, `kafka-precheck`)은 빌드된다. 둘은 파이프라인의 크레이트를 쓰지 않는다.
+
+### 고친 것
+
+- `experiments/kafka-contract/src/sink.rs`: `DEFAULT_SLOT`을 쓴다. 첫 이벤트를 쓸 때 `the first event is being written`을 남긴다.
+- `experiments/kafka-contract/run.sh`: `i6`이 그 줄을 보고 브로커를 멈춘다.
+- `scripts/check-experiments.sh`(`make check`의 마지막 단계): `experiments/*/Cargo.toml`마다 clippy를 경고를 오류로 하여 돌린다. 대상 디렉터리는 하나(`target/experiments`)를 같이 쓴다.
+
+### 확인한 것
+
+- `make check`. `make kafka-contract` 전체: PASS 24줄(`results-v0.9.md`). `ONLY=i6` 두 번 통과(쓰기가 기다린 횟수 4,079와 4,174).
+
+### 실행하지 않은 것
+
+- 실험의 서식(`cargo fmt --check`)은 세 실험 모두 맞지 않는다. 검사에 넣지 않았고 고치지 않았다.
+- `make kafka-precheck`과 Debezium 비교는 다시 돌리지 않았다(빌드만 확인).
+- `kafka-contract-report.md`의 수치는 Phase 4의 것 그대로다. 이번 실행의 수치로 바꾸지 않았다.
+
+### 실수
+
+- Phase 7과 Phase 8에서 `cdc-core`와 엔진을 바꾸면서, 그것을 경로로 쓰는 실험을 다시 빌드하거나 돌리지 않았다. `kafka-contract`의 파일은 두 Phase에서 모두 손댔으므로(이벤트 모델에 맞추는 수정) 알고 있던 의존이다.
+- 사용자에게 "오류는 이 한 건뿐"이라고 답했을 때의 근거는 `cargo check`였다. clippy와 실행은 그 뒤에 했고 두 건이 더 나왔다.
+
