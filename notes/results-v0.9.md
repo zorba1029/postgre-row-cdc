@@ -1052,6 +1052,314 @@ make kafka-faults BIG_ROWS=100000   PASS 17줄, FAIL 0줄   ALL PASS: crash serv
 make verifier-check   PASS 62줄, FAIL 0줄   ALL PASS (47초)
 ```
 
+## Step 6: 6시간 실행 (통과)
+
+`BIN=target/soak-bin HOURS=6 sh scripts/soak.sh`(`caffeinate -i` 안에서. 바이너리는 커밋 `87ca2a7`의 디버그 빌드). 2026-12-26 06:26:58–12:32:38. 기록 `target/soak/results` 전체:
+
+```text
+2026-12-26 06:26:58 START hours=6 epoch=6 hard=2 gap=60 load_tx=4000 passed=0 seconds=0
+2026-12-26 06:44:49 RESOURCE cycle=1 epoch=1 kind=hard a_rss_mb=21 a_fds=17 a_age_s=967 b_rss_mb=26 b_fds=39 b_age_s=962 slot_a_mb=0 slot_b_mb=0 source_mb=279 sink_mb=462 brokers_mb=504 events_a=236511 topics=31 a_restarts=11 b_restarts=5 a_rows=218881 b_rows=217711
+2026-12-26 06:47:49 CYCLE cycle=1 epoch=1 kind=hard seconds=1251 runs=2 online=4 unmade=0 events=a state_a=191084/236511 state_b=191084/236511 kafka_records=432100 duplicated=0 position_back=0 journal_committed=25219 journal_unknown=0 PASS
+2026-12-26 07:04:50 RESOURCE cycle=2 epoch=1 kind=hard a_rss_mb=18 a_fds=17 a_age_s=958 b_rss_mb=20 b_fds=38 b_age_s=953 slot_a_mb=0 slot_b_mb=0 source_mb=369 sink_mb=1428 brokers_mb=1305 events_a=658616 topics=47 a_restarts=8 b_restarts=6 a_rows=216316 b_rows=215694
+2026-12-26 07:10:11 CYCLE cycle=2 epoch=1 kind=hard seconds=1342 runs=2 online=4 unmade=0 events=b state_a=386037/658616 state_b=386037/661416 kafka_records=1042689 duplicated=0 position_back=0 journal_committed=25076 journal_unknown=0 PASS
+2026-12-26 07:27:33 RESOURCE cycle=3 epoch=1 kind=steady a_rss_mb=19 a_fds=17 a_age_s=1204 b_rss_mb=23 b_fds=38 b_age_s=1204 slot_a_mb=0 slot_b_mb=0 source_mb=440 sink_mb=1893 brokers_mb=2415 events_a=1260165 topics=63 a_restarts=8 b_restarts=5 a_rows=231004 b_rows=230004
+2026-12-26 07:31:28 CYCLE cycle=3 epoch=1 kind=steady seconds=1277 runs=2 online=4 unmade=0 events=a state_a=574314/1260165 state_b=574314/1263565 kafka_records=1269245 duplicated=0 position_back=0 journal_committed=25099 journal_unknown=0 PASS
+2026-12-26 07:56:58 RESOURCE cycle=4 epoch=1 kind=steady a_rss_mb=19 a_fds=17 a_age_s=2969 b_rss_mb=26 b_fds=38 b_age_s=2969 slot_a_mb=0 slot_b_mb=0 source_mb=642 sink_mb=2636 brokers_mb=3126 events_a=1604998 topics=87 a_restarts=17 b_restarts=11 a_rows=575837 b_rows=574837
+2026-12-26 08:02:15 CYCLE cycle=4 epoch=1 kind=steady seconds=1847 runs=3 online=4 unmade=0 events=b state_a=851256/1604998 state_b=851256/1608398 kafka_records=1617072 duplicated=0 position_back=0 journal_committed=37781 journal_unknown=0 PASS
+2026-12-26 08:28:04 RESOURCE cycle=5 epoch=1 kind=steady a_rss_mb=19 a_fds=17 a_age_s=4835 b_rss_mb=21 b_fds=39 b_age_s=4835 slot_a_mb=2 slot_b_mb=2 source_mb=743 sink_mb=2865 brokers_mb=3835 events_a=1941019 topics=111 a_restarts=25 b_restarts=16 a_rows=911858 b_rows=910858
+2026-12-26 08:34:49 CYCLE cycle=5 epoch=1 kind=steady seconds=1954 runs=3 online=4 unmade=0 events=a state_a=1119540/1941019 state_b=1119540/1944419 kafka_records=1956117 duplicated=0 position_back=0 journal_committed=37714 journal_unknown=0 PASS
+2026-12-26 09:00:20 RESOURCE cycle=6 epoch=1 kind=steady a_rss_mb=19 a_fds=17 a_age_s=6771 b_rss_mb=21 b_fds=38 b_age_s=6771 slot_a_mb=0 slot_b_mb=0 source_mb=853 sink_mb=4000 brokers_mb=4591 events_a=2279725 topics=135 a_restarts=34 b_restarts=21 a_rows=1250564 b_rows=1249564
+2026-12-26 09:08:39 CYCLE cycle=6 epoch=1 kind=steady seconds=2030 runs=3 online=4 unmade=0 events=b state_a=1389763/2279725 state_b=1389763/2283125 kafka_records=2297921 duplicated=0 position_back=0 journal_committed=37937 journal_unknown=0 PASS
+2026-12-26 09:26:30 RESOURCE cycle=7 epoch=2 kind=hard a_rss_mb=25 a_fds=17 a_age_s=961 b_rss_mb=28 b_fds=39 b_age_s=956 slot_a_mb=0 slot_b_mb=0 source_mb=261 sink_mb=455 brokers_mb=493 events_a=220749 topics=31 a_restarts=8 b_restarts=5 a_rows=203236 b_rows=202230
+2026-12-26 09:29:20 CYCLE cycle=7 epoch=2 kind=hard seconds=1241 runs=2 online=4 unmade=0 events=a state_a=175354/220749 state_b=175354/220749 kafka_records=395534 duplicated=0 position_back=0 journal_committed=25055 journal_unknown=0 PASS
+2026-12-26 09:46:26 RESOURCE cycle=8 epoch=2 kind=hard a_rss_mb=21 a_fds=17 a_age_s=962 b_rss_mb=20 b_fds=39 b_age_s=957 slot_a_mb=0 slot_b_mb=0 source_mb=352 sink_mb=1428 brokers_mb=1285 events_a=630191 topics=47 a_restarts=8 b_restarts=5 a_rows=220826 b_rows=219436
+2026-12-26 09:51:49 CYCLE cycle=8 epoch=2 kind=hard seconds=1349 runs=2 online=4 unmade=0 events=b state_a=372372/630191 state_b=372372/630591 kafka_records=1000811 duplicated=0 position_back=0 journal_committed=25233 journal_unknown=0 PASS
+2026-12-26 10:08:52 RESOURCE cycle=9 epoch=2 kind=steady a_rss_mb=18 a_fds=17 a_age_s=1184 b_rss_mb=21 b_fds=38 b_age_s=1184 slot_a_mb=7 slot_b_mb=0 source_mb=456 sink_mb=1956 brokers_mb=2395 events_a=1222995 topics=63 a_restarts=8 b_restarts=5 a_rows=233758 b_rows=232758
+2026-12-26 10:12:44 CYCLE cycle=9 epoch=2 kind=steady seconds=1255 runs=2 online=4 unmade=0 events=a state_a=564928/1222995 state_b=564928/1223995 kafka_records=1230115 duplicated=0 position_back=0 journal_committed=25199 journal_unknown=0 PASS
+2026-12-26 10:38:02 RESOURCE cycle=10 epoch=2 kind=steady a_rss_mb=19 a_fds=17 a_age_s=2934 b_rss_mb=21 b_fds=39 b_age_s=2934 slot_a_mb=0 slot_b_mb=0 source_mb=621 sink_mb=2631 brokers_mb=3094 events_a=1560156 topics=87 a_restarts=18 b_restarts=10 a_rows=570919 b_rows=569919
+2026-12-26 10:43:19 CYCLE cycle=10 epoch=2 kind=steady seconds=1835 runs=3 online=4 unmade=0 events=b state_a=834294/1560156 state_b=834294/1561156 kafka_records=1570354 duplicated=0 position_back=0 journal_committed=37814 journal_unknown=0 PASS
+2026-12-26 11:08:49 RESOURCE cycle=11 epoch=2 kind=steady a_rss_mb=19 a_fds=17 a_age_s=4781 b_rss_mb=21 b_fds=39 b_age_s=4781 slot_a_mb=0 slot_b_mb=0 source_mb=729 sink_mb=2860 brokers_mb=3814 events_a=1899693 topics=111 a_restarts=26 b_restarts=15 a_rows=910456 b_rows=909456
+2026-12-26 11:15:35 CYCLE cycle=11 epoch=2 kind=steady seconds=1936 runs=3 online=4 unmade=0 events=a state_a=1105199/1899693 state_b=1105199/1900693 kafka_records=1912731 duplicated=0 position_back=0 journal_committed=37857 journal_unknown=1 PASS
+2026-12-26 11:41:14 RESOURCE cycle=12 epoch=2 kind=steady a_rss_mb=19 a_fds=17 a_age_s=6725 b_rss_mb=21 b_fds=38 b_age_s=6725 slot_a_mb=0 slot_b_mb=0 source_mb=850 sink_mb=4000 brokers_mb=4541 events_a=2233164 topics=135 a_restarts=35 b_restarts=21 a_rows=1243927 b_rows=1242927
+2026-12-26 11:49:35 CYCLE cycle=12 epoch=2 kind=steady seconds=2039 runs=3 online=4 unmade=0 events=b state_a=1371375/2233164 state_b=1371375/2234164 kafka_records=2249032 duplicated=0 position_back=0 journal_committed=37668 journal_unknown=0 PASS
+2026-12-26 12:07:12 RESOURCE cycle=13 epoch=3 kind=hard a_rss_mb=29 a_fds=17 a_age_s=952 b_rss_mb=31 b_fds=38 b_age_s=947 slot_a_mb=0 slot_b_mb=0 source_mb=284 sink_mb=472 brokers_mb=510 events_a=234455 topics=31 a_restarts=8 b_restarts=5 a_rows=214739 b_rows=214190
+2026-12-26 12:10:08 CYCLE cycle=13 epoch=3 kind=hard seconds=1233 runs=2 online=4 unmade=0 events=a state_a=189154/234455 state_b=189154/234455 kafka_records=422819 duplicated=0 position_back=0 journal_committed=25171 journal_unknown=0 PASS
+2026-12-26 12:27:14 RESOURCE cycle=14 epoch=3 kind=hard a_rss_mb=21 a_fds=17 a_age_s=963 b_rss_mb=21 b_fds=40 b_age_s=958 slot_a_mb=0 slot_b_mb=0 source_mb=353 sink_mb=1433 brokers_mb=1297 events_a=643264 topics=47 a_restarts=8 b_restarts=6 a_rows=208560 b_rows=206787
+2026-12-26 12:32:38 CYCLE cycle=14 epoch=3 kind=hard seconds=1350 runs=2 online=4 unmade=0 events=b state_a=373459/643264 state_b=373459/643864 kafka_records=1014247 duplicated=0 position_back=0 journal_committed=25080 journal_unknown=0 PASS
+2026-12-26 12:32:38 END passed=14 seconds=21939
+```
+
+합계: 통과한 주기 14(강제 종료가 있는 주기 6, 프로세스를 두는 주기 8), 21,939초, 부하의 실행 34회, 운영 중 대조 56회(하지 못한 것 0), 브로커 강제 종료 14회(주기마다 한 번, `duplicated=0 position_back=0`), `INTERRUPTED`와 `NOTE` 0줄.
+
+## Step 7: Debezium과의 비교 (`experiments/debezium-compare/run.sh`)
+
+2026-12-26, 12:59–15:54. 릴리스 빌드(커밋 `87ca2a7`), Debezium 3.8.0.Final, Apache Kafka 4.4.0, PostgreSQL 17.12. 다른 검사를 돌리지 않는 동안 쟀다. 보고서는 `debezium-comparison.md`다. `conditions` 줄은 첫 실행의 것만 싣는다: 다른 실행에서 달라진 설정은 명령에 있다.
+
+### 전체, 첫 실행
+
+`sh experiments/debezium-compare/run.sh` (12:59:19–14:23:44, 종료 코드 1). `dbz-eos`의 `kill`에서 소비자가 240,001번째 레코드를 제한 시간(3,600초)까지 기다렸다: 이 실행 뒤에 소비자를, 끝에 이른 뒤 받은 레코드가 있고 60초 동안 더 오지 않으면 그만두게 고쳤다.
+
+```text
+RESULT conditions subject=all postgres_image=postgres:17-alpine kafka_image=apache/kafka:4.4.0 brokers=1 topic=cmp.public.items partitions=1 replication=1 topic_created="by the script, before the subject" table="items(id bigint identity primary key, customer text, cents int, note text), replica identity DEFAULT, about 60 bytes a row" publication="FOR TABLE public.items, made by the script; one slot" source_role=cdc_replicator consumer="on the host, isolation.level=read_committed, fetch.wait.max.ms=5; every time is the host's clock" docker="OrbStack, 14 CPUs, 25232084992 bytes" host="Darwin arm64, 14 CPUs" not_equal="cdc runs on the host and reaches the source and the broker through the published ports; Debezium runs in a container of their network. Memory is the resident set of the process for cdc and the peak of the container's cgroup for Debezium." sizes="LAT_N=200 LAT_GAP_MS=50 IDLE_SECS=30 SMALL_TX=50000 BIG_ROWS=500000 SNAP_ROWS=10000000 KILL_TX=60000 KILL_CLIENTS=4 KILL_RATE=0"
+RESULT conditions subject=cdc runs=host binary=target/release/cdc commit=87ca2a7 sink.kafka.partitions=1 sink.kafka.replication=1 sink.kafka.txn_timeout_ms=900000 sink.kafka.queue_kbytes=32768 pipeline.batch_rows=1000 pipeline.batch_age_ms=50 snapshot.mode=initial snapshot.chunk_blocks=512 snapshot.workers=4  value="JSON, no schema in the record (a topic of schema versions)" tombstones=no kafka_transactions="one per commit of the pipeline: up to pipeline.batch_rows rows or pipeline.batch_age_ms, whole source transactions only; the position is a record of that transaction" source_role=cdc_replicator slot=cmp_slot publication=cmp_pub
+RESULT subject=cdc measure=first-start group=stream seconds_to_first_record=1.62 note="an empty table, one row written right after the start; not a measure of its own"
+RESULT subject=cdc measure=latency n=200 gap_ms=50 p50_ms=7.2 p95_ms=15.1 max_ms=23.7 from_sending_p50_ms=10.2 from_sending_p95_ms=19.5 from_sending_max_ms=27.9
+RESULT subject=cdc measure=idle seconds=30 subject_cpu_ms=30 source_cpu_ms=72 broker_cpu_ms=913 source_wal_bytes=293944
+RESULT subject=cdc measure=start seconds=2.60 peak_rss_mb=16 more_records=0
+RESULT subject=cdc measure=small rows=50000 seconds=2.62 rows_per_s=19083 seconds_to_first_record=2.22 rows_per_s_after_start=2499999 peak_rss_mb=19 more_records=0
+RESULT subject=cdc measure=big rows=500000 seconds=4.05 rows_per_s=123456 seconds_to_first_record=3.90 rows_per_s_after_start=344827 peak_rss_mb=27 more_records=0
+RESULT subject=cdc measure=snapshot rows=10000000 table_bytes=1011671040 seconds=24.67 rows_per_s=405350 seconds_to_first_record=2.13  peak_rss_mb=93 more_records=0
+RESULT subject=cdc measure=first-start group=kill seconds_to_first_record=2.03 note="an empty table, one row written right after the start; not a measure of its own"
+RESULT subject=cdc measure=kill transactions=60000 records_per_transaction=3 killed_after_s=25.3 records_readable_before_restart=90462 catch_up_seconds=3.37 records=180001 distinct=180001 expected=180001 missing=0 duplicates=0 twice_c=0 twice_u=0 twice_d=0 twice_t=0 twice_r=0 most_copies=1 distinct_c=60000 distinct_u=60000 distinct_d=60000 distinct_t=0 distinct_r=1 other_records=2 peak_rss_mb=20 load_tps=1343.117557
+RESULT conditions subject=dbz runs=container image=quay.io/debezium/connect:3.8.0.Final mode=distributed workers=1 tasks=1 java="-Xms256M -Xmx2G -XX:+UseG1GC -XX:MaxGCPauseMillis=20" offset.flush.interval.ms=60000 offset.flush.timeout.ms=5000 connector.class=io.debezium.connector.postgresql.PostgresConnector database.dbname=row_lab database.hostname=pg-row-cdc-dbz-pg database.port=5432 database.user=cdc_replicator key.converter=org.apache.kafka.connect.json.JsonConverter key.converter.schemas.enable=false name=cmp plugin.name=pgoutput publication.autocreate.mode=disabled publication.name=cmp_pub slot.name=cmp_slot table.include.list=public.items tasks.max=1 topic.creation.default.partitions=1 topic.creation.default.replication.factor=1 topic.prefix=cmp value.converter=org.apache.kafka.connect.json.JsonConverter value.converter.schemas.enable=false defaults_not_set="max.batch.size=2048 max.queue.size=8192 poll.interval.ms=500 snapshot.fetch.size=10240 snapshot.max.threads=1 tombstones.on.delete=true snapshot.mode=initial (documentation of Debezium 3.8); producer: linger.ms=5 batch.size=16384 compression.type=none acks=all (Kafka 4)" value="JSON, schemas.enable=false" tombstones=yes kafka_transactions="none; the position is stored every offset.flush.interval.ms"
+RESULT subject=dbz measure=first-start group=stream seconds_to_first_record=12.37 note="an empty table, one row written right after the start; not a measure of its own"
+RESULT subject=dbz measure=latency n=200 gap_ms=50 p50_ms=474.7 p95_ms=846.5 max_ms=935.7 from_sending_p50_ms=482.2 from_sending_p95_ms=854.6 from_sending_max_ms=939.7
+RESULT subject=dbz measure=idle seconds=30 subject_cpu_ms=376 source_cpu_ms=55 broker_cpu_ms=791 source_wal_bytes=952
+RESULT subject=dbz measure=start seconds=11.27 cgroup_memory_peak_mb=2690 more_records=0
+RESULT subject=dbz measure=small rows=50000 seconds=11.88 rows_per_s=4208 seconds_to_first_record=10.78 rows_per_s_after_start=81967 cgroup_memory_peak_mb=2236 more_records=0
+RESULT subject=dbz measure=big rows=500000 seconds=26.24 rows_per_s=19054 seconds_to_first_record=22.05 rows_per_s_after_start=33400 cgroup_memory_peak_mb=1994 more_records=0
+RESULT subject=dbz measure=snapshot rows=10000000 table_bytes=1011671040 seconds=72.55 rows_per_s=137835 seconds_to_first_record=11.85 seconds_from_registering=64.06 cgroup_memory_peak_mb=2381 more_records=0
+RESULT subject=dbz measure=first-start group=kill seconds_to_first_record=12.16 note="an empty table, one row written right after the start; not a measure of its own"
+RESULT subject=dbz measure=kill transactions=60000 records_per_transaction=4 killed_after_s=20.1 records_readable_before_restart=118770 catch_up_seconds=13.33 records=358770 distinct=240001 expected=240001 missing=0 duplicates=118769 twice_c=29694 twice_u=29693 twice_d=29691 twice_t=29691 twice_r=0 most_copies=2 distinct_c=60000 distinct_u=60000 distinct_d=60000 distinct_t=60000 distinct_r=1 other_records=0 cgroup_memory_peak_mb=2132 load_tps=905.202079
+RESULT conditions subject=dbz-tuned runs=container image=quay.io/debezium/connect:3.8.0.Final mode=distributed workers=1 tasks=1 java="-Xms256M -Xmx2G -XX:+UseG1GC -XX:MaxGCPauseMillis=20" offset.flush.interval.ms=60000 offset.flush.timeout.ms=5000 connector.class=io.debezium.connector.postgresql.PostgresConnector database.dbname=row_lab database.hostname=pg-row-cdc-dbz-pg database.port=5432 database.user=cdc_replicator key.converter=org.apache.kafka.connect.json.JsonConverter key.converter.schemas.enable=false max.batch.size=8192 max.queue.size=32768 name=cmp plugin.name=pgoutput poll.interval.ms=50 producer.override.batch.size=262144 producer.override.compression.type=lz4 producer.override.linger.ms=10 publication.autocreate.mode=disabled publication.name=cmp_pub slot.name=cmp_slot table.include.list=public.items tasks.max=1 topic.creation.default.partitions=1 topic.creation.default.replication.factor=1 topic.prefix=cmp value.converter=org.apache.kafka.connect.json.JsonConverter value.converter.schemas.enable=false defaults_not_set="max.batch.size=2048 max.queue.size=8192 poll.interval.ms=500 snapshot.fetch.size=10240 snapshot.max.threads=1 tombstones.on.delete=true snapshot.mode=initial (documentation of Debezium 3.8); producer: linger.ms=5 batch.size=16384 compression.type=none acks=all (Kafka 4)" value="JSON, schemas.enable=false" tombstones=yes kafka_transactions="none; the position is stored every offset.flush.interval.ms"
+RESULT subject=dbz-tuned measure=first-start group=stream seconds_to_first_record=11.06 note="an empty table, one row written right after the start; not a measure of its own"
+RESULT subject=dbz-tuned measure=latency n=200 gap_ms=50 p50_ms=64.0 p95_ms=104.9 max_ms=128.2 from_sending_p50_ms=67.1 from_sending_p95_ms=107.3 from_sending_max_ms=131.3
+RESULT subject=dbz-tuned measure=idle seconds=30 subject_cpu_ms=762 source_cpu_ms=44 broker_cpu_ms=746 source_wal_bytes=1008
+RESULT subject=dbz-tuned measure=start seconds=10.82 cgroup_memory_peak_mb=2111 more_records=0
+RESULT subject=dbz-tuned measure=small rows=50000 seconds=11.48 rows_per_s=4355 seconds_to_first_record=10.80 rows_per_s_after_start=75757 cgroup_memory_peak_mb=2154 more_records=0
+RESULT subject=dbz-tuned measure=big rows=500000 seconds=13.41 rows_per_s=37285 seconds_to_first_record=11.38 rows_per_s_after_start=193050 cgroup_memory_peak_mb=1817 more_records=0
+RESULT subject=dbz-tuned measure=snapshot rows=10000000 table_bytes=1011671040 seconds=38.74 rows_per_s=258131 seconds_to_first_record=11.95 seconds_from_registering=30.14 cgroup_memory_peak_mb=2235 more_records=0
+RESULT subject=dbz-tuned measure=first-start group=kill seconds_to_first_record=11.38 note="an empty table, one row written right after the start; not a measure of its own"
+RESULT subject=dbz-tuned measure=kill transactions=60000 records_per_transaction=4 killed_after_s=19.1 records_readable_before_restart=120413 catch_up_seconds=12.24 records=360413 distinct=240001 expected=240001 missing=0 duplicates=120412 twice_c=30104 twice_u=30104 twice_d=30102 twice_t=30102 twice_r=0 most_copies=2 distinct_c=60000 distinct_u=60000 distinct_d=60000 distinct_t=60000 distinct_r=1 other_records=0 cgroup_memory_peak_mb=2183 load_tps=1463.594371
+RESULT conditions subject=dbz-eos runs=container image=quay.io/debezium/connect:3.8.0.Final mode=distributed workers=1 tasks=1 java="-Xms256M -Xmx2G -XX:+UseG1GC -XX:MaxGCPauseMillis=20" offset.flush.interval.ms=60000 exactly.once.source.support=enabled offset.flush.timeout.ms=5000 connector.class=io.debezium.connector.postgresql.PostgresConnector database.dbname=row_lab database.hostname=pg-row-cdc-dbz-pg database.port=5432 database.user=cdc_replicator exactly.once.support=required key.converter=org.apache.kafka.connect.json.JsonConverter key.converter.schemas.enable=false name=cmp plugin.name=pgoutput publication.autocreate.mode=disabled publication.name=cmp_pub slot.name=cmp_slot table.include.list=public.items tasks.max=1 topic.creation.default.partitions=1 topic.creation.default.replication.factor=1 topic.prefix=cmp value.converter=org.apache.kafka.connect.json.JsonConverter value.converter.schemas.enable=false defaults_not_set="max.batch.size=2048 max.queue.size=8192 poll.interval.ms=500 snapshot.fetch.size=10240 snapshot.max.threads=1 tombstones.on.delete=true snapshot.mode=initial (documentation of Debezium 3.8); producer: linger.ms=5 batch.size=16384 compression.type=none acks=all (Kafka 4)" value="JSON, schemas.enable=false" tombstones=yes kafka_transactions="one per poll batch (up to max.batch.size records), with the position; not per source transaction"
+RESULT subject=dbz-eos measure=first-start group=stream seconds_to_first_record=12.39 note="an empty table, one row written right after the start; not a measure of its own"
+RESULT subject=dbz-eos measure=latency n=200 gap_ms=50 p50_ms=411.2 p95_ms=724.1 max_ms=1014.7 from_sending_p50_ms=417.5 from_sending_p95_ms=726.5 from_sending_max_ms=1017.3
+RESULT subject=dbz-eos measure=idle seconds=30 subject_cpu_ms=1138 source_cpu_ms=104 broker_cpu_ms=1124 source_wal_bytes=294000
+RESULT subject=dbz-eos measure=start seconds=11.41 cgroup_memory_peak_mb=2417 more_records=0
+RESULT subject=dbz-eos measure=small rows=50000 seconds=12.73 rows_per_s=3927 seconds_to_first_record=11.37 rows_per_s_after_start=37878 cgroup_memory_peak_mb=2288 more_records=0
+RESULT subject=dbz-eos measure=big rows=500000 seconds=17.06 rows_per_s=29308 seconds_to_first_record=11.71 rows_per_s_after_start=88495 cgroup_memory_peak_mb=2003 more_records=0
+RESULT subject=dbz-eos measure=snapshot rows=10000000 table_bytes=1011671040 seconds=84.00 rows_per_s=119047 seconds_to_first_record=12.76 seconds_from_registering=75.19 cgroup_memory_peak_mb=2186 more_records=0
+RESULT subject=dbz-eos measure=first-start group=kill seconds_to_first_record=12.85 note="an empty table, one row written right after the start; not a measure of its own"
+FAIL  dbz-eos-kill: the records did not come: complete=none records=240000 distinct=240000 expected=240001 missing=1 duplicates=0 twice_c=0 twice_u=0 twice_d=0 twice_t=0 twice_r=0 most_copies=1 distinct_c=60000 distinct_u=60000 distinct_d=60000 distinct_t=59999 distinct_r=1 other_records=0 
+RESULT SOME PARTS FAILED
+```
+
+
+### 읽는 연결 하나로 `cdc`의 스냅샷
+
+`CDC_SNAPSHOT_WORKERS=1 ONLY="cdc snapshot" sh experiments/debezium-compare/run.sh` (14:23:44–14:24:32, 종료 코드 0)
+
+```text
+RESULT subject=cdc measure=snapshot rows=10000000 table_bytes=1011671040 seconds=23.54 rows_per_s=424808 seconds_to_first_record=1.69  peak_rss_mb=67 more_records=0
+RESULT ALL PARTS RAN
+```
+
+
+### 힙 1 GB의 Debezium
+
+`HEAP_OPTS="-Xms256M -Xmx1G" ONLY="dbz dbz-tuned dbz-eos start small big snapshot" sh experiments/debezium-compare/run.sh` (14:24:32–14:36:06, 종료 코드 0)
+
+```text
+RESULT subject=dbz measure=first-start group=stream seconds_to_first_record=12.68 note="an empty table, one row written right after the start; not a measure of its own"
+RESULT subject=dbz measure=start seconds=11.61 cgroup_memory_peak_mb=1374 more_records=0
+RESULT subject=dbz measure=small rows=50000 seconds=12.31 rows_per_s=4061 seconds_to_first_record=11.18 rows_per_s_after_start=71428 cgroup_memory_peak_mb=1330 more_records=0
+RESULT subject=dbz measure=big rows=500000 seconds=26.35 rows_per_s=18975 seconds_to_first_record=22.19 rows_per_s_after_start=33921 cgroup_memory_peak_mb=1437 more_records=0
+RESULT subject=dbz measure=snapshot rows=10000000 table_bytes=1011671040 seconds=74.73 rows_per_s=133815 seconds_to_first_record=12.00 seconds_from_registering=66.13 cgroup_memory_peak_mb=1712 more_records=0
+RESULT subject=dbz-tuned measure=first-start group=stream seconds_to_first_record=12.16 note="an empty table, one row written right after the start; not a measure of its own"
+RESULT subject=dbz-tuned measure=start seconds=10.93 cgroup_memory_peak_mb=1283 more_records=0
+RESULT subject=dbz-tuned measure=small rows=50000 seconds=11.74 rows_per_s=4258 seconds_to_first_record=11.03 rows_per_s_after_start=61728 cgroup_memory_peak_mb=1376 more_records=0
+RESULT subject=dbz-tuned measure=big rows=500000 seconds=13.83 rows_per_s=36153 seconds_to_first_record=11.67 rows_per_s_after_start=172413 cgroup_memory_peak_mb=1477 more_records=0
+RESULT subject=dbz-tuned measure=snapshot rows=10000000 table_bytes=1011671040 seconds=37.79 rows_per_s=264620 seconds_to_first_record=11.80 seconds_from_registering=29.61 cgroup_memory_peak_mb=1247 more_records=0
+RESULT subject=dbz-eos measure=first-start group=stream seconds_to_first_record=12.42 note="an empty table, one row written right after the start; not a measure of its own"
+RESULT subject=dbz-eos measure=start seconds=11.67 cgroup_memory_peak_mb=1408 more_records=0
+RESULT subject=dbz-eos measure=small rows=50000 seconds=13.16 rows_per_s=3799 seconds_to_first_record=11.75 rows_per_s_after_start=33557 cgroup_memory_peak_mb=1532 more_records=0
+RESULT subject=dbz-eos measure=big rows=500000 seconds=17.15 rows_per_s=29154 seconds_to_first_record=11.86 rows_per_s_after_start=91240 cgroup_memory_peak_mb=1188 more_records=0
+RESULT subject=dbz-eos measure=snapshot rows=10000000 table_bytes=1011671040 seconds=84.94 rows_per_s=117730 seconds_to_first_record=12.38 seconds_from_registering=76.48 cgroup_memory_peak_mb=1311 more_records=0
+RESULT ALL PARTS RAN
+```
+
+
+### 전체, 둘째 실행
+
+`sh experiments/debezium-compare/run.sh` (14:36:06–15:07:43, 종료 코드 1). `dbz-eos`의 `kill`은 첫 실행과 같이 레코드 하나가 오지 않았다. 토픽을 따로 읽어 확인한 뒤(아래) 기다리는 소비자를 끝냈으므로 `kill`의 결과 줄은 없고 `FAIL` 줄에 소비자의 마지막 줄(`ready …`)이 있다.
+
+```text
+RESULT subject=cdc measure=first-start group=stream seconds_to_first_record=2.07 note="an empty table, one row written right after the start; not a measure of its own"
+RESULT subject=cdc measure=latency n=200 gap_ms=50 p50_ms=7.5 p95_ms=16.6 max_ms=23.4 from_sending_p50_ms=11.0 from_sending_p95_ms=21.7 from_sending_max_ms=27.2
+RESULT subject=cdc measure=idle seconds=30 subject_cpu_ms=20 source_cpu_ms=62 broker_cpu_ms=959 source_wal_bytes=293944
+RESULT subject=cdc measure=start seconds=2.60 peak_rss_mb=16 more_records=0
+RESULT subject=cdc measure=small rows=50000 seconds=3.03 rows_per_s=16501 seconds_to_first_record=2.61 rows_per_s_after_start=116279 peak_rss_mb=19 more_records=0
+RESULT subject=cdc measure=big rows=500000 seconds=4.05 rows_per_s=123456 seconds_to_first_record=3.90 rows_per_s_after_start=344827 peak_rss_mb=26 more_records=0
+RESULT subject=cdc measure=snapshot rows=10000000 table_bytes=1011671040 seconds=24.90 rows_per_s=401606 seconds_to_first_record=2.17  peak_rss_mb=93 more_records=0
+RESULT subject=cdc measure=first-start group=kill seconds_to_first_record=1.99 note="an empty table, one row written right after the start; not a measure of its own"
+RESULT subject=cdc measure=kill transactions=60000 records_per_transaction=3 killed_after_s=27.2 records_readable_before_restart=90140 catch_up_seconds=2.85 records=180001 distinct=180001 expected=180001 missing=0 duplicates=0 twice_c=0 twice_u=0 twice_d=0 twice_t=0 twice_r=0 most_copies=1 distinct_c=60000 distinct_u=60000 distinct_d=60000 distinct_t=0 distinct_r=1 other_records=2 peak_rss_mb=20 load_tps=1298.395810
+RESULT subject=dbz measure=first-start group=stream seconds_to_first_record=12.25 note="an empty table, one row written right after the start; not a measure of its own"
+RESULT subject=dbz measure=latency n=200 gap_ms=50 p50_ms=486.5 p95_ms=860.3 max_ms=961.0 from_sending_p50_ms=490.5 from_sending_p95_ms=863.9 from_sending_max_ms=963.8
+RESULT subject=dbz measure=idle seconds=30 subject_cpu_ms=477 source_cpu_ms=40 broker_cpu_ms=725 source_wal_bytes=952
+RESULT subject=dbz measure=start seconds=11.32 cgroup_memory_peak_mb=2051 more_records=0
+RESULT subject=dbz measure=small rows=50000 seconds=11.82 rows_per_s=4230 seconds_to_first_record=10.78 rows_per_s_after_start=100000 cgroup_memory_peak_mb=2385 more_records=0
+RESULT subject=dbz measure=big rows=500000 seconds=16.18 rows_per_s=30902 seconds_to_first_record=11.93 rows_per_s_after_start=102880 cgroup_memory_peak_mb=2242 more_records=0
+RESULT subject=dbz measure=snapshot rows=10000000 table_bytes=1011671040 seconds=72.58 rows_per_s=137779 seconds_to_first_record=12.23 seconds_from_registering=63.68 cgroup_memory_peak_mb=2505 more_records=0
+RESULT subject=dbz measure=first-start group=kill seconds_to_first_record=12.38 note="an empty table, one row written right after the start; not a measure of its own"
+RESULT subject=dbz measure=kill transactions=60000 records_per_transaction=4 killed_after_s=18.8 records_readable_before_restart=116649 catch_up_seconds=13.16 records=356649 distinct=240001 expected=240001 missing=0 duplicates=116648 twice_c=29163 twice_u=29163 twice_d=29161 twice_t=29161 twice_r=0 most_copies=2 distinct_c=60000 distinct_u=60000 distinct_d=60000 distinct_t=60000 distinct_r=1 other_records=0 cgroup_memory_peak_mb=2466 load_tps=1110.585701
+RESULT subject=dbz-tuned measure=first-start group=stream seconds_to_first_record=11.23 note="an empty table, one row written right after the start; not a measure of its own"
+RESULT subject=dbz-tuned measure=latency n=200 gap_ms=50 p50_ms=65.7 p95_ms=102.3 max_ms=115.3 from_sending_p50_ms=69.9 from_sending_p95_ms=105.4 from_sending_max_ms=118.8
+RESULT subject=dbz-tuned measure=idle seconds=30 subject_cpu_ms=725 source_cpu_ms=53 broker_cpu_ms=739 source_wal_bytes=952
+RESULT subject=dbz-tuned measure=start seconds=10.85 cgroup_memory_peak_mb=2055 more_records=0
+RESULT subject=dbz-tuned measure=small rows=50000 seconds=11.33 rows_per_s=4413 seconds_to_first_record=10.67 rows_per_s_after_start=104166 cgroup_memory_peak_mb=2488 more_records=0
+RESULT subject=dbz-tuned measure=big rows=500000 seconds=13.51 rows_per_s=37009 seconds_to_first_record=11.32 rows_per_s_after_start=187969 cgroup_memory_peak_mb=2246 more_records=0
+RESULT subject=dbz-tuned measure=snapshot rows=10000000 table_bytes=1011671040 seconds=37.53 rows_per_s=266453 seconds_to_first_record=11.77 seconds_from_registering=29.01 cgroup_memory_peak_mb=2325 more_records=0
+RESULT subject=dbz-tuned measure=first-start group=kill seconds_to_first_record=11.22 note="an empty table, one row written right after the start; not a measure of its own"
+RESULT subject=dbz-tuned measure=kill transactions=60000 records_per_transaction=4 killed_after_s=19.0 records_readable_before_restart=120548 catch_up_seconds=12.16 records=360548 distinct=240001 expected=240001 missing=0 duplicates=120547 twice_c=30138 twice_u=30137 twice_d=30136 twice_t=30136 twice_r=0 most_copies=2 distinct_c=60000 distinct_u=60000 distinct_d=60000 distinct_t=60000 distinct_r=1 other_records=0 cgroup_memory_peak_mb=2554 load_tps=1449.287545
+RESULT subject=dbz-eos measure=first-start group=stream seconds_to_first_record=12.33 note="an empty table, one row written right after the start; not a measure of its own"
+RESULT subject=dbz-eos measure=latency n=200 gap_ms=50 p50_ms=439.2 p95_ms=675.5 max_ms=794.5 from_sending_p50_ms=444.0 from_sending_p95_ms=678.7 from_sending_max_ms=797.9
+RESULT subject=dbz-eos measure=idle seconds=30 subject_cpu_ms=846 source_cpu_ms=103 broker_cpu_ms=1163 source_wal_bytes=294000
+RESULT subject=dbz-eos measure=start seconds=11.38 cgroup_memory_peak_mb=2347 more_records=0
+RESULT subject=dbz-eos measure=small rows=50000 seconds=12.57 rows_per_s=3977 seconds_to_first_record=11.24 rows_per_s_after_start=42016 cgroup_memory_peak_mb=2127 more_records=0
+RESULT subject=dbz-eos measure=big rows=500000 seconds=16.97 rows_per_s=29463 seconds_to_first_record=11.58 rows_per_s_after_start=89445 cgroup_memory_peak_mb=2335 more_records=0
+RESULT subject=dbz-eos measure=snapshot rows=10000000 table_bytes=1011671040 seconds=82.51 rows_per_s=121197 seconds_to_first_record=12.34 seconds_from_registering=74.17 cgroup_memory_peak_mb=1960 more_records=0
+RESULT subject=dbz-eos measure=first-start group=kill seconds_to_first_record=12.99 note="an empty table, one row written right after the start; not a measure of its own"
+FAIL  dbz-eos-kill: the records did not come: ready records=119414 distinct=119414 
+RESULT SOME PARTS FAILED
+```
+
+
+### 두 실행에서 오지 않은 레코드
+
+`kafka-dump-log.sh --print-data-log`로 본 `cmp.public.items-0`, 작업자가 죽은 자리의 앞뒤와, 처음부터 다시 읽은 둘째 소비자(`dbz-probe tally`)의 줄. 첫 실행은 키 29861, 둘째 실행은 키 29853의 삭제 표식이 없다.
+
+```text
+# run1, dbz-eos kill (2026-12-26): the records around the worker's kill, from kafka-dump-log of cmp.public.items-0
+| offset: 119514 CreateTime=1798259001848 key={"id":29861} op=u
+| offset: 119515 CreateTime=1798259001848 key={"id":29864} op=c
+| offset: 119516 CreateTime=1798259001848 key={"id":29862} op=u
+| offset: 119517 CreateTime=1798259001848 key={"id":29863} op=u
+| offset: 119518 CreateTime=1798259001848 key={"id":29861} op=d
+| offset: 119519 CreateTime: 1798259001858 endTxnMarker: COMMIT coordinatorEpoch: 0
+| offset: 119520 CreateTime=1798259035597 key={"id":29862} op=d
+| offset: 119521 CreateTime=1798259035599 keySize=12 value=null (tombstone)
+| offset: 119522 CreateTime=1798259035599 key={"id":29864} op=u
+| offset: 119523 CreateTime=1798259035599 key={"id":29863} op=d
+| offset: 119524 CreateTime=1798259035599 keySize=12 value=null (tombstone)
+| offset: 119525 CreateTime=1798259035599 key={"id":29865} op=c
+# tombstones of the keys 29860-29865 in the whole partition (value null; the key is printed by --print-data-log)
+offset=119511 key={"id":29860} tombstone
+offset=119521 key={"id":29862} tombstone
+offset=119524 key={"id":29863} tombstone
+offset=119529 key={"id":29864} tombstone
+offset=119534 key={"id":29865} tombstone
+# end offset and transactions
+cmp.public.items:0:240134
+control records: 134  (no .txnindex file: no aborted transaction)
+# a second consumer of committed records, from the beginning (dbz-probe tally ... 240001 5 90):
+complete=none records=240000 distinct=240000 expected=240001 missing=1 duplicates=0 twice_c=0 twice_u=0 twice_d=0 twice_t=0 twice_r=0 most_copies=1 distinct_c=60000 distinct_u=60000 distinct_d=60000 distinct_t=59999 distinct_r=1 other_records=0
+
+# run2, dbz-eos kill (2026-12-26): the records around the worker's kill (offsets 119473-119481)
+| offset: 119473 CreateTime=1798264767813 key={"id":29855} op=u
+| offset: 119474 CreateTime=1798264767813 key={"id":29856} op=u
+| offset: 119475 CreateTime=1798264767813 key={"id":29854} op=u
+| offset: 119476 CreateTime=1798264767813 key={"id":29853} op=d
+| offset: 119477 CreateTime: 1798264767841 endTxnMarker: COMMIT coordinatorEpoch: 0
+| offset: 119478 CreateTime=1798264826490 key={"id":29855} op=d
+| offset: 119479 CreateTime=1798264826491 key={"id":29855} value=null (tombstone)
+| offset: 119480 CreateTime=1798264826491 key={"id":29856} op=d
+| offset: 119481 CreateTime=1798264826491 key={"id":29856} value=null (tombstone)
+# end offset 240123, control records 123, row records 240000 (no .txnindex file)
+# a second consumer of committed records, from the beginning (dbz-probe tally ... 240001 5 60):
+complete=none records=240000 distinct=240000 expected=240001 missing=1 duplicates=0 twice_c=0 twice_u=0 twice_d=0 twice_t=0 twice_r=0 most_copies=1 distinct_c=60000 distinct_u=60000 distinct_d=60000 distinct_t=59999 distinct_r=1 other_records=0
+# tombstones of the keys 29852-29856:
+offset=119467 key={"id":29852} tombstone
+offset=119479 key={"id":29855} tombstone
+offset=119481 key={"id":29856} tombstone
+offset=119484 key={"id":29854} tombstone
+```
+
+
+### 유휴 구간의 WAL
+
+`KEEP=1 ONLY="cdc latency idle" sh experiments/debezium-compare/run.sh` (15:14:17–15:15:23, 종료 코드 0), 이어서 그 원본에 `SELECT now(), pg_postmaster_start_time(), pg_current_wal_lsn()`과 `pg_stat_all_tables`의 `last_autoanalyze`를 물었다: 서버의 시작 06:14:22(UTC), `public.items`의 자동 ANALYZE 06:14:52, 물은 때 06:15:23.
+
+```text
+RESULT subject=cdc measure=first-start group=stream seconds_to_first_record=1.64 note="an empty table, one row written right after the start; not a measure of its own"
+RESULT subject=cdc measure=latency n=200 gap_ms=50 p50_ms=7.7 p95_ms=15.5 max_ms=21.7 from_sending_p50_ms=10.9 from_sending_p95_ms=20.5 from_sending_max_ms=26.0
+RESULT subject=cdc measure=idle seconds=30 subject_cpu_ms=30 source_cpu_ms=76 broker_cpu_ms=894 source_wal_bytes=293944
+RESULT ALL PARTS RAN
+```
+
+
+### 열 배 큰 적재
+
+`BUILD=0 SMALL_TX=500000 BIG_ROWS=5000000 ONLY="cdc dbz dbz-tuned dbz-eos start small big" sh experiments/debezium-compare/run.sh` (15:15:23–15:42:49, 종료 코드 0)
+
+```text
+RESULT subject=cdc measure=first-start group=stream seconds_to_first_record=2.07 note="an empty table, one row written right after the start; not a measure of its own"
+RESULT subject=cdc measure=start seconds=2.16 peak_rss_mb=16 more_records=0
+RESULT subject=cdc measure=small rows=500000 seconds=6.49 rows_per_s=77041 seconds_to_first_record=2.64 rows_per_s_after_start=115473 peak_rss_mb=21 more_records=0
+RESULT subject=cdc measure=big rows=5000000 seconds=23.64 rows_per_s=211505 seconds_to_first_record=20.14 rows_per_s_after_start=232774 peak_rss_mb=30 more_records=0
+RESULT subject=dbz measure=first-start group=stream seconds_to_first_record=12.24 note="an empty table, one row written right after the start; not a measure of its own"
+RESULT subject=dbz measure=start seconds=11.30 cgroup_memory_peak_mb=2444 more_records=0
+RESULT subject=dbz measure=small rows=500000 seconds=15.36 rows_per_s=32552 seconds_to_first_record=10.91 rows_per_s_after_start=123152 cgroup_memory_peak_mb=2190 more_records=0
+RESULT subject=dbz measure=big rows=5000000 seconds=48.98 rows_per_s=102082 seconds_to_first_record=16.64 rows_per_s_after_start=132696 cgroup_memory_peak_mb=2588 more_records=0
+RESULT subject=dbz-tuned measure=first-start group=stream seconds_to_first_record=11.56 note="an empty table, one row written right after the start; not a measure of its own"
+RESULT subject=dbz-tuned measure=start seconds=11.15 cgroup_memory_peak_mb=2002 more_records=0
+RESULT subject=dbz-tuned measure=small rows=500000 seconds=13.61 rows_per_s=36737 seconds_to_first_record=11.14 rows_per_s_after_start=203252 cgroup_memory_peak_mb=2136 more_records=0
+RESULT subject=dbz-tuned measure=big rows=5000000 seconds=35.22 rows_per_s=141964 seconds_to_first_record=16.57 rows_per_s_after_start=207727 cgroup_memory_peak_mb=1874 more_records=0
+RESULT subject=dbz-eos measure=first-start group=stream seconds_to_first_record=12.30 note="an empty table, one row written right after the start; not a measure of its own"
+RESULT subject=dbz-eos measure=start seconds=11.49 cgroup_memory_peak_mb=2440 more_records=0
+RESULT subject=dbz-eos measure=small rows=500000 seconds=16.86 rows_per_s=29655 seconds_to_first_record=11.26 rows_per_s_after_start=93109 cgroup_memory_peak_mb=2597 more_records=0
+RESULT subject=dbz-eos measure=big rows=5000000 seconds=56.39 rows_per_s=88668 seconds_to_first_record=17.91 rows_per_s_after_start=111358 cgroup_memory_peak_mb=2261 more_records=0
+RESULT ALL PARTS RAN
+```
+
+
+### exactly-once의 강제 종료, 세 번 더
+
+`BUILD=0 ONLY="dbz-eos kill" sh experiments/debezium-compare/run.sh`를 세 번(15:42:49–15:49:02. 종료 코드 0, 0, 1)
+
+```text
+RESULT subject=dbz-eos measure=first-start group=kill seconds_to_first_record=12.52 note="an empty table, one row written right after the start; not a measure of its own"
+RESULT subject=dbz-eos measure=kill transactions=60000 records_per_transaction=4 killed_after_s=31.3 records_readable_before_restart=120280 catch_up_seconds=13.41 records=240001 distinct=240001 expected=240001 missing=0 duplicates=0 twice_c=0 twice_u=0 twice_d=0 twice_t=0 twice_r=0 most_copies=1 distinct_c=60000 distinct_u=60000 distinct_d=60000 distinct_t=60000 distinct_r=1 other_records=0 cgroup_memory_peak_mb=2224 load_tps=1206.229548
+RESULT ALL PARTS RAN
+RESULT subject=dbz-eos measure=first-start group=kill seconds_to_first_record=12.23 note="an empty table, one row written right after the start; not a measure of its own"
+RESULT subject=dbz-eos measure=kill transactions=60000 records_per_transaction=4 killed_after_s=31.5 records_readable_before_restart=119803 catch_up_seconds=13.27 records=240001 distinct=240001 expected=240001 missing=0 duplicates=0 twice_c=0 twice_u=0 twice_d=0 twice_t=0 twice_r=0 most_copies=1 distinct_c=60000 distinct_u=60000 distinct_d=60000 distinct_t=60000 distinct_r=1 other_records=0 cgroup_memory_peak_mb=2628 load_tps=1033.935896
+RESULT ALL PARTS RAN
+RESULT subject=dbz-eos measure=first-start group=kill seconds_to_first_record=12.12 note="an empty table, one row written right after the start; not a measure of its own"
+RESULT subject=dbz-eos measure=kill transactions=60000 records_per_transaction=4 killed_after_s=23.4 records_readable_before_restart=116679 catch_up_seconds=none records=240000 distinct=240000 expected=240001 missing=1 duplicates=0 twice_c=0 twice_u=0 twice_d=0 twice_t=0 twice_r=0 most_copies=1 distinct_c=60000 distinct_u=60000 distinct_d=60000 distinct_t=59999 distinct_r=1 other_records=0 cgroup_memory_peak_mb=2414 load_tps=840.787369
+FAIL  dbz-eos-kill: 1 of the expected records did not come
+RESULT SOME PARTS FAILED
+```
+
+
+### exactly-once의 강제 종료, 삭제 표식 없이
+
+`BUILD=0 DBZ_SETTINGS="tombstones.on.delete=false" ONLY="dbz-eos kill" sh experiments/debezium-compare/run.sh`를 세 번(15:49:02–15:54:03. 종료 코드 모두 0)
+
+```text
+RESULT subject=dbz-eos measure=first-start group=kill seconds_to_first_record=12.20 note="an empty table, one row written right after the start; not a measure of its own"
+RESULT subject=dbz-eos measure=kill transactions=60000 records_per_transaction=3 killed_after_s=20.2 records_readable_before_restart=87494 catch_up_seconds=13.05 records=180001 distinct=180001 expected=180001 missing=0 duplicates=0 twice_c=0 twice_u=0 twice_d=0 twice_t=0 twice_r=0 most_copies=1 distinct_c=60000 distinct_u=60000 distinct_d=60000 distinct_t=0 distinct_r=1 other_records=0 cgroup_memory_peak_mb=2376 load_tps=1568.136921
+RESULT ALL PARTS RAN
+RESULT subject=dbz-eos measure=first-start group=kill seconds_to_first_record=12.35 note="an empty table, one row written right after the start; not a measure of its own"
+RESULT subject=dbz-eos measure=kill transactions=60000 records_per_transaction=3 killed_after_s=22.9 records_readable_before_restart=88604 catch_up_seconds=12.96 records=180001 distinct=180001 expected=180001 missing=0 duplicates=0 twice_c=0 twice_u=0 twice_d=0 twice_t=0 twice_r=0 most_copies=1 distinct_c=60000 distinct_u=60000 distinct_d=60000 distinct_t=0 distinct_r=1 other_records=0 cgroup_memory_peak_mb=1991 load_tps=901.024528
+RESULT ALL PARTS RAN
+RESULT subject=dbz-eos measure=first-start group=kill seconds_to_first_record=12.19 note="an empty table, one row written right after the start; not a measure of its own"
+RESULT subject=dbz-eos measure=kill transactions=60000 records_per_transaction=3 killed_after_s=23.5 records_readable_before_restart=89294 catch_up_seconds=13.13 records=180001 distinct=180001 expected=180001 missing=0 duplicates=0 twice_c=0 twice_u=0 twice_d=0 twice_t=0 twice_r=0 most_copies=1 distinct_c=60000 distinct_u=60000 distinct_d=60000 distinct_t=0 distinct_r=1 other_records=0 cgroup_memory_peak_mb=2512 load_tps=1159.948532
+RESULT ALL PARTS RAN
+```
+
+
+## Step 8: 다시 판단하는 것의 측정 (`experiments/v09-rejudge/run.sh`)
+
+`KEEP_LOGS=1 sh experiments/v09-rejudge/run.sh` (2026-12-26 15:07:43–15:13:50, 종료 코드 0. 릴리스 빌드, PostgreSQL Sink, 설정은 기본값)
+
+```text
+RESULT conditions postgres=17.12 sink=postgresql commit=87ca2a7 host="Darwin arm64, 14 CPUs" settings=default
+RESULT big rows=1000000 write_seconds=0.89 first_row_after_commit_s=0.57 stored_after_commit_s=10.64 pipeline_peak_rss_mb=17 source_spill_txns=1 source_spill_count=3 source_spill_mb=160 logical_decoding_work_mem=64MB table_mb=57
+RESULT big rows=5000000 write_seconds=4.61 first_row_after_commit_s=1.16 stored_after_commit_s=50.52 pipeline_peak_rss_mb=17 source_spill_txns=1 source_spill_count=13 source_spill_mb=801 logical_decoding_work_mem=64MB table_mb=287
+RESULT snapshot rows=10000000 write_tps=500 snapshot_seconds=110.2 written_meanwhile=54814 slot_wal_at_end_mb=11.0 caught_up_after_s=0.9 table_mb=577
+RESULT snapshot rows=10000000 write_tps=2000 snapshot_seconds=119.8 written_meanwhile=240052 slot_wal_at_end_mb=47.6 caught_up_after_s=5.3 table_mb=589
+DONE
+```
+
 ## CI
 
 | 커밋 | 실행 | 결과 |
@@ -1060,3 +1368,4 @@ make verifier-check   PASS 62줄, FAIL 0줄   ALL PASS (47초)
 | `21c5670` (Step 2) | 51799447855 | `ops` 실패(`failed to bind host port 127.0.0.1:55534/tcp: address already in use`), 나머지 일곱 통과 |
 | `ff88a78` (Step 3) | 51807779337, 51807784215 | 여덟 작업 통과(두 실행 모두) |
 | `8cc4540` (Step 4, 5) | 51839932754, 51839928291 | 아홉 작업 통과(두 실행 모두. `kafka-cluster`가 처음 돌았다) |
+| `87ca2a7` (verifier의 질의) | 51850517194, 51850513275 | 아홉 작업 통과(두 실행 모두) |
