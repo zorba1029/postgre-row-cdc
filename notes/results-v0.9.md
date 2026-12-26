@@ -1360,6 +1360,78 @@ RESULT snapshot rows=10000000 write_tps=2000 snapshot_seconds=119.8 written_mean
 DONE
 ```
 
+## Step 8: 버전별 실행
+
+`make versions` (2026-12-26 15:54–18:49, `caffeinate -i` 안에서. 종료 코드 0. 커밋 `87ca2a7`의 코드)
+
+```text
+PASS  PostgreSQL 15 verifier-check (52 s): ALL PASS
+PASS  PostgreSQL 15 verify (638 s): ALL PASS: 4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi ddl load i7
+PASS  PostgreSQL 15 faults (482 s): ALL PASS: crash servers down net
+PASS  PostgreSQL 15 snapshot (265 s): ALL PASS: rows never ddl wait load i7 crash again
+PASS  PostgreSQL 15 ops (600 s): ALL PASS: config names metrics status idle kafka online tls ktls
+PASS  PostgreSQL 16 verifier-check (44 s): ALL PASS
+PASS  PostgreSQL 16 verify (621 s): ALL PASS: 4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi ddl load i7
+PASS  PostgreSQL 16 faults (524 s): ALL PASS: crash servers down net
+PASS  PostgreSQL 16 snapshot (279 s): ALL PASS: rows never ddl wait load i7 crash again
+PASS  PostgreSQL 16 ops (555 s): ALL PASS: config names metrics status idle kafka online tls ktls
+PASS  PostgreSQL 17 verifier-check (50 s): ALL PASS
+PASS  PostgreSQL 17 verify (633 s): ALL PASS: 4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi ddl load i7
+PASS  PostgreSQL 17 faults (506 s): ALL PASS: crash servers down net
+PASS  PostgreSQL 17 snapshot (268 s): ALL PASS: rows never ddl wait load i7 crash again
+PASS  PostgreSQL 17 ops (539 s): ALL PASS: config names metrics status idle kafka online tls ktls
+PASS  PostgreSQL 18 verifier-check (47 s): ALL PASS
+PASS  PostgreSQL 18 verify (632 s): ALL PASS: 4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi ddl load i7
+PASS  PostgreSQL 18 faults (507 s): ALL PASS: crash servers down net
+PASS  PostgreSQL 18 snapshot (277 s): ALL PASS: rows never ddl wait load i7 crash again
+PASS  PostgreSQL 18 ops (554 s): ALL PASS: config names metrics status idle kafka online tls ktls
+PASS  PostgreSQL 19 verifier-check (48 s): ALL PASS
+PASS  PostgreSQL 19 verify (635 s): ALL PASS: 4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi ddl load i7
+PASS  PostgreSQL 19 faults (499 s): ALL PASS: crash servers down net
+PASS  PostgreSQL 19 snapshot (274 s): ALL PASS: rows never ddl wait load i7 crash again
+PASS  PostgreSQL 19 ops (642 s): ALL PASS: config names metrics status idle kafka online tls ktls
+```
+
+`PG_VERSION=15 make disk-full` (종료 코드 0)
+
+```text
+PASS  slot: nobody read the slot; `cdc status --max-lag-bytes 8000000` warned after 4 transactions, the server invalidated the slot (max_slot_wal_keep_size=32MB) after 18, and the pipeline refuses to run (exit code 1)
+PASS  wal: nobody read the slot; `cdc status --max-lag-bytes 16000000` warned after 8 transactions; after 25 the source's disk was full (9 MB free): PANIC:  could not write to file "pg_wal/xlogtemp.276": No space left on device; the server ended (`cdc status` then: exit code 2); a pipeline started then tried 5 times and did not end; after space was made and the server was started again it stored everything, and the WAL the source keeps for the slot went from 54 MB to 0 MB
+PASS  state tables=4 source_rows=130000 events=130000 rebuilt_rows=130000 missing=0 extra=0 different=0
+PASS  sink: after 15 transactions the sink's /disk was full (0 MB free); the sink's server did not end; the pipeline started again 6 times and did not end: 6x sink stopped: db error: ERROR: could not extend file "base/N/N": No space left on device; the source kept up to 6 MB of WAL for it; after space was made it stored everything
+PASS  state tables=4 source_rows=90000 events=90000 rebuilt_rows=90000 missing=0 extra=0 different=0
+PASS  sinkdata: after 13 transactions the sink's /disk was full (0 MB free); the sink's server did not end; the pipeline started again 5 times and did not end: 5x sink stopped: db error: ERROR: could not extend file "base/N/N": No space left on device; the source kept up to 6 MB of WAL for it; after space was made it stored everything
+PASS  state tables=4 source_rows=80000 events=80000 rebuilt_rows=80000 missing=0 extra=0 different=0
+PASS  sinkdata: the sink's server reported the full disk to the pipeline (SQLSTATE 53100) and went on
+PASS  sinkwal: after 20 transactions the sink's /wal was full (0 MB free); the sink's server ended; the pipeline started again 6 times and did not end: 5x connection closed;1x sink stopped: connection closed; the source kept up to 6 MB of WAL for it; after space was made and the server was started again it stored everything
+PASS  state tables=4 source_rows=115000 events=115000 rebuilt_rows=115000 missing=0 extra=0 different=0
+PASS  sinkwal: the sink's server ended when it could not write its WAL; the pipeline tried again until the server was started
+PASS  broker: after 11 transactions the broker's disk was full (0 MB free); the broker ended; the pipeline started again 4 times and did not end: 3x asking for a topic: Meta data fetch error: BrokerTransportFailure (Local: Broker transport failure) [Some(BrokerTransportFailure)];1x sink stopped: the sink did not answer `commit` within N s; the source kept up to 4 MB of WAL for it; after space was made and the broker was started again it stored everything
+PASS  kafka topics=4 partitions=4 records=65000 events=65000 schemas=1 position=0/3443B48 uncommitted=675 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  state tables=4 source_rows=65000 events=65000 rebuilt_rows=65000 missing=0 extra=0 different=0
+ALL PASS: slot wal sink sinkdata sinkwal broker
+```
+
+`PG_VERSION=19 make disk-full` (종료 코드 0)
+
+```text
+PASS  slot: nobody read the slot; `cdc status --max-lag-bytes 8000000` warned after 4 transactions, the server invalidated the slot (max_slot_wal_keep_size=32MB) after 17, and the pipeline refuses to run (exit code 1)
+PASS  wal: nobody read the slot; `cdc status --max-lag-bytes 16000000` warned after 8 transactions; after 24 the source's disk was full (10 MB free): PANIC:  could not write to file "pg_wal/xlogtemp.274": No space left on device; the server ended (`cdc status` then: exit code 2); a pipeline started then tried 5 times and did not end; after space was made and the server was started again it stored everything, and the WAL the source keeps for the slot went from 52 MB to 0 MB
+PASS  state tables=4 source_rows=125000 events=125000 rebuilt_rows=125000 missing=0 extra=0 different=0
+PASS  sink: after 15 transactions the sink's /disk was full (0 MB free); the sink's server did not end; the pipeline started again 6 times and did not end: 5x sink stopped: db error: ERROR: could not extend file "base/N/N_vm": No space left on device;1x sink stopped: db error: ERROR: could not extend file "base/N/N": No space left on device; the source kept up to 6 MB of WAL for it; after space was made it stored everything
+PASS  state tables=4 source_rows=90000 events=90000 rebuilt_rows=90000 missing=0 extra=0 different=0
+PASS  sinkdata: after 14 transactions the sink's /disk was full (0 MB free); the sink's server did not end; the pipeline started again 6 times and did not end: 5x sink stopped: db error: ERROR: could not extend file "base/N/N_vm": No space left on device;1x sink stopped: db error: ERROR: could not extend file "base/N/N": No space left on device; the source kept up to 6 MB of WAL for it; after space was made it stored everything
+PASS  state tables=4 source_rows=85000 events=85000 rebuilt_rows=85000 missing=0 extra=0 different=0
+PASS  sinkdata: the sink's server reported the full disk to the pipeline (SQLSTATE 53100) and went on
+PASS  sinkwal: after 19 transactions the sink's /wal was full (0 MB free); the sink's server ended; the pipeline started again 6 times and did not end: 5x connection closed;1x sink stopped: connection closed; the source kept up to 6 MB of WAL for it; after space was made and the server was started again it stored everything
+PASS  state tables=4 source_rows=110000 events=110000 rebuilt_rows=110000 missing=0 extra=0 different=0
+PASS  sinkwal: the sink's server ended when it could not write its WAL; the pipeline tried again until the server was started
+PASS  broker: after 11 transactions the broker's disk was full (0 MB free); the broker ended; the pipeline started again 4 times and did not end: 3x asking for a topic: Meta data fetch error: BrokerTransportFailure (Local: Broker transport failure) [Some(BrokerTransportFailure)];1x sink stopped: the sink did not answer `commit` within N s; the source kept up to 4 MB of WAL for it; after space was made and the broker was started again it stored everything
+PASS  kafka topics=4 partitions=4 records=65000 events=65000 schemas=1 position=0/36D92E8 uncommitted=704 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  state tables=4 source_rows=65000 events=65000 rebuilt_rows=65000 missing=0 extra=0 different=0
+ALL PASS: slot wal sink sinkdata sinkwal broker
+```
+
 ## CI
 
 | 커밋 | 실행 | 결과 |
@@ -1369,3 +1441,4 @@ DONE
 | `ff88a78` (Step 3) | 51807779337, 51807784215 | 여덟 작업 통과(두 실행 모두) |
 | `8cc4540` (Step 4, 5) | 51839932754, 51839928291 | 아홉 작업 통과(두 실행 모두. `kafka-cluster`가 처음 돌았다) |
 | `87ca2a7` (verifier의 질의) | 51850517194, 51850513275 | 아홉 작업 통과(두 실행 모두) |
+| `c3ba0f8` (Step 6–8) | 51927026242, 51927021325 | 아홉 작업 통과(두 실행 모두) |

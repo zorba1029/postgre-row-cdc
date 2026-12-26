@@ -392,3 +392,21 @@ Sink의 수명 하나(여섯 주기)의 끝에 PostgreSQL Sink는 4.0 GB(이벤�
 
 - 3.9는 첫 판단의 자료를 "3.2의 큰 트랜잭션 측정"이라 했으나, 커밋 뒤의 지연과 원본의 디스크 넘침은 `make stages`가 재지 않는다. 따로 스크립트를 썼다.
 - 둘째 판단은 Debezium의 증분 스냅샷과 비교하지 않고 했다.
+
+### 확인한 것
+
+- 세 판단의 측정: `results-v0.9.md`(Step 8, `experiments/v09-rejudge/run.sh`의 결과 줄).
+- `make versions`: PostgreSQL 15–19 각각에서 `verifier-check`, 줄인 `verify`, `faults`, `snapshot`, `ops`가 통과했다(25개, 약 2시간 55분).
+- `PG_VERSION=15 make disk-full`, `PG_VERSION=19 make disk-full`: 여섯 부분 통과(각 PASS 14줄). Step 5는 17에서만 돌렸었다.
+- CI의 아홉 작업(커밋 `c3ba0f8`, 두 실행).
+
+### 실행하지 않은 것
+
+- `make kafka-cluster`, `make kafka-sink`, `make kafka-faults`는 PostgreSQL 17에서만 돌렸다(CI와 Step 4). `make versions`가 버전마다 도는 것은 위의 다섯이다.
+- `make disk-full`은 PostgreSQL 16과 18에서 돌리지 않았다.
+- 판단의 측정은 한 번씩이고 PostgreSQL Sink뿐이다. 스냅샷 동안의 쓰기는 초당 500건과 2,000건의 두 가지다.
+- 72시간 실행(Step 6)은 이 기록 뒤에 시작한다. 끝나면 Step 6의 항목과 `results-v0.9.md`에 더한다.
+
+### 실수
+
+- `make versions`는 버전을 차례로 돈다(약 3시간). 스크립트들이 포트와 컨테이너의 이름, 로그의 자리를 고정해 쓰므로 버전을 동시에 돌릴 수 없다. 실행마다 포트 범위를 받게 하면 두세 벌을 함께 돌릴 수 있다: 이 Phase에서는 하지 않았다.
