@@ -221,7 +221,7 @@ impl Connector for KafkaConnector {
             );
             Ok::<_, Error>((found?, recorded?))
         };
-        let (found, recorded) = match read.await {
+        let (mut found, recorded) = match read.await {
             Ok(found) => found,
             Err(e) => {
                 if e.is_transient() {
@@ -247,6 +247,30 @@ impl Connector for KafkaConnector {
         let source = self.source.as_ref().expect("set above");
         let (id, timeline) = source_postgres::identity(source).await?;
         self.publication = Some(publication(source).await?);
+        let slot = source_postgres::slot_state(source).await?;
+        // A slot ahead of the sink ends the pipeline for good. It is no verdict while the
+        // broker holds a commit it has accepted and not made readable: the position read
+        // above is then the one before. The end of the topic is asked for first and the
+        // position read again after it: what was settled then can be read now.
+        let confirmed = slot.as_ref().and_then(|s| s.confirmed);
+        if let (Some(record), Some(confirmed)) = (&found, confirmed) {
+            if confirmed > record.lsn {
+                if sink_kafka::unsettled(self.config.clone()).await? {
+                    return Err(Error::transient(format!(
+                        "replication slot {} is at {}, ahead of the position {} that can be \
+                         read from the sink, and a transaction of the sink has not ended: \
+                         the brokers have not made its records readable yet",
+                        cdc_core::slot(),
+                        cdc_core::lsn(confirmed),
+                        cdc_core::lsn(record.lsn)
+                    )));
+                }
+                found = sink_kafka::stored(self.config.clone()).await?;
+                if let Some(record) = &found {
+                    self.claim.check(&record.owner)?;
+                }
+            }
+        }
         let sink = match &found {
             None => SinkState::Uninitialised,
             Some(record) => {
@@ -259,7 +283,7 @@ impl Connector for KafkaConnector {
         Ok(StartState {
             source: id,
             timeline,
-            slot: source_postgres::slot_state(source).await?,
+            slot,
             wal_end: source_postgres::wal_end(source).await?,
             sink,
         })

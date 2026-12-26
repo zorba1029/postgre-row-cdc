@@ -1460,6 +1460,51 @@ ALL PASS: slot wal sink sinkdata sinkwal broker
 
 합계: 통과한 주기 9, 13,464초(72시간의 5.2%), 모든 주기에서 `duplicated=0 position_back=0 journal_unknown=0 unmade=0`, `INTERRUPTED`와 `NOTE` 0줄. 이 기록은 72시간의 판정이 아니다.
 
+## 시작 검사의 수정: `make kafka-cluster ONLY=unsettled` (2026-12-27)
+
+수정 전의 바이너리(`BIN=target/old-bin ONLY=unsettled sh scripts/kafka-cluster.sh`; `apps/cdc/src/kafka.rs`만 수정 전). 실패(기대한 것):
+
+```
+PASS  start: three brokers, the topics of the sink with three replicas; the pipeline stores the load
+FAIL  unsettled: the pipeline ended while the commit could not be read: 2026-12-27 00:12:00.270 ERROR cdc: replication slot unsettled_slot is at 0/1EB9540, ahead of the sink checkpoint 0/1BFAB10: changes between the two were confirmed without being stored and may be missing
+```
+
+수정한 바이너리(`ONLY=unsettled sh scripts/kafka-cluster.sh`). 통과:
+
+```
+PASS  start: three brokers, the topics of the sink with three replicas; the pipeline stores the load
+PASS  unsettled: a commit the brokers had accepted and not made readable (the sink read 0/1C00D88, the slot was at 0/1EB7450): the second pipeline waited (5 starts given up) and went on from 0/1EB7450 when the markers were written
+PASS  load: 5 runs; the pipeline restarted 0 times
+PASS  kafka topics=47 partitions=135 records=20037 events=19829 schemas=137 position=0/278F760 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  state tables=44 source_rows=15922 events=19829 rebuilt_rows=15922 missing=0 extra=0 different=0
+PASS  events from=0/19999D0 upto=0/278F760 reference_transactions=2378 reference_events=19829 sink_transactions=2378 sink_events=19829 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  journal transactions=2768 committed=2378 rolled_back=390 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  schemas tables=44 versions=137 events=19829 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+```
+
+전체(`BIN=target/cluster-bin KILLS=1 ROLLS=1 sh scripts/kafka-cluster.sh`, 수정한 바이너리, 종료 코드 0):
+
+```
+PASS  start: three brokers, the topics of the sink with three replicas; the pipeline stores the load
+PASS  leader: the leader of a partition of cluster.public.orders killed and started again 1 times (nodes 3); the pipeline started again 1 times: 1x sink stopped: the sink did not answer `commit` within N s attempt=N
+PASS  coordinator: the coordinator of the pipeline's transactions killed and started again 1 times (nodes 2); the pipeline started again 1 times: 1x sink stopped: creating a topic: Admin operation error: OperationTimedOut (Local: Timed out) [None] attempt=N
+PASS  two: two of three brokers down for 45 s (the sink was at 0/2D5E358); the pipeline started again 3 times meanwhile and went on when they were back: 3x asking for the end of a partition: Meta data fetch error: OperationTimedOut (Local: Timed out) [Some(OperationTimedOut)] attempt=N;1x sink stopped: the sink did not answer `commit` within N s attempt=N;1x asking for the end of a partition: Meta data fetch error: DestroyBroker (Local: Broker handle destroyed without termination) [Some(DestroyBr
+PASS  two, after the survivor was restarted: two of three brokers down for 45 s (the sink was at 0/356FB60); the pipeline started again 1 times meanwhile and went on when they were back: 1x sink stopped: committing: Timed out waiting for operation to finish, retry call to resume [_TIMED_OUT fatal=false retriable=true requires_ab;1x asking for the end of a partition: Meta data fetch error: OperationTimedOut (Local: Timed out) [Some(OperationTimedOut)] attempt=N
+PASS  minisr: with min.insync.replicas=3 and node 1 down the pipeline started again 1 times (the sink was at 0/4771FE0) and went on when the node was back: 1x sink stopped: the sink did not answer `commit` within N s attempt=N;1x opening the sink: Failed to initialize Producer ID: Broker: Producer attempted to update a transaction while another concurrent operation on
+PASS  unsettled: a commit the brokers had accepted and not made readable (the sink read 0/5378FB8, the slot was at 0/55E3130): the second pipeline waited (5 starts given up) and went on from 0/55E3130 when the markers were written
+PASS  rolling: each broker stopped and started in turn, 1 times; the pipeline started again 2 times: 1x sink stopped: creating a topic: cluster.public.load_rN_sN: InvalidReplicationFactor (Broker: Invalid replication factor): N replicas need th;1x sink stopped: creating a topic: cluster.public.load_rN_sN_log: InvalidReplicationFactor (Broker: Invalid replication factor): N replicas nee
+PASS  load: 29 runs; the pipeline restarted 13 times
+PASS  kafka topics=241 partitions=717 records=122085 events=121027 schemas=819 position=0/64A21C8 uncommitted=826 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  state tables=238 source_rows=98358 events=121027 rebuilt_rows=98358 missing=0 extra=0 different=0
+PASS  events from=0/19999D0 upto=0/64A21C8 reference_transactions=13676 reference_events=121027 sink_transactions=13676 sink_events=121027 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  journal transactions=15978 committed=13674 rolled_back=2304 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  schemas tables=238 versions=819 events=121027 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  snapshot: 238 tables asked for again and read with node 3 killed meanwhile (all read before the kill: no; 2 restarts of the pipeline)
+PASS  kafka topics=241 partitions=717 records=421873 events=419863 schemas=819 position=0/7A6DF68 uncommitted=826 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  snapshot tables=238 done=238 reads=198359 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  state tables=238 source_rows=198360 events=419863 rebuilt_rows=198360 missing=0 extra=0 different=0
+```
+
 ## CI
 
 | 커밋 | 실행 | 결과 |
@@ -1473,3 +1518,5 @@ ALL PASS: slot wal sink sinkdata sinkwal broker
 | `4b713d0` (Step 8, 버전별 실행) | 51931409685 | 아홉 작업 통과 |
 | `4b713d0` (Step 8, 버전별 실행) | 51931413482 | `kafka-cluster` 실패(`leader`에서 죽인 브로커를 다시 시작할 때 `failed to bind host port 127.0.0.1:55606/tcp: address already in use`, `FAIL  leader: node 2 did not start again`), 나머지 여덟 통과. 실패한 작업만 다시 실행해 통과 |
 | `2999c76` (72시간 실행을 Phase 10으로, 브로커 다시 시작의 재시도) | 51958231588, 51958226742 | 아홉 작업 통과(두 실행 모두) |
+| `91bfa96` (CI 결과의 기록) | 51961757779 | `kafka-cluster` 실패(`FAIL  minisr: the pipeline ended: … replication slot row_lab_slot is at 0/5097628, ahead of the sink checkpoint 0/50974F0 …`), 나머지 여덟 통과. 새 결함: `dev-log-v0.9.md` |
+| `91bfa96` (CI 결과의 기록) | 51961753231 | `kafka-faults` 실패(`kafka … duplicated=1 … position_back=1 …`), 나머지 여덟 통과. 알려진 결함(표식 없이 완료된 트랜잭션)의 두 번째 |

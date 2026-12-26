@@ -12,6 +12,10 @@
 #                that was restarted just before (a Java producer waited without an end there)
 #   minisr       min.insync.replicas is 3 and one broker is killed: the brokers refuse what
 #                the pipeline sends until the third is back
+#   unsettled    a commit that the brokers have accepted and cannot finish (its markers wait
+#                for min.insync.replicas): a second pipeline with a slot and a sink of its
+#                own must wait at its start, not end because its slot is ahead of the
+#                position that can be read (crates/sink-kafka/tests/unsettled.rs)
 #   rolling      each broker in turn is stopped and started, ROLLS times
 #   snapshot     every table is asked for again (`cdc snapshot --all`), and the leader of a
 #                partition is killed while they are read
@@ -31,7 +35,7 @@ SOURCE_PORT=55601
 SINK_PORT=55602
 KAFKA_PORT=55605
 LOAD_SEED=${LOAD_SEED:-1}
-ONLY=${ONLY:-"leader coordinator two minisr rolling snapshot"}
+ONLY=${ONLY:-"leader coordinator two minisr unsettled rolling snapshot"}
 KILLS=${KILLS:-3}
 ROLLS=${ROLLS:-3}
 DOWN_SECS=${DOWN_SECS:-45}
@@ -248,6 +252,95 @@ if wants minisr; then
   sleep 5
   recovered minisr 180
   pass "minisr: with min.insync.replicas=3 and node $victim down the pipeline started again $during times (the sink was at $before) and went on when the node was back: $(reasons "$from")"
+fi
+
+if wants unsettled; then
+  # A pipeline of its own: one empty table, its own slot, its own sink in the same brokers.
+  # The pipeline under load goes on meanwhile and is not looked at here.
+  usink=kafka://$KAFKA_BROKERS/unsettled
+  ucdc() { CDC_SLOT=unsettled_slot CDC_PUBLICATION=unsettled_pub CDC_SINK_URL=$usink "$bin/cdc" "$@"; }
+  uposition() {
+    VERIFIER_SLOT=unsettled_slot VERIFIER_KAFKA_URL=$usink "$bin/verifier" kafka position 2>/dev/null |
+      sed -n 's/.* lsn=\([^ ]*\) .*/\1/p'
+  }
+  q "CREATE TABLE unsettled_t(id int PRIMARY KEY);
+     CREATE PUBLICATION unsettled_pub FOR TABLE unsettled_t;
+     GRANT SELECT ON unsettled_t TO cdc_replicator"
+  ucdc setup sink >"$logs/unsettled.setup" 2>&1 || fail "unsettled: the sink was not set up: $(tail -n 1 "$logs/unsettled.setup")"
+  # Not `ucdc &`: that would be a shell, and the signal below would end the shell only.
+  CDC_SLOT=unsettled_slot CDC_PUBLICATION=unsettled_pub CDC_SINK_URL=$usink "$bin/cdc" >"$logs/unsettled.first" 2>&1 &
+  up=$!
+  pids="$pids $up"
+  first=""
+  for _ in $(seq 1 180); do
+    kill -0 "$up" 2>/dev/null || fail "unsettled: the second pipeline ended: $(grep -v DEBUG "$logs/unsettled.first" | tail -n 1 | cut -c1-300)"
+    grep -q "consumer ready mode=streaming" "$logs/unsettled.first" && first=yes && break
+    sleep 1
+  done
+  [ -n "$first" ] || fail "unsettled: the second pipeline did not come to its stream in 180 s"
+  sleep 2
+  kill -TERM "$up"
+  wait "$up" 2>/dev/null || :
+  first=$(uposition)
+  [ -n "$first" ] || fail "unsettled: the position of the second sink cannot be read"
+  # Two of three replicas in sync, and two are asked for: the record below is accepted.
+  victim=3
+  node_kill "$victim"
+  sleep 15
+  for _ in $(seq 1 60); do
+    [ "$(q "SELECT active FROM pg_replication_slots WHERE slot_name = 'unsettled_slot'")" = f ] && break
+    sleep 1
+  done
+  # What the pipeline does after a commit that was answered: the slot is told the position.
+  ahead=$(q "SELECT end_lsn FROM pg_replication_slot_advance('unsettled_slot', pg_current_wal_lsn())")
+  [ "$(q "SELECT '$ahead'::pg_lsn > '$first'::pg_lsn")" = t ] || fail "unsettled: the slot was not moved beyond $first (it is at $ahead)"
+  mkdir "$logs/unsettled.d"
+  UNSETTLED_SINK=$usink UNSETTLED_SLOT=unsettled_slot UNSETTLED_LSN=$ahead UNSETTLED_DIR=$logs/unsettled.d \
+    cargo test --locked -p sink-kafka --test unsettled -- --nocapture >"$logs/unsettled.test" 2>&1 &
+  ut=$!
+  pids="$pids $ut"
+  for _ in $(seq 1 600); do
+    [ -e "$logs/unsettled.d/sent" ] && break
+    kill -0 "$ut" 2>/dev/null || fail "unsettled: the record was not written: $(grep -v '^ *$' "$logs/unsettled.test" | tail -n 3 | cut -c1-300)"
+    sleep 1
+  done
+  [ -e "$logs/unsettled.d/sent" ] || fail "unsettled: the record was not written in 600 s"
+  kafka configs --alter --entity-type topics --entity-name unsettled.checkpoint --add-config min.insync.replicas=3 \
+    >"$logs/unsettled.config" 2>&1 || fail "unsettled: min.insync.replicas was not set: $(tail -n 1 "$logs/unsettled.config")"
+  sleep 3
+  touch "$logs/unsettled.d/raised"
+  wait "$ut" || fail "unsettled: the state was not made: $(grep -v '^ *$' "$logs/unsettled.test" | grep -v '^test result\|^error' | tail -n 3 | cut -c1-400)"
+  [ "$(uposition)" = "$first" ] || fail "unsettled: the position that can be read is $(uposition), not $first"
+  # The start check: the slot is ahead of what can be read, and that is no verdict now.
+  CDC_SLOT=unsettled_slot CDC_PUBLICATION=unsettled_pub CDC_SINK_URL=$usink "$bin/cdc" >"$logs/unsettled.second" 2>&1 &
+  up=$!
+  pids="$pids $up"
+  sleep 20
+  kill -0 "$up" 2>/dev/null || fail "unsettled: the pipeline ended while the commit could not be read: $(grep -v DEBUG "$logs/unsettled.second" | tail -n 1 | cut -c1-300)"
+  waited=$(grep -c "a transaction of the sink has not ended" "$logs/unsettled.second" || :)
+  [ "$waited" -gt 0 ] || fail "unsettled: the pipeline did not say that it waits for a transaction of the sink"
+  kafka configs --alter --entity-type topics --entity-name unsettled.checkpoint --delete-config min.insync.replicas \
+    >>"$logs/unsettled.config" 2>&1 || fail "unsettled: min.insync.replicas was not set back: $(tail -n 1 "$logs/unsettled.config")"
+  reached=""
+  for _ in $(seq 1 120); do
+    kill -0 "$up" 2>/dev/null || fail "unsettled: the pipeline ended when the commit could be read: $(grep -v DEBUG "$logs/unsettled.second" | tail -n 1 | cut -c1-300)"
+    now=$(uposition)
+    [ -n "$now" ] && [ "$(q "SELECT '$now'::pg_lsn >= '$ahead'::pg_lsn")" = t ] && grep -q "consumer ready" "$logs/unsettled.second" && reached=yes && break
+    sleep 1
+  done
+  [ -n "$reached" ] || fail "unsettled: the pipeline did not go on from $ahead within 120 s (the sink is at ${now:-an unknown position})"
+  kill -TERM "$up"
+  wait "$up" 2>/dev/null || :
+  for _ in $(seq 1 60); do
+    [ "$(q "SELECT active FROM pg_replication_slots WHERE slot_name = 'unsettled_slot'")" = f ] && break
+    sleep 1
+  done
+  q "SELECT pg_drop_replication_slot('unsettled_slot')" >/dev/null
+  q "DROP PUBLICATION unsettled_pub; DROP TABLE unsettled_t"
+  node_start "$victim" || fail "unsettled: node $victim did not start again"
+  whole unsettled 180
+  recovered unsettled 300
+  pass "unsettled: a commit the brokers had accepted and not made readable (the sink read $first, the slot was at $ahead): the second pipeline waited ($waited starts given up) and went on from $ahead when the markers were written"
 fi
 
 if wants rolling; then

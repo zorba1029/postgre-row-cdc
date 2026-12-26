@@ -25,5 +25,5 @@ pub use names::table_topic;
 pub use partition::partition_of;
 pub use position::Position;
 pub use progress::Recorded;
-pub use reader::{snapshots, stored, tail, Record};
+pub use reader::{snapshots, stored, tail, unsettled, Record};
 pub use sink::{initialise, KafkaSink};

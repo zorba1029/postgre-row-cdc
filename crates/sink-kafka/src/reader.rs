@@ -45,6 +45,10 @@ impl ClientContext for Reading {
 impl ConsumerContext for Reading {}
 
 fn consumer(config: &Config) -> Result<BaseConsumer<Reading>, Error> {
+    consumer_of(config, "read_committed")
+}
+
+fn consumer_of(config: &Config, isolation: &str) -> Result<BaseConsumer<Reading>, Error> {
     let mut client = ClientConfig::new();
     client
         .set("bootstrap.servers", &config.brokers)
@@ -52,7 +56,7 @@ fn consumer(config: &Config) -> Result<BaseConsumer<Reading>, Error> {
         .set("group.id", "pg-row-cdc-sink-control")
         .set("enable.auto.commit", "false")
         .set("enable.partition.eof", "true")
-        .set("isolation.level", "read_committed");
+        .set("isolation.level", isolation);
     for (name, value) in config.connection() {
         client.set(name, value);
     }
@@ -225,6 +229,33 @@ pub async fn stored(config: Arc<Config>) -> Result<Option<Position>, Error> {
     spawn_blocking(move || last_position(&config))
         .await
         .map_err(|e| Error::transient(format!("reading the position record: {e}")))?
+}
+
+/// Whether the topic of the position holds records after the last one a consumer of
+/// committed records can read: a transaction that is open, or one whose commit the broker
+/// has accepted and whose end it has not written to the partition yet.
+///
+/// A commit is answered when the coordinator has recorded it; the markers that make the
+/// records readable follow, and wait as long as the partition has fewer replicas in sync
+/// than `min.insync.replicas` asks for. Until then the position that can be read is the
+/// one before, and the pipeline has already told the source the newer one. Seen in CI on
+/// three brokers with one killed during a commit (notes/dev-log-v0.9.md).
+fn position_unsettled(config: &Config) -> Result<bool, Error> {
+    let topic = config.checkpoint_topic();
+    let Some(readable) = ends(&consumer(config)?, &topic)? else {
+        return Ok(false);
+    };
+    let Some(written) = ends(&consumer_of(config, "read_uncommitted")?, &topic)? else {
+        return Ok(false);
+    };
+    Ok(written[0].1 > readable[0].1)
+}
+
+/// See [`position_unsettled`].
+pub async fn unsettled(config: Arc<Config>) -> Result<bool, Error> {
+    spawn_blocking(move || position_unsettled(&config))
+        .await
+        .map_err(|e| Error::transient(format!("reading the end of the position's topic: {e}")))?
 }
 
 /// The value of every committed record of the schema topic, oldest first.
