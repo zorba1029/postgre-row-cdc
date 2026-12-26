@@ -1533,6 +1533,84 @@ PASS  journal transactions=2768 committed=2378 rolled_back=390 unknown=0 missing
 PASS  schemas tables=44 versions=137 events=19824 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
 ```
 
+같은 바이너리로 전체. `make kafka-faults BIG_ROWS=100000`, 종료 코드 0:
+
+```
+PASS  crash: the pipeline died at four points and by a signal, and went on each time
+PASS  servers: walsender ended, source restarted with 1 transactions open, broker restarted (0 restarts of the pipeline) and killed (0); 2 restarts so far
+PASS  down: broker unreachable for 60 s, the pipeline stayed and went on afterwards (3 restarts meanwhile)
+PASS  net source: silent both ways, one way each, 300 ms late, 20 kB/s, reset; 9 restarts so far
+PASS  net sink: silent both ways, one way each, 300 ms late, 20 kB/s, reset; 12 restarts so far
+PASS  two: a second pipeline opened the sink of a pipeline that was frozen; when that one woke up it ended as superseded (exit code 1), and the second went on
+PASS  big: 100000 rows in one transaction while the broker was frozen for 40 s; stored 48 s after the transaction, 3 restarts; peak RSS 93 MB while frozen, 94 MB in all
+PASS  load: 29 runs, 4 reconnects of its sessions, 0 transactions with unknown outcome; the pipeline restarted 16 times
+PASS  kafka topics=239 partitions=711 records=222064 events=221006 schemas=817 position=0/7693A90 uncommitted=404 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  state tables=236 source_rows=198360 events=221006 rebuilt_rows=198360 missing=0 extra=0 different=0
+PASS  events from=0/19999D0 upto=0/7693A90 reference_transactions=13673 reference_events=221006 sink_transactions=13673 sink_events=221006 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  journal transactions=15978 committed=13672 rolled_back=2306 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  schemas tables=236 versions=817 events=221006 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  snapshot: 236 tables asked for again while the pipeline committed (the request opened the sink 2 time(s)); the pipeline killed and the broker restarted while they were read at 100 kB/s (1 snapshots of a table given up, 0 restarts of the pipeline after the broker's)
+PASS  kafka topics=239 partitions=711 records=622072 events=620068 schemas=817 position=0/8A44D10 uncommitted=560 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  snapshot tables=236 done=236 reads=298513 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  state tables=236 source_rows=298513 events=620068 rebuilt_rows=298513 missing=0 extra=0 different=0
+ALL PASS: crash servers down net two big snapshot
+```
+
+`make kafka-sink`, 종료 코드 0:
+
+```
+PASS  contract: 11 scenarios on the broker: commit, what is not committed, a position that moved, one writer, a transaction open for too long, schema versions, partitions and TRUNCATE, a sink that was not set up, a record that is too large, two tables for one topic, the record of snapshots
+PASS  new: rounds=20 refused=0 written=5220 read=5220 missing=0 missing_first_of_topic=0; topics of 64 partitions created inside the transaction that wrote to them, the broker on 0.25 CPU; it turned down 3826 requests for a partition it had not opened yet, and the client assumed nothing
+PASS  setup: two compacted topics and the first position record at the slot's position 0/1999998; a second setup changes nothing; a sink that was not set up, a prefix with a dot and a broker that does not answer (5 s) are refused
+PASS  events: 46 events of three tables in topics of 3 partitions; no key and partition 0 for identity FULL; 30 keys in the partitions Kafka's Java client chooses; a changed key is one event under the old key; order within each partition; TRUNCATE once in every partition; a changed schema is version 2, once
+PASS  crash: the pipeline ended at each of the four points and the next run went on: 28 events are read, none twice; before the commit none of them was read, after it all; the 6 events of the commit that was interrupted are in the log twice for a consumer that does not ask for committed records; the verifier refuses to read while that transaction is open
+PASS  crash: kafka topics=5 partitions=9 records=28 events=28 schemas=2 position=0/19E9118 uncommitted=7 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  batch: 40 waiting source transactions of 25 rows were 40 Kafka transactions with CDC_BATCH_ROWS=1 and 1 with the default of 1000; 4000 events are read, none twice; a limit of 0 is refused
+PASS  one: a pipeline whose sink another pipeline opened ended as superseded at its next commit, at its next idle advance, and at its restart before opening the sink; it did not start again and did not write the position record; the next pipeline went on and no event is read twice
+PASS  multi: 4 rows of 26 typed columns; a transaction over three kinds of identity in order (orders UPDATE, order_items UPDATE, order_items UPDATE, accounts UPDATE, accounts UPDATE, order_items DELETE, accounts DELETE); TRUNCATE of two published tables as two events, each in every partition
+PASS  multi: kafka topics=7 partitions=15 records=27 events=21 schemas=4 position=0/19A1838 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  multi: events from=0/199C328 upto=0/19A1838 reference_transactions=5 reference_events=21 sink_transactions=5 sink_events=21 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  multi: state tables=4 source_rows=2 events=21 rebuilt_rows=2 missing=0 extra=0 different=0; schemas tables=4 versions=4 events=21 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  load (1 partition(s)): load seed=1 run=1 sessions=6 transactions=1800 committed=1544 rolled_back=256 failed=29 unknown=0 reconnects=0 ddl=55 seconds=8.6
+PASS  load (1 partition(s)): kafka topics=19 partitions=19 records=186797 events=186797 schemas=71 position=0/44C2F58 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  load (1 partition(s)): state tables=16 source_rows=184303 events=186797 rebuilt_rows=184303 missing=0 extra=0 different=0
+PASS  load (1 partition(s)): events from=0/19999D0 upto=0/44C2F58 reference_transactions=1418 reference_events=186797 sink_transactions=1418 sink_events=186797 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  load (1 partition(s)): journal transactions=1674 committed=1418 rolled_back=256 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  load (1 partition(s)): 13 not delivered, 66 changed keys, 45 TRUNCATE, 16 tables; schemas tables=16 versions=71 events=186797 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  load (3 partition(s)): load seed=1 run=1 sessions=6 transactions=1800 committed=1555 rolled_back=245 failed=18 unknown=0 reconnects=0 ddl=55 seconds=8.9
+PASS  load (3 partition(s)): kafka topics=19 partitions=51 records=186790 events=186700 schemas=71 position=0/455CF48 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  load (3 partition(s)): state tables=16 source_rows=184189 events=186700 rebuilt_rows=184189 missing=0 extra=0 different=0
+PASS  load (3 partition(s)): events from=0/19999D0 upto=0/455CF48 reference_transactions=1429 reference_events=186700 sink_transactions=1429 sink_events=186700 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  load (3 partition(s)): journal transactions=1674 committed=1429 rolled_back=245 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  load (3 partition(s)): 15 not delivered, 70 changed keys, 45 TRUNCATE, 16 tables; schemas tables=16 versions=71 events=186700 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  undamaged: kafka topics=6 partitions=12 records=94 events=92 schemas=3 position=0/199D470 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  an event that is in its partition twice is reported: duplicated=1
+PASS  an event that is also in another partition is reported: misplaced=1 split=1, as read twice, and as out of order behind the later events of that partition
+PASS  an event of an earlier transaction after a later one is reported: misordered=2
+PASS  a record whose key is not the key of its event is reported: malformed=1
+PASS  a TRUNCATE that is not in every partition is reported: truncate_copies=1
+PASS  a copy with another content that was never committed is reported: changed=1 (and not as read twice)
+PASS  a transaction that is open is not read past: exit code 2 until the broker ended it
+PASS  a schema version that is recorded twice is reported: schema_twice=1
+PASS  an event beyond the position the sink recorded is reported: ahead=1
+PASS  a position that moved back is reported: position_back=1
+PASS  snapshot: run 1 before the slot (638 transactions), run 2 during the snapshot (528 of 636 in the stream), run 3 after it (636); 21963 READ events of 20 tables in 3 partitions, up to 33 chunks a table; the first start began again 0 time(s) for tables that DDL kept changing
+PASS  snapshot: kafka topics=31 partitions=87 records=68432 events=68260 schemas=71 position=0/2EAAC40 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  snapshot: state tables=28 source_rows=66232 events=68260 rebuilt_rows=66232 missing=0 extra=0 different=0
+PASS  snapshot: snapshot tables=20 done=20 reads=21963 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  snapshot: journal transactions=1484 committed=1274 rolled_back=210 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0 before_snapshot=746
+PASS  snapshot: journal transactions=740 committed=636 rolled_back=104 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  snapshot: events from=0/28A0110 upto=0/2EAAC40 reference_transactions=636 reference_events=19563 sink_transactions=636 sink_events=19563 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  snapshot: schemas tables=28 versions=71 events=68260 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  snapshot: `cdc snapshot public.orders accounts` on a Kafka sink: the running pipeline ended as superseded, the next one ended after the first chunk, the third read both tables again (5 SNAPSHOT_BEGIN, 4 SNAPSHOT_END in all); one row in its partition: INSERT:1 READ:0 UPDATE:9 
+PASS  snapshot: kafka topics=31 partitions=87 records=145365 events=145183 schemas=71 position=0/2EC2198 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  snapshot: state tables=28 source_rows=66283 events=145183 rebuilt_rows=66283 missing=0 extra=0 different=0
+PASS  snapshot: snapshot tables=20 done=20 reads=98829 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  snapshot: events from=0/2EBEDF8 upto=0/2EC2198 reference_transactions=4 reference_events=57 sink_transactions=2 sink_events=52 missing=0 extra=0 different=0 misordered=0 before_snapshot=5
+PASS  snapshot: a SNAPSHOT_END that is in one partition only is reported: snapshot_copies=1, and by `verifier snapshot` on the copy: snapshot tables=20 done=20 reads=98829 unpaired=1 mismatch=0 stray=1 repeated=0 early=0 gaps=0
+ALL PASS: contract new setup events crash batch one multi load damage snapshot
+```
+
 ## CI
 
 | 커밋 | 실행 | 결과 |
@@ -1552,3 +1630,5 @@ PASS  schemas tables=44 versions=137 events=19824 repeated=0 gaps=0 unrecorded=0
 | `3ba399f` (CI의 포트 예약) | 51973241658, 51973236840 | 아홉 작업 통과(두 실행 모두). `kafka-cluster`의 `PASS  unsettled: …`도 두 실행 모두 |
 | `40d8215` (CI 결과의 기록; 코드는 `3ba399f`) | 51977909383 | `kafka-faults` 실패(`FAIL  snapshot: the request was refused: … ahead of the position 0/8EFAC88 that can be read from the sink, and a transaction of the sink has not ended …`), `kafka-cluster` 실패(`FAIL  unsettled: the position that can be read is , not 0/5B28088`), 나머지 일곱 통과 |
 | `40d8215` (CI 결과의 기록; 코드는 `3ba399f`) | 51977904613 | `kafka-faults` 실패(같은 `snapshot`의 거부), 나머지 여덟 통과 |
+| `e788ede` (시작 검사: 위치를 다시 읽는다) | 51983092909 | 아홉 작업 통과 |
+| `e788ede` (시작 검사: 위치를 다시 읽는다) | 51983097921 | `ops` 실패(`FAIL  names: the source server could not decode the WAL of its slot, 4 times`: `could not map filenumber "base/16384/16871" to relation OID`. PostgreSQL 17.12의 알려진 동작, `dev-log-v0.7.md` Step 3), 나머지 여덟 통과. 실패한 작업만 다시 실행해 통과 |

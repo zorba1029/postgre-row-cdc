@@ -542,6 +542,7 @@ Step 4에서 `minisr`을 여러 번 돌렸을 때 나타나지 않은 것은, �
 ### 실행하지 않은 것
 
 - `8f0ed28`의 바이너리로 `make kafka-faults ONLY=snapshot`을 돌려 실패를 로컬에서 다시 보지 않았다. 근거는 CI의 두 실패다.
+- 커밋한 뒤에 `make kafka-faults BIG_ROWS=100000`(PASS 17줄)과 `make kafka-sink`(PASS 49줄) 전체를 돌려 통과를 확인했다(`results-v0.9.md`). `make verify`, `make faults`, `make snapshot`, `make ops`는 PostgreSQL Sink의 검사여서 로컬에서 다시 돌리지 않았고 CI가 돌렸다.
 - 둘째 파이프라인이 부하를 받으며 도는 파이프라인의 Sink를 가져가는 시작을 되풀이해 보지 않았다(`make kafka-faults`의 `two`는 첫째를 멈춰 둔다).
 
 ### 실수
