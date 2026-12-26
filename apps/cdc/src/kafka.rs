@@ -248,27 +248,43 @@ impl Connector for KafkaConnector {
         let (id, timeline) = source_postgres::identity(source).await?;
         self.publication = Some(publication(source).await?);
         let slot = source_postgres::slot_state(source).await?;
-        // A slot ahead of the sink ends the pipeline for good. It is no verdict while the
-        // broker holds a commit it has accepted and not made readable: the position read
-        // above is then the one before. The end of the topic is asked for first and the
-        // position read again after it: what was settled then can be read now.
+        // A slot ahead of the sink ends the pipeline for good, and two things look like it.
+        // A pipeline that runs commits between the reading of the sink above and that of
+        // the slot: the position is read again, now after the slot. And the brokers can hold
+        // a commit they have answered and not made readable (the markers wait for
+        // `min.insync.replicas`): the position that can be read is then the one before,
+        // for as long as that lasts, and the start is given up to be tried again. The end
+        // of the topic is asked for before the last reading: what was settled then can be
+        // read now.
         let confirmed = slot.as_ref().and_then(|s| s.confirmed);
-        if let (Some(record), Some(confirmed)) = (&found, confirmed) {
-            if confirmed > record.lsn {
-                if sink_kafka::unsettled(self.config.clone()).await? {
-                    return Err(Error::transient(format!(
-                        "replication slot {} is at {}, ahead of the position {} that can be \
-                         read from the sink, and a transaction of the sink has not ended: \
-                         the brokers have not made its records readable yet",
-                        cdc_core::slot(),
-                        cdc_core::lsn(confirmed),
-                        cdc_core::lsn(record.lsn)
-                    )));
+        if let Some(confirmed) = confirmed {
+            let behind = |found: &Option<sink_kafka::Position>| {
+                found.as_ref().filter(|r| confirmed > r.lsn).map(|r| r.lsn)
+            };
+            let mut readings = 0;
+            while let Some(read) = behind(&found) {
+                readings += 1;
+                if readings > 3 {
+                    if sink_kafka::unsettled(self.config.clone()).await? {
+                        return Err(Error::transient(format!(
+                            "replication slot {} is at {}, ahead of the position {} that can \
+                             be read from the sink, and a transaction of the sink has not \
+                             ended: the brokers have not made its records readable yet",
+                            cdc_core::slot(),
+                            cdc_core::lsn(confirmed),
+                            cdc_core::lsn(read)
+                        )));
+                    }
+                    found = sink_kafka::stored(self.config.clone()).await?;
+                    break;
+                }
+                if readings > 1 {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                 }
                 found = sink_kafka::stored(self.config.clone()).await?;
-                if let Some(record) = &found {
-                    self.claim.check(&record.owner)?;
-                }
+            }
+            if let Some(record) = &found {
+                self.claim.check(&record.owner)?;
             }
         }
         let sink = match &found {

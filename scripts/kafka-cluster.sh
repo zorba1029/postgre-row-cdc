@@ -263,6 +263,15 @@ if wants unsettled; then
     VERIFIER_SLOT=unsettled_slot VERIFIER_KAFKA_URL=$usink "$bin/verifier" kafka position 2>/dev/null |
       sed -n 's/.* lsn=\([^ ]*\) .*/\1/p'
   }
+  # The position, asked for until a broker answers (one of the three is down for a while).
+  uposition_sure() {
+    for _ in $(seq 1 60); do
+      now=$(uposition)
+      [ -n "$now" ] && echo "$now" && return 0
+      sleep 1
+    done
+    return 1
+  }
   q "CREATE TABLE unsettled_t(id int PRIMARY KEY);
      CREATE PUBLICATION unsettled_pub FOR TABLE unsettled_t;
      GRANT SELECT ON unsettled_t TO cdc_replicator"
@@ -281,8 +290,7 @@ if wants unsettled; then
   sleep 2
   kill -TERM "$up"
   wait "$up" 2>/dev/null || :
-  first=$(uposition)
-  [ -n "$first" ] || fail "unsettled: the position of the second sink cannot be read"
+  first=$(uposition_sure) || fail "unsettled: the position of the second sink cannot be read"
   # Two of three replicas in sync, and two are asked for: the record below is accepted.
   victim=3
   node_kill "$victim"
@@ -310,7 +318,8 @@ if wants unsettled; then
   sleep 3
   touch "$logs/unsettled.d/raised"
   wait "$ut" || fail "unsettled: the state was not made: $(grep -v '^ *$' "$logs/unsettled.test" | grep -v '^test result\|^error' | tail -n 3 | cut -c1-400)"
-  [ "$(uposition)" = "$first" ] || fail "unsettled: the position that can be read is $(uposition), not $first"
+  readable=$(uposition_sure) || fail "unsettled: the position of the second sink cannot be read after the commit"
+  [ "$readable" = "$first" ] || fail "unsettled: the position that can be read is $readable, not $first"
   # The start check: the slot is ahead of what can be read, and that is no verdict now.
   CDC_SLOT=unsettled_slot CDC_PUBLICATION=unsettled_pub CDC_SINK_URL=$usink "$bin/cdc" >"$logs/unsettled.second" 2>&1 &
   up=$!

@@ -1505,6 +1505,34 @@ PASS  snapshot tables=238 done=238 reads=198359 unpaired=0 mismatch=0 stray=0 re
 PASS  state tables=238 source_rows=198360 events=419863 rebuilt_rows=198360 missing=0 extra=0 different=0
 ```
 
+수정을 고친 뒤(`inspect`가 위치를 다시 읽는다). `make kafka-faults ONLY=snapshot BIG_ROWS=100000`, 종료 코드 0:
+
+```
+PASS  load: 1 runs, 0 reconnects of its sessions, 0 transactions with unknown outcome; the pipeline restarted 0 times
+PASS  kafka topics=15 partitions=39 records=3499 events=3469 schemas=28 position=0/1BD2CE0 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  state tables=12 source_rows=2633 events=3469 rebuilt_rows=2633 missing=0 extra=0 different=0
+PASS  events from=0/19999D0 upto=0/1BD2CE0 reference_transactions=493 reference_events=3469 sink_transactions=493 sink_events=3469 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  journal transactions=563 committed=493 rolled_back=70 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  schemas tables=12 versions=28 events=3469 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  snapshot: 12 tables asked for again while the pipeline committed (the request opened the sink 3 time(s)); the pipeline killed and the broker restarted while they were read at 100 kB/s (1 snapshots of a table given up, 0 restarts of the pipeline after the broker's)
+PASS  kafka topics=15 partitions=39 records=206442 events=206362 schemas=28 position=0/2CB7640 uncommitted=1011 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  snapshot tables=12 done=12 reads=102805 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  state tables=12 source_rows=102805 events=206362 rebuilt_rows=102805 missing=0 extra=0 different=0
+```
+
+`ONLY=unsettled sh scripts/kafka-cluster.sh`, 종료 코드 0:
+
+```
+PASS  start: three brokers, the topics of the sink with three replicas; the pipeline stores the load
+PASS  unsettled: a commit the brokers had accepted and not made readable (the sink read 0/1BF8830, the slot was at 0/1EC2F30): the second pipeline waited (3 starts given up) and went on from 0/1EC2F30 when the markers were written
+PASS  load: 5 runs; the pipeline restarted 0 times
+PASS  kafka topics=47 partitions=135 records=20032 events=19824 schemas=137 position=0/2787880 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  state tables=44 source_rows=15922 events=19824 rebuilt_rows=15922 missing=0 extra=0 different=0
+PASS  events from=0/19999D0 upto=0/2787880 reference_transactions=2378 reference_events=19824 sink_transactions=2378 sink_events=19824 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  journal transactions=2768 committed=2378 rolled_back=390 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  schemas tables=44 versions=137 events=19824 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+```
+
 ## CI
 
 | 커밋 | 실행 | 결과 |
@@ -1522,3 +1550,5 @@ PASS  state tables=238 source_rows=198360 events=419863 rebuilt_rows=198360 miss
 | `91bfa96` (CI 결과의 기록) | 51961753231 | `kafka-faults` 실패(`kafka … duplicated=1 … position_back=1 …`), 나머지 여덟 통과. 알려진 결함(표식 없이 완료된 트랜잭션)의 두 번째 |
 | `8f0ed28` (시작 검사의 수정) | 51969537323, 51969531846 | 두 실행 모두 `kafka-cluster` 실패(`failed to bind host port 127.0.0.1:55606/tcp: address already in use`, `FAIL  the node pg-row-cdc-kcluster-k2 did not start`, `FAIL  leader: node 2 did not start again`), 나머지 여덟 통과. 새 부분 `unsettled`까지 가지 못했다 |
 | `3ba399f` (CI의 포트 예약) | 51973241658, 51973236840 | 아홉 작업 통과(두 실행 모두). `kafka-cluster`의 `PASS  unsettled: …`도 두 실행 모두 |
+| `40d8215` (CI 결과의 기록; 코드는 `3ba399f`) | 51977909383 | `kafka-faults` 실패(`FAIL  snapshot: the request was refused: … ahead of the position 0/8EFAC88 that can be read from the sink, and a transaction of the sink has not ended …`), `kafka-cluster` 실패(`FAIL  unsettled: the position that can be read is , not 0/5B28088`), 나머지 일곱 통과 |
+| `40d8215` (CI 결과의 기록; 코드는 `3ba399f`) | 51977904613 | `kafka-faults` 실패(같은 `snapshot`의 거부), 나머지 여덟 통과 |

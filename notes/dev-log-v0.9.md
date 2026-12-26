@@ -514,3 +514,38 @@ Step 4에서 `minisr`을 여러 번 돌렸을 때 나타나지 않은 것은, �
 
 - 지난 커밋의 재시도는 Linux에서 돌려 보지 않고 넣었다. dev-log에 "보지 못했다"고 적기는 했으나, 확인할 수 없는 조치를 넣은 것이 잘못이다. 컨테이너를 새로 만드는 경우의 재시도가 듣는다는 사실에서, 있던 컨테이너를 다시 시작하는 경우도 같으리라고 짐작했다.
 
+## 시작 검사의 수정이 깨뜨린 것 (2026-12-27)
+
+커밋 `40d8215`(코드는 `3ba399f`와 같다)의 CI에서 `kafka-faults`가 두 실행 모두, `kafka-cluster`가 한 실행에서 실패했다. 둘 다 `8f0ed28`의 수정과 새 부분에서 나온 것이다. `3ba399f`의 CI는 통과했으므로 매번 나타나는 것은 아니다.
+
+### 결함 1: 파이프라인이 도는 동안의 `cdc snapshot`이 거부됐다
+
+`FAIL  snapshot: the request was refused: … replication slot row_lab_slot is at 0/8EFAD58, ahead of the position 0/8EFAC88 that can be read from the sink, and a transaction of the sink has not ended …`
+
+`inspect`는 Sink의 위치를 먼저 읽고 슬롯을 나중에 읽는다. 파이프라인이 도는 중이면 그 사이에 커밋이 하나 끝나 슬롯이 읽은 위치보다 앞에 있는 것이 정상이고, 도는 파이프라인은 거의 언제나 트랜잭션을 열어 두고 있다. `8f0ed28`의 수정은 이 둘을 "받아들여졌으나 읽을 수 없는 커밋"으로 보고 일시 오류를 냈다. 요청(`cdc snapshot`)은 `inspect`의 오류에 다시 시도하지 않으므로 거부로 끝났다.
+
+수정 전에는 이 경우가 통과했다: 슬롯이 앞섰다는 판정은 엔진의 시작 검사에만 있고 요청은 그 검사를 거치지 않는다. 다만 둘째 파이프라인이 도는 파이프라인의 Sink를 가져가려고 시작할 때에는, 수정 전에도 같은 이유로 치명적 판정이 날 수 있었다(본 적은 없다).
+
+고친 것: 슬롯이 앞서면 먼저 위치를 다시 읽는다(이제 슬롯보다 나중에 읽은 것이다). 세 번 읽어도 뒤에 있을 때에만 `unsettled`를 묻고, 참이면 일시 오류, 거짓이면 한 번 더 읽어 그것으로 판정한다. 도는 파이프라인이 있으면 첫 다시 읽기에서 해소된다.
+
+### 결함 2: 새 부분이 위치를 읽지 못했다
+
+`FAIL  unsettled: the position that can be read is , not 0/5B28088`. 브로커 하나가 내려가 있는 동안 `verifier kafka position`이 한 번 답을 얻지 못했고, 스크립트가 빈 값을 그대로 비교했다. 답이 올 때까지(60초) 다시 묻게 했다.
+
+### 확인한 것
+
+- `make kafka-faults ONLY=snapshot BIG_ROWS=100000`: 통과(`the request opened the sink 3 time(s)`).
+- `make kafka-cluster ONLY=unsettled`: 통과(둘째 파이프라인이 시작을 세 번 포기).
+- `make check`.
+- CI: `results-v0.9.md`.
+
+### 실행하지 않은 것
+
+- `8f0ed28`의 바이너리로 `make kafka-faults ONLY=snapshot`을 돌려 실패를 로컬에서 다시 보지 않았다. 근거는 CI의 두 실패다.
+- 둘째 파이프라인이 부하를 받으며 도는 파이프라인의 Sink를 가져가는 시작을 되풀이해 보지 않았다(`make kafka-faults`의 `two`는 첫째를 멈춰 둔다).
+
+### 실수
+
+- `8f0ed28`을 만들 때 `inspect`를 부르는 곳을 다 보지 않았다: 시작만 생각했고, 파이프라인이 도는 중에 부르는 `cdc snapshot`과 `cdc status`를 빠뜨렸다. 그 경우가 깨질 것은 수정을 설계할 때 따져 본 내용(도는 파이프라인의 열린 트랜잭션)에서 바로 나오는 결론이었다.
+- 그 커밋의 확인으로 `make kafka-cluster`만 돌렸다. `sink-kafka`의 읽기를 고쳤으므로 `make kafka-faults`와 `make kafka-sink`도 돌렸어야 한다. CI가 한 번 통과한 것(`3ba399f`)을 충분한 확인으로 받아들였다.
+
