@@ -1520,3 +1520,4 @@ PASS  state tables=238 source_rows=198360 events=419863 rebuilt_rows=198360 miss
 | `2999c76` (72시간 실행을 Phase 10으로, 브로커 다시 시작의 재시도) | 51958231588, 51958226742 | 아홉 작업 통과(두 실행 모두) |
 | `91bfa96` (CI 결과의 기록) | 51961757779 | `kafka-cluster` 실패(`FAIL  minisr: the pipeline ended: … replication slot row_lab_slot is at 0/5097628, ahead of the sink checkpoint 0/50974F0 …`), 나머지 여덟 통과. 새 결함: `dev-log-v0.9.md` |
 | `91bfa96` (CI 결과의 기록) | 51961753231 | `kafka-faults` 실패(`kafka … duplicated=1 … position_back=1 …`), 나머지 여덟 통과. 알려진 결함(표식 없이 완료된 트랜잭션)의 두 번째 |
+| `8f0ed28` (시작 검사의 수정) | 51969537323, 51969531846 | 두 실행 모두 `kafka-cluster` 실패(`failed to bind host port 127.0.0.1:55606/tcp: address already in use`, `FAIL  the node pg-row-cdc-kcluster-k2 did not start`, `FAIL  leader: node 2 did not start again`), 나머지 여덟 통과. 새 부분 `unsettled`까지 가지 못했다 |

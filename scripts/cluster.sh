@@ -113,12 +113,11 @@ cluster_start() {
 # node_kill N: the node ends without a word (SIGKILL). node_start N: it starts again with
 # what it had on its disk, and is waited for.
 node_kill() { docker kill "$(node "$1")" >/dev/null; }
+# A start that fails because the host port is in use is not tried again: the container
+# then starts without its network, and the node never answers (seen in CI; the workflow
+# reserves the ports instead).
 node_start() {
-  # A host port can be in use for a moment (see scripts/broker.sh): seen in CI at a restart.
-  for _ in 1 2 3 4 5; do
-    docker start "$(node "$1")" >/dev/null && break
-    sleep 3
-  done
+  docker start "$(node "$1")" >/dev/null
   node_wait "$1"
 }
 

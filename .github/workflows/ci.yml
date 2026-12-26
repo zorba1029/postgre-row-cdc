@@ -44,6 +44,12 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      # The scripts' host ports (554xx-556xx) are in Linux's range of local ports: a client
+      # connection that was given one of them made a container's start fail ("address
+      # already in use"), and a broker that is started again after that comes up without
+      # its network (notes/dev-log-v0.9.md). The kernel hands out no reserved port.
+      - name: Keep the scripts' ports from being used as local ports
+        run: sudo sysctl -w net.ipv4.ip_local_reserved_ports=55400-55699
       - name: Toolchain
         run: |
           rustup toolchain install stable --profile minimal
@@ -59,6 +65,12 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      # The scripts' host ports (554xx-556xx) are in Linux's range of local ports: a client
+      # connection that was given one of them made a container's start fail ("address
+      # already in use"), and a broker that is started again after that comes up without
+      # its network (notes/dev-log-v0.9.md). The kernel hands out no reserved port.
+      - name: Keep the scripts' ports from being used as local ports
+        run: sudo sysctl -w net.ipv4.ip_local_reserved_ports=55400-55699
       - name: Toolchain
         run: |
           rustup toolchain install stable --profile minimal
@@ -81,6 +93,12 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+      # The scripts' host ports (554xx-556xx) are in Linux's range of local ports: a client
+      # connection that was given one of them made a container's start fail ("address
+      # already in use"), and a broker that is started again after that comes up without
+      # its network (notes/dev-log-v0.9.md). The kernel hands out no reserved port.
+      - name: Keep the scripts' ports from being used as local ports
+        run: sudo sysctl -w net.ipv4.ip_local_reserved_ports=55400-55699
       - name: Toolchain
         run: |
           rustup toolchain install stable --profile minimal
@@ -102,6 +120,12 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      # The scripts' host ports (554xx-556xx) are in Linux's range of local ports: a client
+      # connection that was given one of them made a container's start fail ("address
+      # already in use"), and a broker that is started again after that comes up without
+      # its network (notes/dev-log-v0.9.md). The kernel hands out no reserved port.
+      - name: Keep the scripts' ports from being used as local ports
+        run: sudo sysctl -w net.ipv4.ip_local_reserved_ports=55400-55699
       - name: Toolchain
         run: |
           rustup toolchain install stable --profile minimal
@@ -124,6 +148,12 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      # The scripts' host ports (554xx-556xx) are in Linux's range of local ports: a client
+      # connection that was given one of them made a container's start fail ("address
+      # already in use"), and a broker that is started again after that comes up without
+      # its network (notes/dev-log-v0.9.md). The kernel hands out no reserved port.
+      - name: Keep the scripts' ports from being used as local ports
+        run: sudo sysctl -w net.ipv4.ip_local_reserved_ports=55400-55699
       - name: Toolchain
         run: |
           rustup toolchain install stable --profile minimal
@@ -145,6 +175,12 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      # The scripts' host ports (554xx-556xx) are in Linux's range of local ports: a client
+      # connection that was given one of them made a container's start fail ("address
+      # already in use"), and a broker that is started again after that comes up without
+      # its network (notes/dev-log-v0.9.md). The kernel hands out no reserved port.
+      - name: Keep the scripts' ports from being used as local ports
+        run: sudo sysctl -w net.ipv4.ip_local_reserved_ports=55400-55699
       - name: Toolchain
         run: |
           rustup toolchain install stable --profile minimal
@@ -165,6 +201,12 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      # The scripts' host ports (554xx-556xx) are in Linux's range of local ports: a client
+      # connection that was given one of them made a container's start fail ("address
+      # already in use"), and a broker that is started again after that comes up without
+      # its network (notes/dev-log-v0.9.md). The kernel hands out no reserved port.
+      - name: Keep the scripts' ports from being used as local ports
+        run: sudo sysctl -w net.ipv4.ip_local_reserved_ports=55400-55699
       - name: Toolchain
         run: |
           rustup toolchain install stable --profile minimal

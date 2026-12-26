@@ -200,11 +200,7 @@ if wants servers; then
   n=$(restarts)
   docker kill "$K" >/dev/null
   sleep 5
-  # A host port can be in use for a moment (see scripts/broker.sh).
-  for _ in 1 2 3 4 5; do
-    docker start "$K" >/dev/null && break
-    sleep 3
-  done
+  docker start "$K" >/dev/null
   broker_wait || fail "broker kill: the broker did not come back"
   recovered "broker kill" 240
   pass "servers: walsender ended, source restarted with $open transactions open, broker restarted ($after_restart restarts of the pipeline) and killed ($(($(restarts) - n))); $(restarts) restarts so far"
