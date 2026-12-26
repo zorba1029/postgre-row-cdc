@@ -75,8 +75,9 @@ impl<K: Sink> SinkActor<K> {
             return Ok(());
         };
         let with_events = self.rows > 0;
-        let began = Instant::now();
+        let (began, stage) = (Instant::now(), self.env.begin());
         bounded(self.env.settings.sink_call, "commit", self.sink.commit(end)).await?;
+        self.env.end(cdc_core::Stage::Commit, stage);
         self.env.meter.record(Measured::Committed {
             rows: self.rows as u64,
             transactions: self.transactions as u64,
@@ -146,7 +147,9 @@ impl<K: Sink> SinkActor<K> {
             old,
             new,
         };
+        let began = self.env.begin();
         bounded(self.env.settings.sink_call, "write", self.sink.write(event)).await?;
+        self.env.end(cdc_core::Stage::Write, began);
         self.rows += 1;
         self.since.get_or_insert_with(Instant::now);
         Ok(())
@@ -250,9 +253,13 @@ pub(crate) async fn run<K: Sink>(
     // When the sink was last asked something that would have failed had it been taken.
     let mut asked = Instant::now();
     loop {
+        let began = me.env.begin();
         let change = tokio::select! {
             biased;
-            change = mailbox.recv() => change,
+            change = mailbox.recv() => {
+                me.env.end(cdc_core::Stage::Mailbox, began);
+                change
+            }
             // Only between batches: inside one, the next commit says it.
             _ = tokio::time::sleep_until(asked + idle_check),
                 if !idle_check.is_zero() && me.pending.is_none() && me.rows == 0 =>
@@ -279,8 +286,12 @@ pub(crate) async fn run<K: Sink>(
     } else {
         me.close().await?;
     }
-    let SinkActor { sink, durable, .. } = me;
+    let SinkActor {
+        sink, durable, env, ..
+    } = me;
+    let began = env.begin();
     bounded(call, "close", sink.close()).await?;
+    env.end(cdc_core::Stage::Shut, began);
     // The Receiver Actor waits for this watch to close before it closes the source.
     drop(durable);
     debug!("sink stopped");

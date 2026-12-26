@@ -18,9 +18,14 @@ use pgwire_replication::PgWireError;
 use tokio_postgres::Client;
 
 /// Connection-level SQLSTATEs: connection exceptions (class 08), server shutting down or
-/// starting, too many connections, and a slot still held by the previous connection.
+/// starting, too many connections, and a slot still held by the previous connection. And a
+/// full disk (53100), which ends when an operator makes space.
 fn transient_state(code: &str) -> bool {
-    code.starts_with("08") || matches!(code, "57P01" | "57P02" | "57P03" | "53300" | "55006")
+    code.starts_with("08")
+        || matches!(
+            code,
+            "57P01" | "57P02" | "57P03" | "53300" | "55006" | "53100"
+        )
 }
 
 /// Whether starting again can help. Decode errors, permission problems and anything

@@ -363,12 +363,14 @@ async fn life<C: Connector>(
             Start::Prepare(task) => {
                 info!(mode = %"snapshot", ?task, "before the stream");
                 env.meter.record(Measured::Phase(Phase::Snapshot));
+                let began = env.begin();
                 let opened = bounded(
                     limit,
                     "opening the snapshot and the sink",
                     connector.open_snapshot(),
                 );
                 let opened = opened.await?;
+                env.end(cdc_core::Stage::Prepare, began);
                 snapshot::run(opened, task, env.clone(), stop).await?;
                 if stop.requested {
                     return Ok(());

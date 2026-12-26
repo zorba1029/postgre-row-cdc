@@ -70,6 +70,8 @@ the names a setting has in the file.
                         (Prometheus text), /status (JSON) and /health; unset: it does not
                         listen. No authentication: a local address or a trusted network
   CDC_STATS_SECS        a line of statistics in the log this often (default 60; 0: none)
+  CDC_STAGE_TIMES=1     sum the time of each stage of the pipeline (/metrics:
+                        cdc_stage_seconds_total); it reads the clock several times a row
   CDC_LOG_FORMAT        text (default) or json: one JSON object a line on stderr
   CDC_BATCH_ROWS        rows after which the pipeline commits at the end of the source
                         transaction it is in (default 1000); it also commits when nothing
@@ -403,7 +405,14 @@ fn stream(once: bool, crash_at: Option<CrashAt>) -> Result<()> {
     // Who counts the pipeline's work, the line of the log that shows it, and the address
     // that answers with it (notes/v0.8-spec.md 3.2, 3.4).
     let counters = Arc::new(cdc_telemetry::metrics::Counters::new());
-    let meter: Arc<dyn cdc_core::Meter> = Arc::new(admin::Counting(counters.clone()));
+    let counting = Arc::new(admin::Counting::new(counters.clone()));
+    let meter: Arc<dyn cdc_core::Meter> = counting.clone();
+    let mut settings = settings;
+    settings.stage_times = config::var::<u8>("CDC_STAGE_TIMES")? == Some(1);
+    let stages = match settings.stage_times {
+        true => cdc_core::Stages::to(meter.clone()),
+        false => cdc_core::Stages::default(),
+    };
     if let Some(address) = config::get("CDC_ADMIN_LISTEN").filter(|a| !a.is_empty()) {
         let listener = runtime.block_on(admin::listen(&address))?;
         runtime.spawn(admin::serve(listener, counters.clone()));
@@ -423,8 +432,9 @@ fn stream(once: bool, crash_at: Option<CrashAt>) -> Result<()> {
         let mut connector =
             kafka::KafkaConnector::new(source, kafka::config(&sink)?, probe, owner)?
                 .snapshot(chunk_blocks()?, snapshot_workers()?)
-                .snapshot_pauses(pause, lock_pause);
-        return runtime.block_on(supervisor::run_metered(
+                .snapshot_pauses(pause, lock_pause)
+                .measured(stages);
+        let ended = runtime.block_on(supervisor::run_metered(
             &mut connector,
             settings,
             meter,
@@ -432,21 +442,26 @@ fn stream(once: bool, crash_at: Option<CrashAt>) -> Result<()> {
             seed,
             stop_requested(),
         ));
+        counting.lap(false);
+        return ended;
     }
     ensure_separate(&source, &sink)?;
     let mut connector = connector::PgConnector::new(source, sink, probe, owner, chunk_blocks()?)
         .snapshot_pause(pause)
         .snapshot_workers(snapshot_workers()?)
         .snapshot_lock_pause(lock_pause)
-        .insert_rows(insert_rows()?);
-    runtime.block_on(supervisor::run_metered(
+        .insert_rows(insert_rows()?)
+        .measured(stages);
+    let ended = runtime.block_on(supervisor::run_metered(
         &mut connector,
         settings,
         meter,
         once,
         seed,
         stop_requested(),
-    ))
+    ));
+    counting.lap(false);
+    ended
 }
 
 /// A role that may log in and replicate. One that exists is left as it is.

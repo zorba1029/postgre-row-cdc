@@ -1,0 +1,24 @@
+{
+  "name": "@NAME@",
+  "config": {
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "tasks.max": "1",
+    "plugin.name": "pgoutput",
+    "database.hostname": "pg-row-cdc-q5-pg",
+    "database.port": "5432",
+    "database.user": "postgres",
+    "database.password": "local_only",
+    "database.dbname": "row_lab",
+    "topic.prefix": "@NAME@",
+    "slot.name": "@NAME@_slot",
+    "publication.name": "@NAME@_pub",
+    "publication.autocreate.mode": "filtered",
+    "table.include.list": "@TABLE@",
+    "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "key.converter.schemas.enable": "false",
+    "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "value.converter.schemas.enable": "false",
+    "topic.creation.default.replication.factor": "1",
+    "topic.creation.default.partitions": "1"
+  }
+}

@@ -32,6 +32,7 @@ pub struct PgSource {
     /// Set once a position that covers stored row events was handed to the client.
     events_acked: Arc<AtomicBool>,
     silence_limit: Option<Duration>,
+    stages: cdc_core::Stages,
 }
 
 impl PgSource {
@@ -86,7 +87,14 @@ impl PgSource {
             decoder: Decoder::default(),
             events_acked,
             silence_limit: server_timeout,
+            stages: cdc_core::Stages::default(),
         })
+    }
+
+    /// The time of decoding is told to `stages` (`cdc_core::Stage::Decode`).
+    pub fn measured(mut self, stages: cdc_core::Stages) -> Self {
+        self.stages = stages;
+        self
     }
 
     async fn receive(&mut self) -> Result<Option<SourceEvent>> {
@@ -97,6 +105,7 @@ impl PgSource {
                 return Ok(None);
             };
             trace!(?received, "received");
+            let began = self.stages.begin();
             let change = match received {
                 ReplicationEvent::Begin {
                     xid,
@@ -125,6 +134,7 @@ impl PgSource {
                 }
                 ReplicationEvent::StoppedAt { .. } => None,
             };
+            self.stages.end(cdc_core::Stage::Decode, began);
             if let Some(change) = change {
                 return Ok(Some(SourceEvent::Change(change)));
             }

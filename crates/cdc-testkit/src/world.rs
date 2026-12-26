@@ -188,6 +188,10 @@ pub enum Record {
     },
     /// A commit of a sink that is no longer the newest was turned down.
     Superseded,
+    /// From here on the source cannot be reached by this process.
+    SourceCut {
+        call: u64,
+    },
     /// A call of the sink that never returns.
     SinkHung {
         commit: bool,
@@ -322,6 +326,8 @@ pub struct State {
     holds_sink: bool,
     /// and another pipeline opened the sink after that.
     superseded: bool,
+    /// The source cannot be reached for the rest of this life.
+    cut: bool,
     /// Times this pipeline opened the sink again after that.
     pub taken_back: u32,
     pub record: Vec<Record>,
@@ -377,9 +383,28 @@ pub struct Plan {
     /// What opens the sink then is `cdc snapshot`: it asks for a snapshot of the tables
     /// whose place among the script's relations is set in this mask. 0: of none.
     pub rival_requests: u64,
+    /// From this call on the process cannot reach the source (the network between the two
+    /// is cut); the sink still answers.
+    pub cut_at: Option<u64>,
 }
 
 impl State {
+    /// `Err` while the source cannot be reached.
+    pub(crate) fn reach(&self) -> Result<(), cdc_core::Error> {
+        match self.cut {
+            true => Err(cdc_core::Error::transient(
+                "fake source: no route to the server",
+            )),
+            false => Ok(()),
+        }
+    }
+
+    /// The source cannot be reached, and the sink this process opened was opened by
+    /// another pipeline since.
+    pub fn cut_and_superseded(&self) -> bool {
+        self.cut && self.superseded
+    }
+
     pub(crate) fn confirm(&mut self, lsn: Lsn) {
         if lsn > self.confirmed {
             self.confirmed = lsn;
@@ -662,6 +687,7 @@ impl World {
                 reports_ahead: vec![],
                 holds_sink: false,
                 superseded: false,
+                cut: false,
                 taken_back: 0,
                 record: vec![],
                 measured: vec![],
@@ -739,6 +765,7 @@ impl World {
         state.me = state.names;
         state.holds_sink = false;
         state.superseded = false;
+        state.cut = false;
         // The connection of the previous life may still be known to the server.
         let busy = state.faults.slot_busy;
         state.slot_busy = if busy > 0 {
@@ -812,6 +839,10 @@ impl World {
                         state.advanced(&Advance::Requested { tables }, 0);
                     }
                 }
+            }
+            if state.plan.cut_at == Some(call) {
+                state.cut = true;
+                state.record.push(Record::SourceCut { call });
             }
             if state.plan.stop_at == Some(call) {
                 state.stop_requested = true;

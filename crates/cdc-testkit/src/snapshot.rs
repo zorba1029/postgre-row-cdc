@@ -40,6 +40,7 @@ impl FakeSnapshot {
         self.world.pause().await;
         let hangs = {
             let mut state = self.world.state();
+            state.reach()?;
             let faults = state.faults;
             if state.rng.one_in(faults.connect_fails) {
                 state.record.push(Record::ConnectFailed);

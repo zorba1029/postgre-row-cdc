@@ -193,6 +193,24 @@ fn scenario(seed: u64, script: &Script) -> Scenario {
             lives.insert(at, asked);
         }
     }
+    // A pipeline that loses its source about when another pipeline takes its sink: a
+    // sequence of its own again. It must end by itself (notes/failover-report.md 6.3). A
+    // process that had not opened the sink then is nobody's predecessor and goes on trying:
+    // the stop is for that one. It comes late: a pipeline that is superseded in the middle
+    // of a large transaction first stores what its mailbox holds, and learns at the commit.
+    let mut rng = Rng::new(seed ^ 0xD1B5_4A32_D192_ED03);
+    if disaster.is_none() && rng.one_in(4) {
+        let rival = rng.between(1, calls);
+        let cut = (rival + rng.below(30)).saturating_sub(rng.below(30)).max(1);
+        let at = lives.len() - rng.below(lives.len() as u64 + 1) as usize;
+        let lost = Plan {
+            rival_at: Some(rival),
+            cut_at: Some(cut),
+            stop_at: Some(rival.max(cut) + 3000),
+            ..Plan::default()
+        };
+        lives.insert(at, lost);
+    }
     Scenario {
         mode,
         batch_rows,
@@ -316,6 +334,16 @@ fn play(world: &World, scenario: &Scenario, seed: u64) -> Result<(), String> {
     for (n, plan) in scenario.lives.iter().enumerate() {
         let end = life(world, settings, *plan, seed.wrapping_add(n as u64));
         let struck = world.state().struck;
+        if plan.cut_at.is_some()
+            && world.state().cut_and_superseded()
+            && !matches!(&end, End::Fatal(e) if e.contains("superseded"))
+            && !matches!(end, End::CaughtUp)
+        {
+            return fail(format!(
+                "life {n}: a superseded pipeline that could not reach its source did not \
+                 end as superseded: {end:?}"
+            ));
+        }
         match end {
             End::CaughtUp | End::Crashed | End::Stopped => {}
             // Taken over by another pipeline: this one must end, and the next life is the
@@ -628,7 +656,7 @@ fn a_seed_repeats_exactly() {
 
 #[test]
 fn scenarios_cover_every_sink_and_every_disruption() {
-    let (mut modes, mut crashes, mut stops, mut rivals) = (vec![], 0, 0, 0);
+    let (mut modes, mut crashes, mut stops, mut rivals, mut cuts) = (vec![], 0, 0, 0, 0);
     let mut batches = vec![];
     let mut disasters = vec![];
     let (mut snapshots, mut slots) = (0, 0);
@@ -652,6 +680,7 @@ fn scenarios_cover_every_sink_and_every_disruption() {
             .iter()
             .filter(|p| p.rival_at.is_some())
             .count();
+        cuts += scenario.lives.iter().filter(|p| p.cut_at.is_some()).count();
         disasters.extend(scenario.disaster);
         match scenario.first {
             First::Ready => {}
@@ -663,8 +692,8 @@ fn scenarios_cover_every_sink_and_every_disruption() {
     assert!(SinkMode::ALL.iter().all(|mode| modes.contains(mode)));
     assert!(batches.contains(&1) && batches.contains(&1000) && batches.contains(&4000));
     assert!(
-        crashes > 100 && stops > 50 && rivals > 30,
-        "{crashes} {stops} {rivals}"
+        crashes > 100 && stops > 50 && rivals > 30 && cuts > 30,
+        "{crashes} {stops} {rivals} {cuts}"
     );
     for disaster in Disaster::ALL {
         assert!(disasters.contains(&disaster), "{disaster:?} never happens");

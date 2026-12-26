@@ -590,6 +590,9 @@ fn events_sql(saw: Option<&str>, names: &[String]) -> String {
     // A column that a later version does not have was dropped; if it is there again
     // under the same name, the rows of before have NULL in it, so its values of then
     // are left out (notes/v0.5-spec.md 3.7).
+    // `gone` is MATERIALIZED: left to the planner it was worked out again for every event
+    // (a scan of all versions each time), and a sink of 0.9 million events and 3,100
+    // versions took nine minutes to copy (notes/dev-log-v0.9.md, Step 6).
     let recorded = match saw {
         // A version that an event the snapshot did not see brought is not there yet.
         Some(saw) => format!(
@@ -613,7 +616,7 @@ fn events_sql(saw: Option<&str>, names: &[String]) -> String {
            SELECT relation_oid, version,
                   ARRAY(SELECT c->>'name' FROM jsonb_array_elements(columns) c) AS names
            FROM recorded),
-         gone AS (
+         gone AS MATERIALIZED (
            SELECT a.relation_oid, a.version,
                   ARRAY(SELECT n FROM unnest(a.names) n
                         WHERE EXISTS (SELECT FROM versions b
@@ -883,6 +886,8 @@ mod tests {
             all.contains("WITH recorded AS (SELECT * FROM public.row_schemas)")
                 && all.ends_with("WHERE true")
         );
+        // Worked out once, not for every event.
+        assert!(all.contains("gone AS MATERIALIZED ("));
         let some = events_sql(Some("SAW"), &["public.it's".into()]);
         assert!(some.contains("WHERE SAW GROUP BY 1"));
         assert!(some.ends_with("WHERE true AND SAW AND n.name IN ('public.it''s')"));

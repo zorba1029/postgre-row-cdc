@@ -97,7 +97,9 @@ impl<K: Sink> Writer<K> {
             new,
         };
         *index += 1;
+        let began = self.env.begin();
         bounded(self.env.settings.sink_call, "write", self.sink.write(event)).await?;
+        self.env.end(cdc_core::Stage::Write, began);
         Ok(())
     }
 
@@ -105,7 +107,9 @@ impl<K: Sink> Writer<K> {
     async fn save(&mut self, advance: Advance) -> Result<()> {
         cdc_core::advance(&mut self.tables, &advance)?;
         let call = self.env.settings.sink_call;
+        let began = self.env.begin();
         bounded(call, "advance", self.sink.advance(advance)).await?;
+        self.env.end(cdc_core::Stage::Commit, began);
         Ok(())
     }
 
@@ -220,6 +224,7 @@ pub(crate) async fn run<P: Snapshot, K: Sink>(
 ) -> Result<()> {
     let settings = env.settings;
     let mut snapshot = opened.snapshot;
+    let preparing = env.begin();
     let mut me = Writer::new(opened.sink, opened.tables, env);
     let limit = settings.snapshot_start;
     let mut position = task.record;
@@ -307,12 +312,15 @@ pub(crate) async fn run<P: Snapshot, K: Sink>(
             _ = stop.requested() => return Ok(()),
             started = started => started?,
         }
+        me.env.end(cdc_core::Stage::Prepare, preparing);
         loop {
+            let began = me.env.begin();
             let piece = tokio::select! {
                 biased;
                 _ = stop.requested() => break,
                 piece = within(READ_TIMEOUT, "reading the snapshot", snapshot.next()) => piece?,
             };
+            me.env.end(cdc_core::Stage::Source, began);
             let Some(piece) = piece else {
                 let left = me.unfinished();
                 ensure!(
@@ -325,7 +333,10 @@ pub(crate) async fn run<P: Snapshot, K: Sink>(
             me.take(piece).await?;
         }
     }
+    let began = me.env.begin();
     within(CALL_TIMEOUT, "closing the snapshot", snapshot.close()).await?;
+    let env = me.env.clone();
     bounded(settings.sink_call, "close", me.sink.close()).await?;
+    env.end(cdc_core::Stage::Shut, began);
     Ok(())
 }

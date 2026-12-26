@@ -56,7 +56,10 @@ impl Connector for FakeConnector {
         // A superseded pipeline must not open the sink again: that would take it back from
         // the pipeline that replaced it (S6). Its commit may have failed without saying so.
         // `open` looks again, for the pipeline that is replaced between here and there.
+        // The sink is asked before the source: a superseded pipeline that cannot reach its
+        // source would otherwise never learn that it must end.
         self.claim.check(&state.holder.to_string())?;
+        state.reach()?;
         // A source that was taken back ends before the position the sink recorded, and its
         // slot went back with it.
         let wal_end = if state.struck == Some(Disaster::Rewound) {
@@ -107,6 +110,7 @@ impl Connector for FakeConnector {
         // From here on nobody else may have it. The sink is opened even if the source fails.
         self.claim.opened();
         self.connect().await?;
+        self.world.state().reach()?;
         Ok((FakeSource::open(self.world.clone(), start), sink))
     }
 
@@ -128,6 +132,7 @@ impl Connector for FakeConnector {
         };
         self.claim.opened();
         self.connect().await?;
+        self.world.state().reach()?;
         let snapshot = FakeSnapshot::open(self.world.clone(), self.held.clone());
         Ok(Opened {
             snapshot,

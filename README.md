@@ -34,15 +34,15 @@ Debezium은 도달하려는 수준의 기준이다. 출력 형식을 지금 맞�
 
 | 항목 | 현재 | 남은 것 |
 |---|---|---|
-| 변경 수집 | 논리 복제(`pgoutput`), Publication의 모든 테이블, 복제 식별자 네 가지, TRUNCATE, TOAST의 바뀌지 않은 값 표시 | 진행 중인 트랜잭션의 스트리밍, 2단계 커밋의 준비 단계 |
+| 변경 수집 | 논리 복제(`pgoutput`), Publication의 모든 테이블, 복제 식별자 네 가지, TRUNCATE, TOAST의 바뀌지 않은 값 표시 | 진행 중인 트랜잭션의 스트리밍(측정한 뒤 구현하지 않기로 했다: [notes/dev-log-v0.9.md](notes/dev-log-v0.9.md) Step 8), 2단계 커밋의 준비 단계 |
 | 스키마 변경 | 테이블별 스키마 버전을 기록하고 이벤트가 자기 버전을 가리킨다 | 스키마 레지스트리 연동, Avro 등 다른 형식 |
 | 타입 | 정수, 실수, 불리언은 JSON 값. 그 밖은 PostgreSQL의 텍스트 표현 | 타입별 논리 표현 |
 | 초기 스냅샷 | 두 Sink에서 처음 시작할 때, 읽기 연결 여럿, 중단 뒤 테이블 단위로 재개, 테이블을 지정한 재스냅샷(`cdc snapshot`) | 증분 스냅샷 (v1.0 이후) |
-| Kafka 전달 | 엔진의 커밋 하나가 Kafka 트랜잭션 하나. 테이블별 토픽, 키는 행의 식별자. `read_committed` 소비자에게 중복이 없다 | 삭제 표식(tombstone), 여러 브로커와 복제에서의 검증, Debezium 호환 형식 (Phase 10) |
+| Kafka 전달 | 엔진의 커밋 하나가 Kafka 트랜잭션 하나. 테이블별 토픽, 키는 행의 식별자. `read_committed` 소비자에게 중복이 없다. 브로커 세 대(복제 3)에서 리더와 조정자의 강제 종료, 차례로 하는 재시작을 넣어 검증했다 | 삭제 표식(tombstone), Debezium 호환 형식 (Phase 10) |
 | 전달 보장 | 최소 한 번. 모든 이벤트에 키 `(commit_lsn, event_index)` | exactly-once (v1.0 이후) |
-| 장애 복구 | 저장이 확인된 위치에서 재시작, 일시 오류의 재시도, 시작할 때 원본과 Sink의 짝 검사, Sink마다 파이프라인 하나 | 원본의 장애 조치 뒤 재개, 엔진의 고가용성. 조사했고 구현하지 않았다([notes/failover-report.md](notes/failover-report.md)) |
+| 장애 복구 | 저장이 확인된 위치에서 재시작, 일시 오류의 재시도, 시작할 때 원본과 Sink의 짝 검사, Sink마다 파이프라인 하나. 디스크가 찬 서버는 공간이 생기면 이어 간다 | 원본의 장애 조치 뒤 재개, 엔진의 고가용성. 조사했고 구현하지 않았다([notes/failover-report.md](notes/failover-report.md)) |
 | 운영 | 설정 파일(TOML)과 환경 변수, 슬롯과 Publication의 이름, 지표(Prometheus 형식)와 `/health`, JSON 로그, `cdc status`, 쓰기를 멈추지 않는 대조(`verifier state --online`), PostgreSQL과 Kafka 접속의 TLS, 파일의 비밀번호 ([notes/operations.md](notes/operations.md)) | 실행 중 설정 변경, 관리 주소의 인증, 클라이언트 인증서, 건수와 체크섬만의 가벼운 대조 |
-| 성능 | 지연과 처리량의 측정([notes/measurement.md](notes/measurement.md)) | 병목 분석, 72시간 실행, Debezium과의 비교 측정 (Phase 9) |
+| 성능 | 구간별 시간의 측정([notes/measurement.md](notes/measurement.md): 느린 쪽은 Sink다), 6시간의 장시간 실행(부하, 고장, 대조의 되풀이), Debezium 3.8과의 비교 측정([notes/debezium-comparison.md](notes/debezium-comparison.md): 지연 p50 7 ms 대 65–480 ms, 1,000만 행 스냅샷 25초 대 38–83초, 메모리 16–93 MB 대 1.2–2.7 GB. 단일 행 트랜잭션의 처리량은 조정한 Debezium이 1.8배다) | 72시간 실행 (Phase 9), 단일 행 트랜잭션의 처리량 |
 | 소스 | PostgreSQL 15–19 | MySQL (v1.0 이후) |
 | 변환과 생태계 | 없음 | Kafka Connect의 변환(SMT)에 해당하는 기능과 다른 도구와의 연동은 미정이다. 진행 결과를 보고 정한다 |
 
@@ -57,7 +57,7 @@ Debezium은 도달하려는 수준의 기준이다. 출력 형식을 지금 맞�
 | 6 | Kafka Sink | 완료 |
 | 7 | 초기 스냅샷 | 완료 |
 | 8 | 운영 기능: 설정, 지표, 상태 조회, 운영 중 대조, TLS | 완료 ([notes/v0.8-spec.md](notes/v0.8-spec.md), [notes/dev-log-v0.8.md](notes/dev-log-v0.8.md), [notes/operations.md](notes/operations.md)) |
-| 9 | 성능과 장시간 검증, Debezium과의 비교 측정 | 계획 |
+| 9 | 성능과 장시간 검증, Debezium과의 비교 측정 | 완료. 장시간 실행은 6시간까지 했고, 72시간 실행은 Phase 10의 마지막으로 옮겼다 ([notes/v0.9-spec.md](notes/v0.9-spec.md), [notes/dev-log-v0.9.md](notes/dev-log-v0.9.md), [notes/debezium-comparison.md](notes/debezium-comparison.md)) |
 | 10 | v1.0 릴리스 후보: Debezium 호환 인코더, 보안 점검, 운영 문서 | 계획 |
 
 v1.0 이후로 둔 것: MySQL 소스, exactly-once 전달, 증분 스냅샷, 파일과 S3 Sink, 웹 관리 콘솔.
@@ -284,7 +284,7 @@ smoke.sh는 직접 SQL 변경, 롤백, 결과 저장 직후 강제 종료 및 �
 - 값: 정수와 실수는 JSON 수, 불리언은 JSON 불리언, SQL NULL은 JSON null, 그 밖의 타입(`numeric`, 시각, `jsonb`, 배열 등)은 PostgreSQL의 텍스트 표현이다. `NaN`, 무한대, `-0`은 텍스트로 싣는다.
 - 초기 스냅샷(Phase 7, `notes/v0.7-spec.md`)은 두 Sink에서, 슬롯 없이 처음 시작할 때(`cdc setup source --no-slot`), 읽기 연결 여럿(`CDC_SNAPSHOT_WORKERS`, 기본 4)으로 읽는다. 측정한 구성에서는 Sink 쓰기가 병목이어서 연결 수가 전체 시간을 바꾸지 않는다. 스냅샷이 중단되면 끝난 테이블은 건너뛰고, 읽던 테이블은 새 스냅샷으로 처음부터 다시 읽는다(Sink가 끊긴 경우도 같다). 이미 쓰고 있는 Sink에서는 `cdc snapshot <스키마.테이블>…`(전체는 `--all`)로 테이블을 다시 읽게 한다: 실행 중인 파이프라인은 다음 커밋에서 `superseded`로 끝나고(원본의 WAL이 움직이지 않으면 끝나지 않으므로 직접 멈춘다), 다음에 시작한 파이프라인이 그 테이블들만 읽은 뒤 스트림을 잇는다. 기본값이 있는 컬럼 추가나 컬럼 이름 변경처럼 이벤트 없이 행이 바뀐 뒤, 또는 Publication에 나중에 넣은 테이블의 기존 행이 필요할 때 쓴다. 소비자는 `SNAPSHOT_BEGIN`에서 그 테이블에 대해 가진 것을 버려야 한다. `cdc setup`으로 슬롯을 먼저 만들면 전과 같이 슬롯 생성 후 커밋되는 변경부터 읽는다. 진행 중인 트랜잭션의 스트리밍과 2단계 커밋의 준비 단계는 쓰지 않는다(트랜잭션은 커밋된 뒤에 통째로 온다).
   지원하지 않는 메시지는 오류로 중단하며 해당 트랜잭션을 확인하지 않는다.
-- Sink 트랜잭션 하나는 서버와의 왕복 2회다(묶음이 500행을 넘으면 500행마다 1회 추가).
+- Sink 트랜잭션 하나는 서버와의 왕복 2회다(묶음이 2,000행을 넘으면 2,000행마다 1회 추가. `CDC_SINK_INSERT_ROWS`).
 - 저장 형식이 Phase 4의 것(형식 1)인 Sink는 그대로 쓸 수 없다. `cdc setup sink`가 알려 주며, Sink를 비우고 슬롯을 다시 만들어야 한다.
 - `cdc`가 오래 멈춰 있으면 슬롯이 WAL을 붙잡는다. 접속은 로컬 실습용이며 TLS를 사용하지 않는다.
 - Kafka Sink: 엔진의 커밋 하나가 Kafka 트랜잭션 하나이며 이벤트, 새 스키마 버전, 위치 레코드를 함께 쓴다. 테이블마다 토픽 하나, 키는 행의 식별자다. 식별자가 `FULL`이나 `NOTHING`인 테이블은 키가 없어 파티션 0만 쓴다. TRUNCATE는 모든 파티션에 하나씩 쓴다. 스냅샷의 `READ`는 행의 식별자를 키로 하고, 표식 `SNAPSHOT_BEGIN`과 `SNAPSHOT_END`는 TRUNCATE처럼 모든 파티션에 쓴다. 중단된 스냅샷이 쓴 `READ`는 토픽에 남으므로 유효한 것은 마지막 `SNAPSHOT_BEGIN` 뒤의 것이다. 진행 상태는 `<접두어>.snapshots` 토픽에 이벤트와 같은 Kafka 트랜잭션으로 쓴다. 소비자는 `isolation.level=read_committed`로 읽어야 하며, 그렇게 읽으면 중복이 없다. 원본 트랜잭션 하나는 Kafka 트랜잭션의 제한 시간(기본 15분) 안에 끝나야 한다. 삭제 표식(tombstone)은 쓰지 않는다. 브로커 한 대, 복제 없음, 암호화와 인증 없음에서만 검증했다. 남은 것은 [notes/v0.6-spec.md](notes/v0.6-spec.md) 6장에 있다.

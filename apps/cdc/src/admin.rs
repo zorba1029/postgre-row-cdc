@@ -3,27 +3,89 @@
 //! pages over HTTP. Nothing here changes the pipeline: a request is answered from the sums.
 use anyhow::{Context, Result};
 use cdc_core::{lsn, Measured, Meter};
-use cdc_telemetry::metrics::{Counters, Phase, Totals};
+use cdc_telemetry::metrics::{Counters, Phase, Totals, STAGES};
 use http_body_util::Full;
 use hyper::{body::Bytes, header::CONTENT_TYPE, service::service_fn, Method, Request, Response};
 use hyper_util::rt::TokioIo;
-use std::{convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 use tokio::net::TcpListener;
 use tracing::{debug, info, warn};
 
 /// The pipeline's meter: every measurement goes into the sums.
-pub struct Counting(pub Arc<Counters>);
+pub struct Counting {
+    counters: Arc<Counters>,
+    /// When the pipeline entered the phase it is in, and the sums then.
+    lap: Mutex<Option<(Instant, Totals)>>,
+}
+
+impl Counting {
+    pub fn new(counters: Arc<Counters>) -> Self {
+        Self {
+            counters,
+            lap: Mutex::new(None),
+        }
+    }
+
+    /// The pipeline leaves a phase, for `next` or for good. If it measured its stages
+    /// there (`CDC_STAGE_TIMES`), one line of the log says how long the phase took and
+    /// where the time went (notes/v0.9-spec.md 3.2; `scripts/stages.sh` reads it).
+    pub fn lap(&self, next: bool) {
+        let now = self.counters.totals();
+        let before = {
+            let mut lap = self.lap.lock().unwrap();
+            let fresh = next.then(|| (Instant::now(), now.clone()));
+            std::mem::replace(&mut *lap, fresh)
+        };
+        let Some((since, before)) = before else {
+            return;
+        };
+        let stages: Vec<u64> = (now.stages.iter().zip(before.stages))
+            .map(|(now, before)| now.0 - before.0)
+            .collect();
+        if now
+            .stages
+            .iter()
+            .zip(before.stages)
+            .all(|(n, b)| n.1 == b.1)
+        {
+            return;
+        }
+        let seconds = |nanos: u64| format!("{:.6}", nanos as f64 / 1e9);
+        let stages: Vec<String> = (STAGES.iter().zip(stages))
+            .map(|(name, nanos)| format!("{name}={}", seconds(nanos)))
+            .collect();
+        info!(
+            phase = %before.phase.name(),
+            seconds = %format_args!("{:.6}", since.elapsed().as_secs_f64()),
+            rows = now.rows_committed - before.rows_committed,
+            transactions = now.transactions_committed - before.transactions_committed,
+            commits = now.commits - before.commits,
+            snapshot_rows = now.snapshot_rows - before.snapshot_rows,
+            waited = %seconds((now.backpressure_micros - before.backpressure_micros) * 1000),
+            times = %stages.join(" "),
+            "stages"
+        );
+    }
+}
 
 impl Meter for Counting {
     fn record(&self, measured: Measured) {
-        let counters = &self.0;
+        let counters = &self.counters;
         match measured {
-            Measured::Phase(phase) => counters.phase(match phase {
-                cdc_core::Phase::Starting => Phase::Starting,
-                cdc_core::Phase::Snapshot => Phase::Snapshot,
-                cdc_core::Phase::Streaming => Phase::Streaming,
-                cdc_core::Phase::Waiting => Phase::Waiting,
-            }),
+            Measured::Phase(phase) => {
+                counters.phase(match phase {
+                    cdc_core::Phase::Starting => Phase::Starting,
+                    cdc_core::Phase::Snapshot => Phase::Snapshot,
+                    cdc_core::Phase::Streaming => Phase::Streaming,
+                    cdc_core::Phase::Waiting => Phase::Waiting,
+                });
+                self.lap(true);
+            }
             Measured::Row => counters.row(),
             Measured::Transaction { commit_time } => counters.transaction(commit_time),
             Measured::Waited(time) => counters.waited(time),
@@ -38,6 +100,7 @@ impl Meter for Counting {
             Measured::Chunk { table, rows, .. } => counters.chunk(table, rows),
             Measured::TableDone { .. } => counters.table_done(),
             Measured::Restart { .. } => counters.restart(),
+            Measured::Stage { stage, took } => counters.stage(stage as usize, took),
         }
     }
 }
@@ -168,6 +231,25 @@ pub async fn serve(listener: TcpListener, counters: Arc<Counters>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stages_are_counted_under_the_names_the_pipeline_gives_them() {
+        let names: Vec<&str> = cdc_core::Stage::ALL.iter().map(|s| s.name()).collect();
+        assert_eq!(names, cdc_telemetry::metrics::STAGES);
+        for (place, stage) in cdc_core::Stage::ALL.iter().enumerate() {
+            assert_eq!(*stage as usize, place);
+        }
+        let counters = Arc::new(Counters::new());
+        // A pipeline that does not measure its stages has no such metric.
+        assert!(!counters.render("0").contains("cdc_stage_seconds_total"));
+        Counting::new(counters.clone()).record(Measured::Stage {
+            stage: cdc_core::Stage::Encode,
+            took: Duration::from_nanos(1_500),
+        });
+        let page = counters.render("0");
+        assert!(page.contains("cdc_stage_seconds_total{stage=\"encode\"} 0.000002"));
+        assert!(page.contains("cdc_stage_measurements_total{stage=\"encode\"} 1"));
+    }
 
     #[test]
     fn the_three_pages_and_nothing_else() {

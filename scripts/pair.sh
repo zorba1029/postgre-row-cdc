@@ -42,16 +42,30 @@ pair_stop() {
   docker stop "$C" "$S" >/dev/null 2>&1 || :
 }
 
+# pg_run NAME ARGS...: a container that is removed when it stops. Tried again when it does
+# not start: a host port can be in use for a moment (the ports of these scripts are in the
+# range a Linux kernel takes local ports of outgoing connections from).
+pg_run() {
+  pg_name=$1
+  shift
+  for _ in 1 2 3 4 5; do
+    docker run -d --rm --name "$pg_name" "$@" >/dev/null && return 0
+    docker rm -f "$pg_name" >/dev/null 2>&1 || :
+    sleep 3
+  done
+  return 1
+}
+
 # pair_start [server settings of the source...]: fresh source and sink, then `cdc setup`.
 # SINK_SETTINGS holds server settings of the sink; PAIR_SETUP another form of the setup
 # (`setup --no-slot`).
 pair_start() {
   pair_stop
-  docker run -d --rm --name "$C" -p "127.0.0.1:$SOURCE_PORT:5432" -e POSTGRES_PASSWORD=local_only \
-    -e POSTGRES_DB=row_lab "$PG_IMAGE" postgres -c wal_level=logical "$@" >/dev/null
+  pg_run "$C" -p "127.0.0.1:$SOURCE_PORT:5432" -e POSTGRES_PASSWORD=local_only \
+    -e POSTGRES_DB=row_lab "$PG_IMAGE" postgres -c wal_level=logical "$@"
   # shellcheck disable=SC2086
-  docker run -d --rm --name "$S" -p "127.0.0.1:$SINK_PORT:5432" -e POSTGRES_PASSWORD=local_only \
-    -e POSTGRES_DB=row_sink "$PG_IMAGE" postgres ${SINK_SETTINGS:-} >/dev/null
+  pg_run "$S" -p "127.0.0.1:$SINK_PORT:5432" -e POSTGRES_PASSWORD=local_only \
+    -e POSTGRES_DB=row_sink "$PG_IMAGE" postgres ${SINK_SETTINGS:-}
   pg_wait "$C" row_lab
   pg_wait "$S" row_sink
   docker exec -i "$S" psql -Xq -v ON_ERROR_STOP=1 -U postgres -d row_sink <sql/sink-instance.sql

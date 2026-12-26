@@ -77,7 +77,19 @@ pub struct Counters {
     snapshot_tables_done: AtomicU64,
     restarts: AtomicU64,
     phase: AtomicU8,
+    /// Time spent in each stage, in nanoseconds (a stage of one row takes less than a
+    /// microsecond), and how often it was measured. All 0 unless stages are measured.
+    stage_nanos: [AtomicU64; STAGES.len()],
+    stage_count: [AtomicU64; STAGES.len()],
 }
+
+/// The stages of the pipeline whose time is summed when it is asked for, in the order the
+/// pipeline numbers them (`cdc_core::Stage`): the first eight make up the time of the two
+/// actors, the others are parts of them.
+pub const STAGES: [&str; 12] = [
+    "source", "mailbox", "write", "commit", "drain", "close", "prepare", "shut", "decode",
+    "encode", "exchange", "finish",
+];
 
 /// What `/status` and the line of statistics show: the sums at one moment.
 #[derive(Debug, Clone, PartialEq)]
@@ -97,6 +109,8 @@ pub struct Totals {
     pub restarts: u64,
     pub snapshot_rows: u64,
     pub snapshot_tables_done: u64,
+    /// Nanoseconds and number of measurements of each of [`STAGES`].
+    pub stages: [(u64, u64); STAGES.len()],
 }
 
 impl Counters {
@@ -188,6 +202,16 @@ impl Counters {
         self.restarts.fetch_add(1, Relaxed);
     }
 
+    /// `stage`: its place in [`STAGES`].
+    pub fn stage(&self, stage: usize, took: Duration) {
+        if let (Some(nanos), Some(count)) =
+            (self.stage_nanos.get(stage), self.stage_count.get(stage))
+        {
+            nanos.fetch_add(took.as_nanos() as u64, Relaxed);
+            count.fetch_add(1, Relaxed);
+        }
+    }
+
     /// How long the oldest transaction that was received and is not committed has waited
     /// since it committed on the source. 0 while none waits: a quiet source is not behind.
     /// The two clocks are those of two machines.
@@ -221,6 +245,12 @@ impl Counters {
             restarts: self.restarts.load(Relaxed),
             snapshot_rows: self.snapshot_rows.lock().unwrap().values().sum(),
             snapshot_tables_done: self.snapshot_tables_done.load(Relaxed),
+            stages: std::array::from_fn(|n| {
+                (
+                    self.stage_nanos[n].load(Relaxed),
+                    self.stage_count[n].load(Relaxed),
+                )
+            }),
         }
     }
 
@@ -314,6 +344,32 @@ impl Counters {
             "Runs of the pipeline that ended with an error and were started again.",
             totals.restarts.to_string(),
         );
+        // Only a pipeline that measures its stages has them.
+        if totals.stages.iter().any(|(_, count)| *count > 0) {
+            let _ = writeln!(
+                out,
+                "# HELP cdc_stage_seconds_total Time spent in a stage of the pipeline.\n\
+                 # TYPE cdc_stage_seconds_total counter"
+            );
+            for (name, (nanos, _)) in STAGES.iter().zip(totals.stages) {
+                let seconds = nanos as f64 / 1e9;
+                let _ = writeln!(
+                    out,
+                    "cdc_stage_seconds_total{{stage=\"{name}\"}} {seconds:.6}"
+                );
+            }
+            let _ = writeln!(
+                out,
+                "# HELP cdc_stage_measurements_total Times a stage was measured.\n\
+                 # TYPE cdc_stage_measurements_total counter"
+            );
+            for (name, (_, count)) in STAGES.iter().zip(totals.stages) {
+                let _ = writeln!(
+                    out,
+                    "cdc_stage_measurements_total{{stage=\"{name}\"}} {count}"
+                );
+            }
+        }
         let _ = writeln!(
             out,
             "# HELP cdc_snapshot_rows_total Rows of snapshots stored, by the table's OID.\n\

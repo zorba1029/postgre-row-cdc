@@ -9,7 +9,7 @@
 | 환경 | 한 장비의 컨테이너. PostgreSQL 15.20, 16.16, 17.12, 18.7, 19.0(`postgres:N-alpine`), Toxiproxy 2.12.0. 원본과 Sink는 같은 버전. Sink는 PostgreSQL |
 | 실행 | `PG_VERSION=17 sh experiments/failover/run.sh [부분]`. 미리 빌드한 `target/failover-bin/{cdc,producer,verifier}`를 그대로 썼고 코드는 고치지 않았다 |
 | 상태 | 완료(2026-12-25). 본문의 `RESULT` 줄은 마지막 실행의 출력 그대로다(`target/failover-logs/run-pg<버전>.txt`). 3.1만 그 뒤에 따로 실행했다 |
-| 보고서 뒤의 변경 | 3.4의 결함(타임라인을 마지막 체크포인트에서 읽는다)은 이 보고서를 쓴 뒤 같은 Phase에서 고쳤다(3.7, `dev-log-v0.8.md` Step 7). 본문은 고치기 전의 바이너리로 얻은 결과이고, 그대로 두었다 |
+| 보고서 뒤의 변경 | 3.4의 결함(타임라인을 마지막 체크포인트에서 읽는다)은 이 보고서를 쓴 뒤 같은 Phase에서 고쳤다(3.7, `dev-log-v0.8.md` Step 7). 본문은 고치기 전의 바이너리로 얻은 결과이고, 그대로 두었다. 7장의 2번(`cdc snapshot`의 오류 문구, 밀려난 프로세스의 소유자 확인 순서)은 Phase 9의 Step 1에서 고쳤다(`dev-log-v0.9.md`): 4.1과 6.3의 해당 출력은 고치기 전의 것이다 |
 
 ## 1. 결론
 
@@ -450,7 +450,7 @@ RESULT pg=17.12 part=cut wal_sender_timeout=10s runs=3 median_slot_free_s=9.04 m
 | 순서 | 무엇을 | Phase | 근거 |
 |---:|---|---|---|
 | 1 | 타임라인을 지금 쓰는 WAL에서 읽는다 | **고쳤다(3.7)** | 3.4. 승격 뒤 66초 동안 시작 검사가 거부하지 않았다 |
-| 2 | `cdc snapshot`의 오류 문구, 밀려난 프로세스의 소유자 확인 순서 | Phase 8의 후속 수정 또는 Phase 9 | 4.1, 6.3 |
+| 2 | `cdc snapshot`의 오류 문구, 밀려난 프로세스의 소유자 확인 순서 | **고쳤다(Phase 9 Step 1)** | 4.1, 6.3 |
 | 3 | 운영 문서: 장애 조치 뒤의 절차(새 Sink), `SNAPSHOT_BEGIN`의 소비자 규칙, failover 슬롯을 만드는 방법, 프로세스를 다시 시작하는 구성 | Phase 10 | 3.1, 4.2, 4.3, 6.2 |
 | 4 | 승격된 원본에서 이어 가기(조건: Sink의 위치 ≤ 갈라진 위치), failover 슬롯 설정, `make failover` | Phase 10 | 3.5, 3.6 |
 | 5 | 원본이 바뀐 Sink를 다시 맞추는 명령, 키의 타임라인 | Phase 10에서 판단 | 4.4 |
