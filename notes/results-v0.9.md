@@ -1472,3 +1472,4 @@ ALL PASS: slot wal sink sinkdata sinkwal broker
 | `c3ba0f8` (Step 6–8) | 51927026242, 51927021325 | 아홉 작업 통과(두 실행 모두) |
 | `4b713d0` (Step 8, 버전별 실행) | 51931409685 | 아홉 작업 통과 |
 | `4b713d0` (Step 8, 버전별 실행) | 51931413482 | `kafka-cluster` 실패(`leader`에서 죽인 브로커를 다시 시작할 때 `failed to bind host port 127.0.0.1:55606/tcp: address already in use`, `FAIL  leader: node 2 did not start again`), 나머지 여덟 통과. 실패한 작업만 다시 실행해 통과 |
+| `2999c76` (72시간 실행을 Phase 10으로, 브로커 다시 시작의 재시도) | 51958231588, 51958226742 | 아홉 작업 통과(두 실행 모두) |
