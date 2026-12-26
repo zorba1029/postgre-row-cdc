@@ -24,13 +24,17 @@ use tokio_postgres::{error::SqlState, Client, Statement};
 use tracing::{debug, info, trace};
 
 /// Rows held in memory before they are sent as one INSERT, unless set otherwise
-/// ([`PgSink::insert_rows`]).
-pub const INSERT_ROWS: usize = 500;
+/// ([`PgSink::insert_rows`]). Each INSERT of a transaction that has more rows is a round
+/// trip, and a statement of more rows costs the server less a row: 2,000 stored a large
+/// transaction 1.3 times as fast as 500 without an added round trip and 2.7 times as fast
+/// with one of 20 ms (notes/measurement.md, v0.9).
+pub const INSERT_ROWS: usize = 2000;
 
 /// Connection-level SQLSTATEs: connection exceptions (class 08), server shutting down or
-/// starting, too many connections.
+/// starting, too many connections. And a full disk (53100): an operator can make space, and
+/// the server takes the same statement then (notes/v0.9-spec.md 3.6).
 fn transient_state(code: &str) -> bool {
-    code.starts_with("08") || matches!(code, "57P01" | "57P02" | "57P03" | "53300")
+    code.starts_with("08") || matches!(code, "57P01" | "57P02" | "57P03" | "53300" | "53100")
 }
 
 fn classify(error: anyhow::Error) -> Error {
@@ -268,6 +272,7 @@ pub struct PgSink {
     snapshots: Vec<TableProgress>,
     /// Rows held in memory before they are sent as one INSERT.
     insert_rows: usize,
+    stages: cdc_core::Stages,
 }
 
 impl PgSink {
@@ -401,6 +406,7 @@ impl PgSink {
             floor,
             versions,
             snapshots,
+            stages: cdc_core::Stages::default(),
             insert_rows: INSERT_ROWS,
         })
     }
@@ -409,6 +415,13 @@ impl PgSink {
     /// the sink grows with it, and every INSERT is answered before more rows are sent.
     pub fn insert_rows(mut self, rows: usize) -> Self {
         self.insert_rows = rows.max(1);
+        self
+    }
+
+    /// The times of encoding, of the exchanges with the server and of COMMIT are told to
+    /// `stages` (`cdc_core::Stage`).
+    pub fn measured(mut self, stages: cdc_core::Stages) -> Self {
+        self.stages = stages;
         self
     }
 
@@ -429,6 +442,7 @@ impl PgSink {
         let new = self.versions.take_unsent();
         let b = std::mem::take(&mut self.buffer);
         let position = checkpoint.map(lsn);
+        let exchange = self.stages.begin();
         let (began, versions, stored, moved) = {
             let schemas = (
                 new.iter().map(|n| n.relation.oid).collect::<Vec<_>>(),
@@ -504,6 +518,7 @@ impl PgSink {
                 },
             )
         };
+        self.stages.end(cdc_core::Stage::Exchange, exchange);
         if begin && began.is_ok() {
             trace!("sink transaction opened");
             self.begun = true;
@@ -563,7 +578,9 @@ impl PgSink {
     }
 
     async fn take(&mut self, row: RowEvent) -> Result<()> {
+        let began = self.stages.begin();
         let json = event::to_json(&row.relation, row.op, &row.old, row.new.as_ref())?;
+        self.stages.end(cdc_core::Stage::Encode, began);
         self.probe.reached(Point::BeforeSink);
         if self
             .sources
@@ -601,7 +618,7 @@ impl PgSink {
         self.buffer.relation.push(row.relation);
         if self.buffer.event.len() >= self.insert_rows {
             // Answered before more is sent: what is held stays bounded, and an error is
-            // known after 500 rows at most.
+            // known after that many rows at most.
             self.send(None).await?;
         }
         Ok(())
@@ -645,7 +662,9 @@ impl PgSink {
         if with_events {
             self.probe.reached(Point::MidSink);
         }
+        let began = self.stages.begin();
         self.db.batch_execute("COMMIT").await?;
+        self.stages.end(cdc_core::Stage::Finish, began);
         self.begun = false;
         self.versions.committed();
         for source in self.sources.drain(..) {
@@ -749,7 +768,9 @@ impl PgSink {
         if with_events {
             self.probe.reached(Point::MidSink);
         }
+        let began = self.stages.begin();
         self.db.batch_execute("COMMIT").await?;
+        self.stages.end(cdc_core::Stage::Finish, began);
         self.begun = false;
         self.versions.committed();
         self.snapshots = after;
@@ -818,5 +839,22 @@ impl Sink for PgSink {
             }
         };
         ended.await.map_err(classify)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_disk_is_worth_another_try() {
+        // An operator can make space, and the same statement is taken then.
+        assert!(transient_state("53100"));
+        assert!(transient_state("08006"));
+        assert!(transient_state("57P03"));
+        // What the statement itself is refused for stays fatal.
+        assert!(!transient_state("42P01"));
+        assert!(!transient_state("23505"));
+        assert!(!transient_state("25006"));
     }
 }

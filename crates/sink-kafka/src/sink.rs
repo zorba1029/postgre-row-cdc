@@ -126,8 +126,17 @@ async fn blocking<T: Send + 'static>(
     what: &str,
     call: impl FnOnce() -> KafkaResult<T> + Send + 'static,
 ) -> Result<T, Error> {
+    blocking_as(what, failed, call).await
+}
+
+/// As [`blocking`], with the errors classified by `classify`.
+async fn blocking_as<T: Send + 'static>(
+    what: &str,
+    classify: fn(&str, KafkaError) -> Error,
+    call: impl FnOnce() -> KafkaResult<T> + Send + 'static,
+) -> Result<T, Error> {
     match spawn_blocking(call).await {
-        Ok(result) => result.map_err(|e| failed(what, e)),
+        Ok(result) => result.map_err(|e| classify(what, e)),
         Err(e) => Err(Error::transient(format!("{what}: {e}"))),
     }
 }
@@ -311,8 +320,10 @@ impl Writer {
     /// error is the cause, and it is the one that is returned.
     async fn commit(&mut self, limit: Duration) -> Result<(), Error> {
         self.delivered().await;
+        // Every topic of the transaction was listed or created by this sink before it
+        // wrote to it: an unknown topic is no verdict here (see `KafkaSink::failure`).
         if let Some(first) = self.deliveries().failed.lock().unwrap().take() {
-            return Err(failed("a record was not delivered", first));
+            return Err(failed_for_listed("a record was not delivered", first));
         }
         let unconfirmed = self.deliveries().unconfirmed.swap(0, Ordering::AcqRel);
         if unconfirmed > 0 {
@@ -322,7 +333,8 @@ impl Writer {
             )));
         }
         let producer = self.producer.clone();
-        blocking("committing", move || producer.commit_transaction(limit)).await?;
+        let committing = move || producer.commit_transaction(limit);
+        blocking_as("committing", failed_for_listed, committing).await?;
         self.open = false;
         Ok(())
     }
@@ -356,13 +368,29 @@ fn admin(config: &Config) -> Result<AdminClient<DefaultClientContext>, Error> {
         .map_err(|e| failed("creating the admin client", e))
 }
 
-/// Creates a topic unless it exists. `true`: it was created.
+/// Whether a topic that the broker refused to create can never be created.
+///
+/// `in_use`: the sink's own topics exist, and they were created with the same number of
+/// replicas. "Invalid replication factor" then says that fewer brokers are registered now
+/// than the topic is to have replicas, which ends when a broker comes back. Seen with
+/// three brokers: one was being restarted when a table was new to the sink, and the
+/// pipeline ended for good. For `cdc setup sink` the answer stays a verdict on the setting.
+fn refused_for_good(code: Code, in_use: bool) -> bool {
+    match code {
+        Code::InvalidReplicationFactor if in_use => false,
+        other => permanent(other),
+    }
+}
+
+/// Creates a topic unless it exists. `true`: it was created. `in_use`: see
+/// [`refused_for_good`].
 async fn create(
     admin: &AdminClient<DefaultClientContext>,
     topic: &str,
     partitions: i32,
     replication: i32,
     settings: &[(&str, &str)],
+    in_use: bool,
 ) -> Result<bool, Error> {
     let mut new = NewTopic::new(topic, partitions, TopicReplication::Fixed(replication));
     for (name, value) in settings {
@@ -380,8 +408,13 @@ async fn create(
         Some(Ok(_)) => Ok(true),
         Some(Err((_, Code::TopicAlreadyExists))) => Ok(false),
         Some(Err((_, code))) => {
-            let text = format!("{what}: {topic}: {code}");
-            Err(match permanent(code) {
+            let text = match code {
+                Code::InvalidReplicationFactor => format!(
+                    "{what}: {topic}: {code}: {replication} replicas need that many brokers"
+                ),
+                _ => format!("{what}: {topic}: {code}"),
+            };
+            Err(match refused_for_good(code, in_use) {
                 true => Error::fatal(text),
                 false => Error::transient(text),
             })
@@ -447,6 +480,7 @@ pub struct KafkaSink {
     /// The topic of that record is there: a sink that was set up before there were
     /// snapshots gets it with the first record.
     recording: bool,
+    stages: cdc_core::Stages,
 }
 
 /// What a topic the sink keeps for itself is created with: the newest record of a key is
@@ -550,7 +584,15 @@ impl KafkaSink {
                 .collect(),
             snapshots: recorded.into_iter().map(|r| r.table).collect(),
             recording: false,
+            stages: cdc_core::Stages::default(),
         })
+    }
+
+    /// The times of encoding, of handing records to the client and waiting for the broker
+    /// to have them, and of committing are told to `stages` (`cdc_core::Stage`).
+    pub fn measured(mut self, stages: cdc_core::Stages) -> Self {
+        self.stages = stages;
+        self
     }
 
     /// The record of snapshots as it was when this sink became the only writer, and as
@@ -571,13 +613,19 @@ impl KafkaSink {
     /// broker aborted a transaction that was open for too long, with no other producer
     /// anywhere. So the position record is read: if it names another owner, this sink was
     /// superseded; if it still names this one, a new producer can go on.
+    ///
+    /// Every topic of a transaction is one this sink asked the broker for or created
+    /// before it wrote to it, so "unknown topic or partition" is not a verdict here
+    /// ([`failed_for_listed`]). Seen with three brokers: a topic was created, and 300 ms
+    /// later the transaction coordinator, a broker that had just come back, refused to add
+    /// its partition to the transaction with that answer; the pipeline ended for good.
     async fn failure(&self, what: &str, e: KafkaError) -> Error {
         let error = match self.writer.deliveries().failed.lock().unwrap().take() {
             Some(first) => {
                 warn!(then = %describe(&e), "a record was not delivered");
-                failed("a record was not delivered", first)
+                failed_for_listed("a record was not delivered", first)
             }
-            None => failed(what, e),
+            None => failed_for_listed(what, e),
         };
         self.held(error).await
     }
@@ -617,11 +665,13 @@ impl KafkaSink {
         value: &[u8],
         headers: &[(&str, &str)],
     ) -> Result<(), Error> {
-        match self
+        let began = self.stages.begin();
+        let sent = self
             .writer
             .send(topic, partition, key, value, headers)
-            .await
-        {
+            .await;
+        self.stages.end(cdc_core::Stage::Exchange, began);
+        match sent {
             Ok(()) => Ok(()),
             Err(e) => Err(self.failure("handing a record to the client", e).await),
         }
@@ -641,6 +691,7 @@ impl KafkaSink {
             wanted,
             self.config.replication,
             settings,
+            true,
         )
         .await?
         {
@@ -759,7 +810,9 @@ impl KafkaSink {
             );
         }
         let (topic, partitions) = self.table(&row.relation).await?;
+        let began = self.stages.begin();
         let record = self.encoder.encode(&row, version)?;
+        self.stages.end(cdc_core::Stage::Encode, began);
         // The key of the event, by which a consumer recognises one it has seen (S4), for
         // those that do not read the value.
         let (position, index) = (lsn(row.position), row.index.to_string());
@@ -815,11 +868,16 @@ impl KafkaSink {
         let topic = self.config.checkpoint_topic();
         self.send(&topic, 0, Some(slot().as_bytes()), &record.to_bytes(), &[])
             .await?;
+        let began = self.stages.begin();
         self.writer.delivered().await;
+        self.stages.end(cdc_core::Stage::Exchange, began);
         if with_events {
             self.probe.reached(Point::MidSink);
         }
-        if let Err(error) = self.writer.commit(self.config.commit_limit).await {
+        let began = self.stages.begin();
+        let committed = self.writer.commit(self.config.commit_limit).await;
+        self.stages.end(cdc_core::Stage::Finish, began);
+        if let Err(error) = committed {
             return Err(self.held(error).await);
         }
         self.record = record;
@@ -956,7 +1014,7 @@ pub async fn initialise(
         (&schemas, &COMPACT[..1]),
         (&snapshots, &COMPACT[..]),
     ] {
-        if create(&admin, topic, 1, config.replication, settings).await? {
+        if create(&admin, topic, 1, config.replication, settings, false).await? {
             info!(%topic, "topic created");
         }
     }
@@ -1002,5 +1060,14 @@ mod tests {
         assert!(!failed_for_listed("asking", refused).is_transient());
         let slow = KafkaError::MetadataFetch(Code::OperationTimedOut);
         assert!(failed_for_listed("asking", slow).is_transient());
+    }
+
+    #[test]
+    fn too_few_brokers_for_a_new_topic_end_a_setup_and_not_a_sink_in_use() {
+        assert!(refused_for_good(Code::InvalidReplicationFactor, false));
+        assert!(!refused_for_good(Code::InvalidReplicationFactor, true));
+        // What is wrong with the topic itself stays so.
+        assert!(refused_for_good(Code::InvalidPartitions, true));
+        assert!(!refused_for_good(Code::RequestTimedOut, false));
     }
 }

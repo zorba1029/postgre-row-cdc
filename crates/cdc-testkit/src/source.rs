@@ -90,6 +90,7 @@ impl Source for FakeSource {
                 "fake server: can no longer get changes from replication slot",
             ));
         }
+        state.reach()?;
         if state.rng.one_in(faults.source_lost) {
             state.record.push(Record::SourceLost);
             return Err(Error::transient("fake source: connection lost"));

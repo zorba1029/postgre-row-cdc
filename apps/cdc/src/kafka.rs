@@ -93,6 +93,7 @@ pub struct KafkaConnector {
     snapshot_workers: u32,
     snapshot_pause: std::time::Duration,
     snapshot_lock_pause: std::time::Duration,
+    stages: cdc_core::Stages,
 }
 
 impl KafkaConnector {
@@ -117,7 +118,14 @@ impl KafkaConnector {
             snapshot_workers: source_postgres::WORKERS,
             snapshot_pause: std::time::Duration::ZERO,
             snapshot_lock_pause: std::time::Duration::ZERO,
+            stages: cdc_core::Stages::default(),
         })
+    }
+
+    /// The source and the sink this connector opens tell `stages` the times of their work.
+    pub fn measured(mut self, stages: cdc_core::Stages) -> Self {
+        self.stages = stages;
+        self
     }
 
     /// Blocks of a table a snapshot reads as one chunk, and the connections that read.
@@ -155,7 +163,7 @@ impl KafkaConnector {
         .await?;
         // The sink is opened even if what is opened after it fails.
         self.claim.opened();
-        Ok(sink)
+        Ok(sink.measured(self.stages.clone()))
     }
 
     /// `cdc snapshot`: as `PgConnector::request`.
@@ -201,10 +209,8 @@ impl Connector for KafkaConnector {
     type Snapshot = PgSnapshot;
 
     async fn inspect(&mut self) -> Result<StartState, Error> {
-        if self.source.as_ref().is_none_or(Client::is_closed) {
-            self.source = Some(source_postgres::connect(&self.source_url).await?);
-            debug!("control connection to the source opened");
-        }
+        // The sink before the source: a pipeline that was superseded must end, also while
+        // it cannot reach its source (notes/failover-report.md 6.3).
         // The sink first: what it recorded is then never newer than the WAL end read after it.
         // Two reads, not one: the opening compares the position again, and takes the
         // record of snapshots as it is when nobody else can write.
@@ -215,25 +221,75 @@ impl Connector for KafkaConnector {
             );
             Ok::<_, Error>((found?, recorded?))
         };
-        let (found, recorded) = match read.await {
+        let (mut found, recorded) = match read.await {
             Ok(found) => found,
             Err(e) => {
                 if e.is_transient() {
+                    // Says what the source keeps meanwhile, if the source can be asked.
+                    if self.source.as_ref().is_none_or(Client::is_closed) {
+                        self.source = source_postgres::connect(&self.source_url).await.ok();
+                    }
                     report_kept(self.source.as_ref()).await;
                 }
                 return Err(e);
             }
         };
+        // A commit of a superseded sink fails by itself. This is for the pipeline that is
+        // starting again for another reason, before it opens a producer and by that turns
+        // the newer pipeline's down.
+        if let Some(record) = &found {
+            self.claim.check(&record.owner)?;
+        }
+        if self.source.as_ref().is_none_or(Client::is_closed) {
+            self.source = Some(source_postgres::connect(&self.source_url).await?);
+            debug!("control connection to the source opened");
+        }
         let source = self.source.as_ref().expect("set above");
         let (id, timeline) = source_postgres::identity(source).await?;
         self.publication = Some(publication(source).await?);
+        let slot = source_postgres::slot_state(source).await?;
+        // A slot ahead of the sink ends the pipeline for good, and two things look like it.
+        // A pipeline that runs commits between the reading of the sink above and that of
+        // the slot: the position is read again, now after the slot. And the brokers can hold
+        // a commit they have answered and not made readable (the markers wait for
+        // `min.insync.replicas`): the position that can be read is then the one before,
+        // for as long as that lasts, and the start is given up to be tried again. The end
+        // of the topic is asked for before the last reading: what was settled then can be
+        // read now.
+        let confirmed = slot.as_ref().and_then(|s| s.confirmed);
+        if let Some(confirmed) = confirmed {
+            let behind = |found: &Option<sink_kafka::Position>| {
+                found.as_ref().filter(|r| confirmed > r.lsn).map(|r| r.lsn)
+            };
+            let mut readings = 0;
+            while let Some(read) = behind(&found) {
+                readings += 1;
+                if readings > 3 {
+                    if sink_kafka::unsettled(self.config.clone()).await? {
+                        return Err(Error::transient(format!(
+                            "replication slot {} is at {}, ahead of the position {} that can \
+                             be read from the sink, and a transaction of the sink has not \
+                             ended: the brokers have not made its records readable yet",
+                            cdc_core::slot(),
+                            cdc_core::lsn(confirmed),
+                            cdc_core::lsn(read)
+                        )));
+                    }
+                    found = sink_kafka::stored(self.config.clone()).await?;
+                    break;
+                }
+                if readings > 1 {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                }
+                found = sink_kafka::stored(self.config.clone()).await?;
+            }
+            if let Some(record) = &found {
+                self.claim.check(&record.owner)?;
+            }
+        }
         let sink = match &found {
             None => SinkState::Uninitialised,
             Some(record) => {
-                // A commit of a superseded sink fails by itself. This is for the pipeline
-                // that is starting again for another reason, before it opens a producer
-                // and by that turns the newer pipeline's down.
-                self.claim.check(&record.owner)?;
                 self.seen = record.owner.clone();
                 self.checkpoint = record.lsn;
                 let snapshots = recorded.into_iter().map(|r| r.table).collect();
@@ -243,7 +299,7 @@ impl Connector for KafkaConnector {
         Ok(StartState {
             source: id,
             timeline,
-            slot: source_postgres::slot_state(source).await?,
+            slot,
             wal_end: source_postgres::wal_end(source).await?,
             sink,
         })
@@ -257,7 +313,7 @@ impl Connector for KafkaConnector {
         let sink = self.open_sink(start).await?;
         let source =
             PgSource::connect(&self.source_url, start, self.probe.clone(), server_timeout).await?;
-        Ok((source, sink))
+        Ok((source.measured(self.stages.clone()), sink))
     }
 
     async fn open_snapshot(&mut self) -> Result<Opened<PgSnapshot, KafkaSink>, Error> {

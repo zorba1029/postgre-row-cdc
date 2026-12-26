@@ -76,8 +76,9 @@ listen = "127.0.0.1:9187"
 | `pipeline.idle_secs` | `CDC_IDLE_SECS` | 10 | 원본이 조용할 때 위치를 전진시키는 간격 |
 | `pipeline.idle_check_secs` | `CDC_IDLE_CHECK_SECS` | 10 | 커밋이 없을 때 Sink의 소유권과 요청을 확인하는 간격(0: 하지 않음) |
 | `pipeline.stats_secs` | `CDC_STATS_SECS` | 60 | 로그의 통계 줄 간격(0: 없음) |
+| `pipeline.stage_times` | `CDC_STAGE_TIMES` | 0 | 1이면 구간별 시간을 잰다(아래 4장) |
 | `snapshot.mode`, `snapshot.chunk_blocks`, `snapshot.workers`, `snapshot.start_secs` | `CDC_SNAPSHOT`, `CDC_SNAPSHOT_CHUNK_BLOCKS`, `CDC_SNAPSHOT_WORKERS`, `CDC_SNAPSHOT_START_SECS` | `initial`, 512, 4, 300 | 스냅샷 |
-| `sink.postgres.insert_rows` | `CDC_SINK_INSERT_ROWS` | 500 | PostgreSQL Sink가 한 번에 보내는 행 수 |
+| `sink.postgres.insert_rows` | `CDC_SINK_INSERT_ROWS` | 2000 | PostgreSQL Sink가 한 번에 보내는 행 수. 이보다 큰 트랜잭션은 이만큼마다 왕복 한 번이 든다. Sink까지의 왕복이 길면(수십 ms) 5000 이상으로 올린다: 20 ms에서 50만 행 트랜잭션이 2,000일 때 초당 약 3.8만 행, 5,000일 때 약 5.7만 행이었다. 메모리에 그만큼의 행을 둔다(행이 수십 kB이면 낮춘다) |
 | `sink.kafka.*` | `CDC_KAFKA_PARTITIONS` 등 | `cdc config` 참조 | Kafka Sink |
 | `sink.kafka.client` | `CDC_KAFKA_CLIENT=이름=값,…` | 없음 | Kafka 클라이언트 설정 |
 | `admin.listen` | `CDC_ADMIN_LISTEN` | 없음(듣지 않음) | `/metrics`, `/status`, `/health`의 주소 |
@@ -94,6 +95,7 @@ cdc --config /etc/cdc/cdc.toml               # 실행. 슬롯이 없으면 만�
 
 - 정상 종료: `SIGTERM` 또는 `SIGINT`. 종료 코드 0.
 - 일시적 오류(접속 끊김, 제한 시간)는 프로세스 안에서 1–30초 간격으로 다시 시작한다(`restarting`).
+- Kafka Sink에서 시작이 `a transaction of the sink has not ended`로 거듭 포기되면, 브로커가 받아들인 커밋의 레코드를 아직 읽을 수 있게 만들지 못한 것이다(위치 토픽의 동기화된 복제본이 `min.insync.replicas`보다 적다). 빠진 브로커가 돌아오면 파이프라인이 스스로 이어 간다. 그동안 원본의 슬롯은 WAL을 붙잡는다.
 - 그 밖의 오류는 프로세스를 끝낸다(종료 코드 1). 시작 검사의 거부(슬롯이 없음, 무효화됨, Sink보다 앞섬, 다른 원본의 Sink, 다른 슬롯의 Sink), TLS 실패, `superseded`가 여기에 속한다. 자동으로 다시 시작하게 하되, 같은 이유로 반복해서 끝나면 5장의 절차를 본다.
 - 한 Sink에는 파이프라인 하나만 쓴다. 두 번째 파이프라인이 Sink를 열면 첫 번째는 `superseded`로 끝난다.
 
@@ -136,6 +138,8 @@ status result=ok
 
 지표를 수집하지 않아도 로그에 `stats_secs`마다 한 줄이 남는다: `statistics phase=streaming rows=… transactions=… commits=… commit_ms=… waited_ms=… checkpoint=… lag_bytes=… lag_s=… restarts=…`. 로그는 표준 오류로 나가며 `log.format = "json"`이면 한 줄이 JSON 객체다.
 
+**구간별 시간.** `pipeline.stage_times = 1`이면 파이프라인이 구간마다 걸린 시간을 더한다. `/metrics`에 `cdc_stage_seconds_total{stage}`와 `cdc_stage_measurements_total{stage}`가 생기고, 단계(스냅샷, 스트림)를 떠날 때와 끝날 때 로그에 `stages phase=… seconds=… rows=… … times=source=… mailbox=… write=… commit=… drain=… close=… prepare=… shut=… decode=… encode=… exchange=… finish=…` 한 줄이 남는다. 앞의 여덟(`source`: 원본을 기다림, `mailbox`: Sink 쪽이 받을 것을 기다림, `write`, `commit`: Sink의 쓰기와 커밋, `drain`, `close`, `prepare`, `shut`: 시작과 끝)은 두 액터의 시간을 나눈 것이고, 뒤의 넷은 그 일부다(`decode`는 `source`의, `encode`는 `write`의, `exchange`는 `write`와 `commit`의, `finish`는 `commit`의). 느린 곳을 찾을 때 켠다. 기본은 끔이다.
+
 ## 5. 절차
 
 | 상황 | 확인 | 할 일 |
@@ -147,6 +151,10 @@ status result=ok
 | `superseded`로 끝났다 | 로그, `cdc status`의 `owner` | 다른 파이프라인이 Sink를 열었거나 요청이 있었다. 한 Sink에 파이프라인이 둘 실행되고 있지 않은지 본 뒤 다시 시작한다 |
 | `a sink belongs to one slot` | 설정의 `source.slot` | 슬롯 이름을 Sink를 초기화할 때의 것으로 되돌린다. 이름을 바꾸려면 새 Sink를 쓴다 |
 | 원본이 대기 서버로 넘어갔다 | 시작 검사가 타임라인이 다르다고 거부한다 | `notes/failover-report.md` |
+| 원본의 디스크가 WAL로 찬다 | `cdc status --max-lag-bytes N`(종료 코드 1), `retained_bytes`, `cdc_lag_bytes` | 파이프라인이 읽지 않는 동안 원본은 슬롯의 WAL을 지우지 못한다. `max_slot_wal_keep_size`가 있으면 한도에서 슬롯이 무효화된다(위의 줄). 없으면 디스크가 찬 때 원본 서버가 PANIC으로 끝난다: 응용의 쓰기도 멈춘다. 공간을 만들고 서버를 다시 시작한 뒤 파이프라인을 실행하면 슬롯이 전진하고 다음 체크포인트에 WAL이 지워진다. 서버가 내려가 있는 동안 파이프라인은 다시 시도만 한다 |
+| PostgreSQL Sink의 디스크가 찼다 | 로그의 `restarting` 줄에 `No space left on device`(SQLSTATE 53100), 또는 접속이 끊긴다 | 파이프라인은 끝나지 않고 다시 시도한다. 그동안 원본에 WAL이 쌓인다(위의 줄). 데이터의 파일 시스템만 찼으면 서버는 떠 있고, 공간을 만들면 이어 간다. WAL의 파일 시스템이 찼으면 서버가 끝나므로 공간을 만든 뒤 서버를 다시 시작한다 |
+| Kafka 브로커의 디스크가 찼다 | 브로커가 로그 디렉터리를 닫고 끝난다 | 파이프라인은 다시 시도한다. 공간을 만들고 브로커를 다시 시작하면 이어 간다 |
+| Kafka 브로커 일부가 없다 | 로그의 `restarting` 줄 | 셋 중 한 대가 없으면(복제 3, `min.insync.replicas=2`) 이어 간다. 다만 그동안 Sink에 처음 나타난 테이블의 토픽은 만들지 못하므로(복제 수만큼의 브로커가 필요하다: `InvalidReplicationFactor`, 또는 `creating a topic`의 시간 초과) 그 테이블의 변경에서 기다리고, 브로커가 돌아오면 이어 간다. 과반이 없으면 요청이 시간을 넘기고 파이프라인은 다시 시도만 한다 |
 | Kafka의 소비자가 이벤트를 보지 못한다 | 소비자의 `isolation.level` | `read_committed`여야 한다. 파이프라인이 강제 종료된 뒤에는 다음 파이프라인이 열린 트랜잭션을 끝낼 때까지 그 뒤의 레코드가 보이지 않는다 |
 
 ## 6. 대조
@@ -179,14 +187,19 @@ verifier state --online --kafka
 
 ## 8. 올릴 때
 
-- PostgreSQL 15–19에서 확인했다(원본과 Sink가 같은 버전). Kafka는 Apache Kafka 4.4.0의 브로커 하나에서 확인했다.
+- PostgreSQL 15–19에서 확인했다(원본과 Sink가 같은 버전). Kafka는 Apache Kafka 4.4.0의 브로커 하나와, 브로커 세 대(KRaft, 조정자 겸용, 토픽의 복제 3, `min.insync.replicas=2`)에서 확인했다(`make kafka-cluster`).
+- `sink.kafka.replication`은 `cdc setup sink`가 만드는 토픽과 파이프라인이 테이블마다 만드는 토픽에 같이 쓰인다. 초기화한 뒤에 클러스터의 브로커 수보다 큰 값으로 바꾸면 새 테이블의 토픽을 만들지 못하고 다시 시도만 한다.
+- 브로커의 힙은 파티션 수에 맞춘다. 검사에서 힙 512 MB의 브로커는 토픽 약 700개(파티션 약 2,100개, 복제 3)에서 `OutOfMemoryError`로 끝났다. 테이블마다 토픽이 하나다.
 - 빌드에는 perl이 필요하다(Kafka 클라이언트의 TLS를 위해 OpenSSL을 소스에서 빌드한다).
 
 ## 9. 확인하지 않은 것과 한계
 
-- 복제본이 여럿인 Kafka 클러스터, 원본과 Sink의 버전이 다른 조합, 클라이언트 인증서(mTLS).
+- 원본과 Sink의 버전이 다른 조합, 클라이언트 인증서(mTLS), 조정자와 브로커를 나눈 Kafka 클러스터, 여러 디스크(JBOD)를 쓰는 브로커.
 - 관리 주소에는 인증과 암호화가 없다.
 - 설정은 실행 중에 바뀌지 않는다.
 - 원본의 장애 조치 뒤 자동으로 이어 가지 않는다. 엔진의 대기 인스턴스가 없다(`notes/failover-report.md`).
 - 운영 중 대조는 테이블 전체를 복사한다. 건수나 체크섬만 비교하는 방법은 없다.
-- 알려진 결함 둘은 그대로다(`CLAUDE.md`): 강제 종료된 Kafka 브로커가 표식 없이 트랜잭션을 완료한 경우(이벤트가 두 번 들어간다. `verifier kafka`의 `duplicated`, `position_back`으로 드러난다), 부하와 DDL 중에 만든 슬롯의 WAL을 원본 서버가 디코딩하지 못하는 경우.
+- 스냅샷이 끝나야 스트림이 시작한다. 그동안 원본이 쓴 WAL은 슬롯이 붙잡는다: 양은 스냅샷의 시간 × 원본이 WAL을 쓰는 속도다(1,000만 행을 PostgreSQL Sink로 읽는 110–120초 동안, 초당 2,000건을 쓰는 원본에서 48 MB였고 따라잡는 데 5초였다). 큰 테이블의 스냅샷 앞에는 원본의 디스크와 `max_slot_wal_keep_size`를 그 양에 맞춘다: 넘으면 슬롯이 무효가 되고 처음부터 다시 해야 한다.
+- Kafka Sink에서 원본 트랜잭션 하나는 Kafka 트랜잭션 제한 시간(`sink.kafka.txn_timeout_ms`, 기본이자 브로커의 최대인 15분) 안에 다 써져야 한다. 측정한 처리량으로는 약 2,400만 행(넓은 행, 브로커까지 왕복 20 ms)에서 3억 행(좁은 행, 왕복 없음)이다. 넘는 트랜잭션은 통과하지 못하고 파이프라인이 같은 곳에서 되풀이한다.
+- 큰 트랜잭션은 커밋된 뒤에야 전달된다. 그동안 원본 서버가 `logical_decoding_work_mem`(기본 64 MB)을 넘는 변경을 디스크에 둔다(500만 행에 801 MB, 테이블 크기의 약 2.8배).
+- 알려진 결함 둘은 그대로다(`CLAUDE.md`): 강제 종료된 Kafka 브로커가 표식 없이 트랜잭션을 완료한 경우(브로커 한 대, 복제 없음에서 한 번 보았다. 이벤트가 두 번 들어간다. `verifier kafka`의 `duplicated`, `position_back`으로 드러난다. 세 대에서는 부하 중의 강제 종료 44회에 나타나지 않았으나, 일어나지 않는다고 말할 횟수는 아니다), 부하와 DDL 중에 만든 슬롯의 WAL을 원본 서버가 디코딩하지 못하는 경우.

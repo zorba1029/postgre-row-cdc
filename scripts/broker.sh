@@ -29,7 +29,8 @@ broker_wait() {
 }
 
 broker_stop() {
-  docker rm -f "$K" >/dev/null 2>&1 || :
+  # -v: the image declares anonymous volumes, which would stay behind.
+  docker rm -f -v "$K" >/dev/null 2>&1 || :
 }
 
 # broker_evidence DIR TOPIC...: what the broker holds, for a failed run. Its own output, the
@@ -60,6 +61,16 @@ broker_evidence() {
 # sink creates the ones it needs, and a mistyped name must fail.
 broker_start() {
   broker_stop
+  # A host port can be in use for a moment: the ports of these scripts are in the range a
+  # Linux kernel takes local ports of outgoing connections from, and a CI run failed on it.
+  for _ in 1 2 3 4 5; do
+    broker_run && break
+    broker_stop
+    sleep 3
+  done
+  broker_wait
+}
+broker_run() {
   # shellcheck disable=SC2086
   docker run -d --name "$K" -p "127.0.0.1:$KAFKA_PORT:$KAFKA_PORT" \
     -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \
@@ -74,5 +85,4 @@ broker_start() {
     -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 \
     -e KAFKA_AUTO_CREATE_TOPICS_ENABLE=false \
     ${BROKER_SETTINGS:-} "$KAFKA_IMAGE" >/dev/null
-  broker_wait
 }

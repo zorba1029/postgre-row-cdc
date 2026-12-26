@@ -1,0 +1,18 @@
+# The consumer of the comparison with Debezium (notes/v0.9-spec.md 3.8). Not part of the
+# workspace: it reads the topics of either subject and shares no code with the pipeline.
+[package]
+name = "dbz-probe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+postgres = "0.19"
+# librdkafka is built from the source the crate carries: a C compiler and make.
+rdkafka = { version = "0.40", default-features = false, features = ["libz"] }
+serde_json = "1"
+
+[profile.release]
+debug = false
