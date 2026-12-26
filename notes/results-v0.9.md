@@ -1432,6 +1432,34 @@ PASS  state tables=4 source_rows=65000 events=65000 rebuilt_rows=65000 missing=0
 ALL PASS: slot wal sink sinkdata sinkwal broker
 ```
 
+## Step 6: 72시간 실행 (중단함, Phase 10으로 옮김)
+
+`BIN=target/soak-bin HOURS=72 sh scripts/soak.sh`(`caffeinate -i` 안에서. 바이너리는 커밋 `87ca2a7`의 디버그 빌드). 2026-12-26 18:59:52에 시작해 23:01에 밖에서 끝냈다: 실패가 아니라, Phase 10에서 코드가 바뀌면 다시 해야 하는 실행이어서 Phase 10의 마지막으로 옮겼다(`dev-log-v0.9.md`). 열째 주기는 도는 중에 끝났고 세지 않는다. 끝낼 때까지의 기록(`target/soak/results`) 전체:
+
+```
+2026-12-26 18:59:52 START hours=72 epoch=6 hard=2 gap=60 load_tx=4000 passed=0 seconds=0
+2026-12-26 19:17:33 RESOURCE cycle=1 epoch=1 kind=hard a_rss_mb=22 a_fds=17 a_age_s=954 b_rss_mb=22 b_fds=38 b_age_s=949 slot_a_mb=0 slot_b_mb=0 source_mb=280 sink_mb=465 brokers_mb=508 events_a=236336 topics=31 a_restarts=9 b_restarts=6 a_rows=218713 b_rows=217528
+2026-12-26 19:20:29 CYCLE cycle=1 epoch=1 kind=hard seconds=1237 runs=2 online=4 unmade=0 events=a state_a=190959/236336 state_b=190959/236336 kafka_records=427008 duplicated=0 position_back=0 journal_committed=25218 journal_unknown=0 PASS
+2026-12-26 19:37:13 RESOURCE cycle=2 epoch=1 kind=hard a_rss_mb=22 a_fds=17 a_age_s=942 b_rss_mb=20 b_fds=39 b_age_s=937 slot_a_mb=0 slot_b_mb=0 source_mb=352 sink_mb=1470 brokers_mb=1308 events_a=655391 topics=47 a_restarts=8 b_restarts=6 a_rows=215980 b_rows=215358
+2026-12-26 19:42:38 CYCLE cycle=2 epoch=1 kind=hard seconds=1329 runs=2 online=4 unmade=0 events=b state_a=382997/655391 state_b=382997/655991 kafka_records=1036050 duplicated=0 position_back=0 journal_committed=25071 journal_unknown=0 PASS
+2026-12-26 19:59:46 RESOURCE cycle=3 epoch=1 kind=steady a_rss_mb=18 a_fds=17 a_age_s=1189 b_rss_mb=21 b_fds=38 b_age_s=1189 slot_a_mb=0 slot_b_mb=0 source_mb=439 sink_mb=1943 brokers_mb=2368 events_a=1255993 topics=63 a_restarts=8 b_restarts=5 a_rows=231279 b_rows=230279
+2026-12-26 20:03:39 CYCLE cycle=3 epoch=1 kind=steady seconds=1261 runs=2 online=4 unmade=0 events=a state_a=573326/1255993 state_b=573326/1257193 kafka_records=1262881 duplicated=0 position_back=0 journal_committed=25094 journal_unknown=0 PASS
+2026-12-26 20:28:58 RESOURCE cycle=4 epoch=1 kind=steady a_rss_mb=19 a_fds=17 a_age_s=2941 b_rss_mb=21 b_fds=38 b_age_s=2941 slot_a_mb=0 slot_b_mb=0 source_mb=637 sink_mb=2617 brokers_mb=3124 events_a=1600607 topics=87 a_restarts=16 b_restarts=10 a_rows=575893 b_rows=574893
+2026-12-26 20:34:12 CYCLE cycle=4 epoch=1 kind=steady seconds=1832 runs=3 online=4 unmade=0 events=b state_a=850089/1600607 state_b=850089/1601807 kafka_records=1610491 duplicated=0 position_back=0 journal_committed=37775 journal_unknown=0 PASS
+2026-12-26 20:59:51 RESOURCE cycle=5 epoch=1 kind=steady a_rss_mb=18 a_fds=17 a_age_s=4794 b_rss_mb=19 b_fds=39 b_age_s=4794 slot_a_mb=0 slot_b_mb=0 source_mb=728 sink_mb=2852 brokers_mb=3838 events_a=1937079 topics=111 a_restarts=24 b_restarts=15 a_rows=912365 b_rows=911365
+2026-12-26 21:06:42 CYCLE cycle=5 epoch=1 kind=steady seconds=1950 runs=3 online=4 unmade=0 events=a state_a=1118696/1937079 state_b=1118696/1938279 kafka_records=1949995 duplicated=0 position_back=0 journal_committed=37725 journal_unknown=0 PASS
+2026-12-26 21:32:10 RESOURCE cycle=6 epoch=1 kind=steady a_rss_mb=17 a_fds=17 a_age_s=6732 b_rss_mb=19 b_fds=38 b_age_s=6732 slot_a_mb=0 slot_b_mb=0 source_mb=826 sink_mb=4005 brokers_mb=4591 events_a=2276162 topics=135 a_restarts=34 b_restarts=20 a_rows=1251448 b_rows=1250448
+2026-12-26 21:40:39 CYCLE cycle=6 epoch=1 kind=steady seconds=2037 runs=3 online=4 unmade=0 events=b state_a=1389271/2276162 state_b=1389271/2277362 kafka_records=2292170 duplicated=0 position_back=0 journal_committed=37937 journal_unknown=0 PASS
+2026-12-26 21:58:26 RESOURCE cycle=7 epoch=2 kind=hard a_rss_mb=22 a_fds=17 a_age_s=958 b_rss_mb=27 b_fds=40 b_age_s=952 slot_a_mb=0 slot_b_mb=0 source_mb=262 sink_mb=452 brokers_mb=489 events_a=220661 topics=31 a_restarts=8 b_restarts=5 a_rows=203086 b_rows=202096
+2026-12-26 22:01:16 CYCLE cycle=7 epoch=2 kind=hard seconds=1237 runs=2 online=4 unmade=0 events=a state_a=175218/220661 state_b=175218/220661 kafka_records=396295 duplicated=0 position_back=0 journal_committed=25059 journal_unknown=0 PASS
+2026-12-26 22:18:10 RESOURCE cycle=8 epoch=2 kind=hard a_rss_mb=19 a_fds=17 a_age_s=952 b_rss_mb=21 b_fds=38 b_age_s=947 slot_a_mb=0 slot_b_mb=0 source_mb=352 sink_mb=1387 brokers_mb=1282 events_a=630695 topics=47 a_restarts=8 b_restarts=5 a_rows=220765 b_rows=219423
+2026-12-26 22:23:35 CYCLE cycle=8 epoch=2 kind=hard seconds=1339 runs=2 online=4 unmade=0 events=b state_a=373078/630695 state_b=373078/631295 kafka_records=1002597 duplicated=0 position_back=0 journal_committed=25235 journal_unknown=0 PASS
+2026-12-26 22:40:27 RESOURCE cycle=9 epoch=2 kind=steady a_rss_mb=19 a_fds=17 a_age_s=1174 b_rss_mb=20 b_fds=38 b_age_s=1174 slot_a_mb=4 slot_b_mb=4 source_mb=456 sink_mb=1888 brokers_mb=2347 events_a=1224724 topics=63 a_restarts=8 b_restarts=5 a_rows=233885 b_rows=232885
+2026-12-26 22:44:17 CYCLE cycle=9 epoch=2 kind=steady seconds=1242 runs=2 online=4 unmade=0 events=a state_a=566180/1224724 state_b=566180/1225924 kafka_records=1232028 duplicated=0 position_back=0 journal_committed=25202 journal_unknown=0 PASS
+```
+
+합계: 통과한 주기 9, 13,464초(72시간의 5.2%), 모든 주기에서 `duplicated=0 position_back=0 journal_unknown=0 unmade=0`, `INTERRUPTED`와 `NOTE` 0줄. 이 기록은 72시간의 판정이 아니다.
+
 ## CI
 
 | 커밋 | 실행 | 결과 |
@@ -1442,3 +1470,5 @@ ALL PASS: slot wal sink sinkdata sinkwal broker
 | `8cc4540` (Step 4, 5) | 51839932754, 51839928291 | 아홉 작업 통과(두 실행 모두. `kafka-cluster`가 처음 돌았다) |
 | `87ca2a7` (verifier의 질의) | 51850517194, 51850513275 | 아홉 작업 통과(두 실행 모두) |
 | `c3ba0f8` (Step 6–8) | 51927026242, 51927021325 | 아홉 작업 통과(두 실행 모두) |
+| `4b713d0` (Step 8, 버전별 실행) | 51931409685 | 아홉 작업 통과 |
+| `4b713d0` (Step 8, 버전별 실행) | 51931413482 | `kafka-cluster` 실패(`leader`에서 죽인 브로커를 다시 시작할 때 `failed to bind host port 127.0.0.1:55606/tcp: address already in use`, `FAIL  leader: node 2 did not start again`), 나머지 여덟 통과. 실패한 작업만 다시 실행해 통과 |

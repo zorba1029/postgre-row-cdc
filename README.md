@@ -57,7 +57,7 @@ Debezium은 도달하려는 수준의 기준이다. 출력 형식을 지금 맞�
 | 6 | Kafka Sink | 완료 |
 | 7 | 초기 스냅샷 | 완료 |
 | 8 | 운영 기능: 설정, 지표, 상태 조회, 운영 중 대조, TLS | 완료 ([notes/v0.8-spec.md](notes/v0.8-spec.md), [notes/dev-log-v0.8.md](notes/dev-log-v0.8.md), [notes/operations.md](notes/operations.md)) |
-| 9 | 성능과 장시간 검증, Debezium과의 비교 측정 | 진행 중: 72시간 실행이 남았다 ([notes/v0.9-spec.md](notes/v0.9-spec.md), [notes/dev-log-v0.9.md](notes/dev-log-v0.9.md), [notes/debezium-comparison.md](notes/debezium-comparison.md)) |
+| 9 | 성능과 장시간 검증, Debezium과의 비교 측정 | 완료. 장시간 실행은 6시간까지 했고, 72시간 실행은 Phase 10의 마지막으로 옮겼다 ([notes/v0.9-spec.md](notes/v0.9-spec.md), [notes/dev-log-v0.9.md](notes/dev-log-v0.9.md), [notes/debezium-comparison.md](notes/debezium-comparison.md)) |
 | 10 | v1.0 릴리스 후보: Debezium 호환 인코더, 보안 점검, 운영 문서 | 계획 |
 
 v1.0 이후로 둔 것: MySQL 소스, exactly-once 전달, 증분 스냅샷, 파일과 S3 Sink, 웹 관리 콘솔.

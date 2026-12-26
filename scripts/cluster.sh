@@ -114,7 +114,11 @@ cluster_start() {
 # what it had on its disk, and is waited for.
 node_kill() { docker kill "$(node "$1")" >/dev/null; }
 node_start() {
-  docker start "$(node "$1")" >/dev/null
+  # A host port can be in use for a moment (see scripts/broker.sh): seen in CI at a restart.
+  for _ in 1 2 3 4 5; do
+    docker start "$(node "$1")" >/dev/null && break
+    sleep 3
+  done
   node_wait "$1"
 }
 
