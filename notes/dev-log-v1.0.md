@@ -159,3 +159,6 @@
 ## Step 9: `1.0.0-rc.1` (2026-12-27 시작)
 
 - 버전을 `0.4.0`에서 `1.0.0-rc.1`로 올렸다. `0.4.0`은 Phase 4부터 바뀌지 않은 번호였다. `cdc --version`과 `cdc --help`를 더했다(전에는 없었다).
+- 전체 검사: `make check`, `deny`, `sim`(20,000 시드), `versions`(PostgreSQL 15–19의 다섯 검사, 25개), `kafka-sink`, `kafka-faults`(기본 형식, 100만 행), `kafka-cluster`, `snapshot-faults`, `disk-full`, Debezium과의 레코드 비교. 모두 통과했다. 세 묶음을 동시에 실행했다. Debezium 형식의 `kafka-faults`는 이 버전에서는 CI(10만 행)로만 실행했다. 100만 행은 Step 5의 코드로 실행했다.
+- GitHub의 비공개 취약점 신고를 켰다. `SECURITY.md`가 안내하는 방법이다.
+- 장시간 실행은 `target/rc1-bin`에 따로 둔 실행 파일로 한다. 도중에 다시 빌드해도 실행 중인 것이 바뀌지 않는다. 6시간과 72시간은 같은 실행 파일과 같은 기록을 쓰므로 6시간에 통과한 주기는 72시간에 포함된다.
