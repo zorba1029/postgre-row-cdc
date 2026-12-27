@@ -259,7 +259,8 @@ impl<E: Encoder> DebeziumEncoder<E> {
             Op::SnapshotBegin | Op::SnapshotEnd => {
                 let mut records = self.own.encode(event, schema_version)?;
                 for record in &mut records {
-                    let at = cdc_core::lsn(event.lsn);
+                    // What the headers `lsn` and `index` say, like the key of any event.
+                    let at = cdc_core::lsn(event.position);
                     let key = format!("{}/{at}/{}", relation.oid, event.index);
                     record.key = Some(key.into_bytes());
                     record.place = Place::Snapshots;
@@ -504,7 +505,7 @@ mod tests {
         for op in [Op::SnapshotBegin, Op::SnapshotEnd] {
             let marker = of(op, None);
             assert_eq!(marker.place, Place::Snapshots);
-            assert_eq!(key_of(&marker), "9/0/100/4294967296");
+            assert_eq!(key_of(&marker), "9/0/FF/4294967296");
         }
     }
 

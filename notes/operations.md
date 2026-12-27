@@ -218,7 +218,7 @@ verifier state --online --kafka
 - 식별자가 `FULL`, `NOTHING`인 테이블의 키를 Debezium은 기본 키로 정한다. 이 엔진에서는 `sink.kafka.keys`로 지정한다. 지정하지 않으면 키와 삭제 표식이 없다.
 - 키가 바뀐 `UPDATE`는 이전 키의 `d`, 삭제 표식, 새 키의 `c`로 나뉜다. 셋은 한 Kafka 트랜잭션에 있다.
 - 식별자가 `FULL`이 아니면 `before`의 키가 아닌 컬럼은 null이다. 원래 null인 것과 구분되지 않는다(Debezium과 같다).
-- 스냅샷의 시작과 끝은 테이블의 토픽이 아니라 `<접두사>.snapshots`에 `<OID>/<LSN>/<순번>`을 키로 하여 쓴다.
+- 스냅샷의 시작과 끝은 테이블의 토픽이 아니라 `<접두사>.snapshots`에 `<OID>/<LSN>/<순번>`을 키로 하여 쓴다. LSN과 순번은 헤더 `lsn`, `index`와 같다.
 - 헤더 `lsn`, `index`(중복의 식별), `part`(한 이벤트의 둘째 레코드부터), `oid`, `schema_version`은 이 엔진이 더한 것이다.
 
 **값의 표현**
@@ -238,6 +238,8 @@ verifier state --online --kafka
 | 1차원 배열 | JSON 배열. 원소는 위의 규칙 |
 | 그 밖의 타입 | 서버의 텍스트 |
 | 서버가 보내지 않은 TOAST 값 | `"__debezium_unavailable_value"`. `bytea`는 그 문자열의 base64, 배열은 그것을 원소로 하는 배열(정수 배열은 문자의 코드, `uuid` 배열은 `b68a35a7-17ad-35b3-af2a-ae46edb4545a`). `FULL`인 테이블에서는 이전 행의 값을 쓴다 |
+
+**대조.** `verifier kafka`는 위치 레코드에서 형식을 알아보고, 나머지 명령(`state`, `events`, `snapshot`, `journal`, `schemas`, `state --online --kafka`)은 그대로 쓴다. 이 형식이 원본의 값을 그대로 담지 못하는 타입의 컬럼이 있으면 대조하지 않고 종료 코드 2로 끝난다: `timetz`(시간대), `varbit`(길이), `money`(로캘의 표기), `real`·`double precision`의 배열, 그리고 되돌리는 규칙을 만들지 않은 `bit`와 `point`. `TRUNCATE`의 옵션은 비교하지 않는다. 하한이 1이 아닌 배열은 다르다고 나온다.
 
 **Debezium과 다른 점.** `experiments/debezium-compare/records.sh`가 한 원본을 둘이 함께 읽게 하고 레코드를 하나씩 비교한다. 아래에 없는 차이는 실패다.
 

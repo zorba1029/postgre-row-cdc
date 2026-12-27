@@ -3,10 +3,11 @@
 //!
 //!   kafka_put BROKERS TOPIC PARTITION [--abort | --hang]
 //!
-//! Each line of the input is one record: `KEY<tab>VALUE[<tab>LSN<tab>INDEX[<tab>PART]]`. `-`
-//! as the key is no key, as the value none (a tombstone); the last ones become the headers
-//! `lsn`, `index` and `part`. PARTITION -1 lets the key
-//! choose, as Kafka's Java client would. With `--abort` the records are written in a
+//! Each line of the input is one record:
+//! `KEY<tab>VALUE[<tab>LSN<tab>INDEX[<tab>PART[<tab>NAME=VALUE]...]]`. `-` as the key is no key,
+//! as the value none (a tombstone), as PART no such header; LSN, INDEX and PART become the
+//! headers `lsn`, `index` and `part`, and each NAME one more. PARTITION -1 lets the key choose,
+//! as Kafka's Java client would. With `--abort` the records are written in a
 //! transaction that is aborted; with `--hang` in one that is left open for the broker to end
 //! after 10 s.
 use rdkafka::{
@@ -70,10 +71,15 @@ fn main() {
                     key: "index",
                     value: Some(*index),
                 });
-            if let [part] = part {
+            for (n, text) in part.iter().enumerate() {
+                let (key, value) = match n {
+                    0 if *text == "-" => continue,
+                    0 => ("part", *text),
+                    _ => text.split_once('=').expect("NAME=VALUE"),
+                };
                 headers = headers.insert(Header {
-                    key: "part",
-                    value: Some(*part),
+                    key,
+                    value: Some(value),
                 });
             }
             record = record.headers(headers);

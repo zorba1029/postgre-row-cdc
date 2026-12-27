@@ -446,8 +446,8 @@ mod sink {
                     e.event->>'op', nullif(e.event->'key', 'null'), nullif(e.event->'before', 'null'),
                     nullif(e.event->'after', 'null'), e.event->'unchanged',
                     CASE WHEN e.event->>'op' = 'TRUNCATE'
-                         THEN jsonb_build_object('cascade', e.event->'cascade',
-                                                 'restart_identity', e.event->'restart_identity') END
+                         THEN CASE WHEN e.event->>'flags' = 'unknown' THEN to_jsonb('unknown'::text) ELSE jsonb_build_object('cascade', e.event->'cascade',
+                                                 'restart_identity', e.event->'restart_identity') END END
              FROM public.row_events e
              JOIN public.row_schemas s ON s.relation_oid = e.relation_oid AND s.version = e.schema_version
              WHERE e.commit_lsn >= '{from}' AND e.commit_lsn < '{upto}'
@@ -493,7 +493,9 @@ WHERE r.xid IS NULL OR s.xid IS NULL OR r.tbl IS DISTINCT FROM s.tbl OR r.op IS 
    -- and NULL in the sink is the same value.
    OR jsonb_strip_nulls(r.before) IS DISTINCT FROM jsonb_strip_nulls(s.before)
    OR r.after IS DISTINCT FROM s.after
-   OR r.unchanged IS DISTINCT FROM s.unchanged OR r.flags IS DISTINCT FROM s.flags;
+   OR r.unchanged IS DISTINCT FROM s.unchanged OR (r.flags IS DISTINCT FROM s.flags
+       -- The Debezium format has no place for the options of a TRUNCATE.
+       AND s.flags IS DISTINCT FROM to_jsonb('unknown'::text));
 -- Among the transactions both have: the place in the order of commits.
 CREATE UNLOGGED TABLE verifier_ref.misordered AS
 SELECT xid, reference_place, sink_place FROM (

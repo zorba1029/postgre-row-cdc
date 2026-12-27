@@ -1,5 +1,6 @@
 //! Compares what the pipeline delivered with the source. Shares no code with the pipeline:
 //! it reads the source table and the stored events through SQL of its own.
+mod debezium;
 mod decoding;
 mod events;
 mod journal;

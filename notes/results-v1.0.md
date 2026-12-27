@@ -120,9 +120,10 @@ RESULT records tables=9 compared=59 different=0
 PASS  the records are those of Debezium but for the differences that are listed
 ```
 
-`make kafka-sink ONLY="format"`(`contract`는 같은 트리에서 앞서 PASS):
+`make kafka-sink ONLY="contract format"`의 첫 실행은 `contract`를 통과하고 `format`에서 실패했다. 기대한 레코드 수가 틀렸다(슬롯이 먼저 있어 앞의 두 행도 전달된다). 기대값을 고친 뒤 `ONLY="format"`:
 
 ```text
+FAIL  format: the records of accounts are: 2 - 4 c 2 d
 PASS  format: a sink keeps its format: another one is refused by the pipeline, `cdc setup sink` and `cdc snapshot`, and the sink is unchanged; two snapshots in the Debezium format: 4 rows as r, no marker in the table's topic, 4 of them in fdeb.snapshots
 ALL PASS: format
 ```
@@ -154,42 +155,234 @@ make: *** [Makefile:95: kafka-sink] Error 127
 
 원인은 스크립트다. `tombstones`가 쓰는 `kafka_put`을 뒤의 부분만 빌드했다. 그 부분 뒤의 `damage`, `snapshot`은 이 실행에서 돌지 않았다.
 
-## Step 4 (2026-12-27, 맥미니)
+## Step 5 (2026-12-27)
 
-`sh experiments/debezium-compare/records.sh`
+`make kafka-sink ONLY="debezium"`의 첫 실행은 `verifier`가 `-0`을 `0`으로 되돌려 실패했다.
 
 ```text
-RESULT records tables=9 compared=59 different=0
-PASS  the records are those of Debezium but for the differences that are listed
+FAIL  debezium: state differs: state tables=4 source_rows=53 events=149 rebuilt_rows=53 missing=0 extra=0 different=2
 ```
 
-`make kafka-sink ONLY="contract format"`의 첫 실행은 부분 `format`에서 실패했다. 기대한 레코드 수가 틀렸다(슬롯이 먼저 있어 앞의 두 행도 전달된다). `contract`는 통과했다. 기대값을 고친 뒤 `ONLY="format"`:
+고친 뒤:
 
 ```text
-FAIL  format: the records of accounts are: 2 - 4 c 2 d
+PASS  debezium: kafka topics=7 partitions=15 records=174 events=149 tombstones=35 schemas=4 position=0/19A1CA8 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 tombstone_missing=0 tombstone_stray=0 halves=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  debezium: state tables=4 source_rows=53 events=149 rebuilt_rows=53 missing=0 extra=0 different=0
+PASS  debezium: events from=0/19999D0 upto=0/19A1CA8 reference_transactions=5 reference_events=149 sink_transactions=5 sink_events=149 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  debezium: reported: a DELETE without a tombstone, a tombstone without its DELETE, half of a changed key, another key, an unknown schema version, another content, an event twice; a copy written at another time is not
+PASS  debezium: an UPDATE that never was is reported by `verifier state` and `verifier events`
+PASS  debezium: a sink with a column whose text the format does not keep is refused with exit code 2
+PASS  load (3 partition(s)): load seed=1 run=1 sessions=6 transactions=1800 committed=1565 rolled_back=235 failed=8 unknown=0 reconnects=0 ddl=55 seconds=9.4
+PASS  load (3 partition(s)): kafka topics=19 partitions=51 records=187087 events=186857 tombstones=500 schemas=71 position=0/4517D10 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 tombstone_missing=0 tombstone_stray=0 halves=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  load (3 partition(s)): state tables=16 source_rows=184302 events=186857 rebuilt_rows=184302 missing=0 extra=0 different=0
+PASS  load (3 partition(s)): events from=0/19999D0 upto=0/4517D10 reference_transactions=1439 reference_events=186857 sink_transactions=1439 sink_events=186857 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  load (3 partition(s)): journal transactions=1674 committed=1439 rolled_back=235 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  load (3 partition(s)): 14 not delivered, 71 changed keys, 47 TRUNCATE, 16 tables; schemas tables=16 versions=71 events=186857 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+ALL PASS: debezium
+```
+
+`make kafka-sink ONLY="dsnapshot"`의 첫 실행. 표식의 키가 헤더와 달랐다:
+
+```text
+FAIL  snapshot: after the snapshot the verifier reports kafka topics=23 partitions=63 records=48782 events=48691 tombstones=189 schemas=41 position=0/2847E18 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=40 tombstone_missing=0 tombstone_stray=0 halves=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+```
+
+키를 고친 뒤 `ONLY="format dsnapshot"`. 스크립트가 계산한 레코드 수가 틀렸다(키가 없는 `UPDATE`를 키가 바뀐 것으로 세었다):
+
+```text
 PASS  format: a sink keeps its format: another one is refused by the pipeline, `cdc setup sink` and `cdc snapshot`, and the sink is unchanged; two snapshots in the Debezium format: 4 rows as r, no marker in the table's topic, 4 of them in fdeb.snapshots
-ALL PASS: format
+FAIL  snapshot: 68446 956 events and copies of them expected: kafka topics=31 partitions=87 records=68602 events=68446 tombstones=404 schemas=71 position=0/2E89C28 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 tombstone_missing=0 tombstone_stray=0 halves=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
 ```
 
-`make check`: 종료 코드 0. `make sim SEEDS=20000 START=20001`:
+스크립트를 고친 뒤 `ONLY="dsnapshot"`:
 
 ```text
-simulation: seeds 20001..40001 run, 0 failed
+PASS  snapshot: run 1 before the slot (643 transactions), run 2 during the snapshot (540 of 636 in the stream), run 3 after it (643); 21947 READ events of 20 tables in 3 partitions, up to 32 chunks a table; the first start began again 0 time(s) for tables that DDL kept changing
+PASS  snapshot: kafka topics=31 partitions=87 records=68653 events=68492 tombstones=410 schemas=71 position=0/2EB3018 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 tombstone_missing=0 tombstone_stray=0 halves=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  snapshot: state tables=28 source_rows=66393 events=68492 rebuilt_rows=66393 missing=0 extra=0 different=0
+PASS  snapshot: snapshot tables=20 done=20 reads=21947 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  snapshot: journal transactions=1484 committed=1279 rolled_back=205 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0 before_snapshot=739
+PASS  snapshot: journal transactions=740 committed=643 rolled_back=97 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  snapshot: events from=0/2878770 upto=0/2EB3018 reference_transactions=643 reference_events=19757 sink_transactions=643 sink_events=19757 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  snapshot: schemas tables=28 versions=71 events=68492 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  snapshot: `cdc snapshot public.orders accounts` on a Kafka sink: the running pipeline ended as superseded, the next one ended after the first chunk, the third read both tables again (5 SNAPSHOT_BEGIN, 4 SNAPSHOT_END in all); one row in its partition: INSERT:1 READ:0 UPDATE:9 
+PASS  snapshot: kafka topics=31 partitions=87 records=146132 events=145976 tombstones=410 schemas=71 position=0/2EDB2E0 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 tombstone_missing=0 tombstone_stray=0 halves=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  snapshot: state tables=28 source_rows=66444 events=145976 rebuilt_rows=66444 missing=0 extra=0 different=0
+PASS  snapshot: snapshot tables=20 done=20 reads=99374 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  snapshot: events from=0/2ED8730 upto=0/2EDB2E0 reference_transactions=4 reference_events=57 sink_transactions=2 sink_events=52 missing=0 extra=0 different=0 misordered=0 before_snapshot=5
+PASS  snapshot: a marker that is there twice is reported: duplicated=1
+ALL PASS: dsnapshot
 ```
 
-**Step 3의 커밋 `ff55d53`의 CI(실행 52097459317)에서 `kafka-sink`가 실패했다.** 부분 `tombstones`가 쓰는 프로그램 `kafka_put`을 그 뒤의 부분이 빌드한다. 새 장비에는 없으므로 종료 코드 127로 끝났다. 이 장비에는 앞의 실행이 남긴 것이 있어 드러나지 않았다. 스크립트의 시작에서 빌드하게 고치고, 파일을 지운 뒤 다시 돌렸다. `make kafka-sink ONLY="tombstones"`:
+`FORMAT=debezium make kafka-faults`. 표식의 키를 고치기 전의 빌드다. `snapshot` 앞까지 통과했고 `snapshot`은 같은 원인으로 실패했다:
 
 ```text
-make: *** [Makefile:95: kafka-sink] Error 127
-PASS  tombstones: kafka topics=5 partitions=9 records=45 events=45 tombstones=4 schemas=2 position=0/199B4C0 uncommitted=5 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 tombstone_missing=0 tombstone_stray=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  crash: the pipeline died at four points and by a signal, and went on each time
+PASS  servers: walsender ended, source restarted with 1 transactions open, broker restarted (0 restarts of the pipeline) and killed (0); 2 restarts so far
+PASS  down: broker unreachable for 60 s, the pipeline stayed and went on afterwards (3 restarts meanwhile)
+PASS  net source: silent both ways, one way each, 300 ms late, 20 kB/s, reset; 9 restarts so far
+PASS  net sink: silent both ways, one way each, 300 ms late, 20 kB/s, reset; 12 restarts so far
+PASS  two: a second pipeline opened the sink of a pipeline that was frozen; when that one woke up it ended as superseded (exit code 1), and the second went on
+PASS  big: 1000000 rows in one transaction while the broker was frozen for 40 s; stored 67 s after the transaction, 2 restarts; peak RSS 87 MB while frozen, 89 MB in all
+PASS  load: 28 runs, 4 reconnects of its sessions, 0 transactions with unknown outcome; the pipeline restarted 15 times
+PASS  kafka topics=231 partitions=687 records=1118837 events=1116625 tombstones=4512 schemas=786 position=0/108635B8 uncommitted=68 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 tombstone_missing=0 tombstone_stray=0 halves=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  state tables=228 source_rows=1094803 events=1116625 rebuilt_rows=1094803 missing=0 extra=0 different=0
+PASS  events from=0/19999D0 upto=0/108635B8 reference_transactions=13204 reference_events=1116625 sink_transactions=13204 sink_events=1116625 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  journal transactions=15430 committed=13203 rolled_back=2227 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  schemas tables=228 versions=786 events=1116625 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+FAIL  snapshot: the verifier reports the Kafka sink (exit code 1): kafka topics=231 partitions=687 records=2413894 events=2411682 tombstones=4512 schemas=786 position=0/11B91298 uncommitted=415 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=457 tombstone_missing=0 tombstone_stray=0 halves=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+```
+
+키를 고친 뒤 `FORMAT=debezium make kafka-faults ONLY="crash snapshot"`:
+
+```text
+PASS  crash: the pipeline died at four points and by a signal, and went on each time
+PASS  load: 2 runs, 0 reconnects of its sessions, 0 transactions with unknown outcome; the pipeline restarted 0 times
+PASS  kafka topics=23 partitions=63 records=7672 events=7505 tombstones=353 schemas=49 position=0/1EE33F0 uncommitted=15 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 tombstone_missing=0 tombstone_stray=0 halves=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  state tables=20 source_rows=5806 events=7505 rebuilt_rows=5806 missing=0 extra=0 different=0
+PASS  events from=0/19999D0 upto=0/1EE33F0 reference_transactions=985 reference_events=7505 sink_transactions=985 sink_events=7505 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  journal transactions=1128 committed=985 rolled_back=143 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  schemas tables=20 versions=49 events=7505 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  snapshot: 20 tables asked for again while the pipeline committed (the request opened the sink 3 time(s)); the pipeline killed and the broker restarted while they were read at 100 kB/s (1 snapshots of a table given up, 0 restarts of the pipeline after the broker's)
+PASS  kafka topics=23 partitions=63 records=213655 events=213529 tombstones=353 schemas=49 position=0/2FA25E8 uncommitted=332 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 tombstone_missing=0 tombstone_stray=0 halves=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  snapshot tables=20 done=20 reads=105926 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  state tables=20 source_rows=105926 events=213529 rebuilt_rows=105926 missing=0 extra=0 different=0
+ALL PASS: crash snapshot (format debezium)
+```
+
+`make kafka-sink ONLY="multi load tombstones debezium damage snapshot"`(`verifier`를 바꾼 뒤 두 형식):
+
+```text
+PASS  multi: 4 rows of 26 typed columns; a transaction over three kinds of identity in order (orders UPDATE, order_items UPDATE, order_items UPDATE, accounts UPDATE, accounts UPDATE, order_items DELETE, accounts DELETE); TRUNCATE of two published tables as two events, each in every partition
+PASS  multi: kafka topics=7 partitions=15 records=27 events=21 tombstones=0 schemas=4 position=0/19A1838 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 tombstone_missing=0 tombstone_stray=0 halves=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  multi: events from=0/199C328 upto=0/19A1838 reference_transactions=5 reference_events=21 sink_transactions=5 sink_events=21 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  multi: state tables=4 source_rows=2 events=21 rebuilt_rows=2 missing=0 extra=0 different=0; schemas tables=4 versions=4 events=21 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  load (1 partition(s)): load seed=1 run=1 sessions=6 transactions=1800 committed=1566 rolled_back=234 failed=6 unknown=0 reconnects=0 ddl=55 seconds=12.9
+PASS  load (1 partition(s)): kafka topics=19 partitions=19 records=186914 events=186914 tombstones=0 schemas=71 position=0/4535FD0 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 tombstone_missing=0 tombstone_stray=0 halves=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  load (1 partition(s)): state tables=16 source_rows=184345 events=186914 rebuilt_rows=184345 missing=0 extra=0 different=0
+PASS  load (1 partition(s)): events from=0/19999D0 upto=0/4535FD0 reference_transactions=1440 reference_events=186914 sink_transactions=1440 sink_events=186914 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  load (1 partition(s)): journal transactions=1674 committed=1440 rolled_back=234 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  load (1 partition(s)): 14 not delivered, 71 changed keys, 47 TRUNCATE, 16 tables; schemas tables=16 versions=71 events=186914 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  load (3 partition(s)): load seed=1 run=1 sessions=6 transactions=1800 committed=1562 rolled_back=238 failed=10 unknown=0 reconnects=0 ddl=55 seconds=14.4
+PASS  load (3 partition(s)): kafka topics=19 partitions=51 records=186953 events=186859 tombstones=0 schemas=71 position=0/45C0D68 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 tombstone_missing=0 tombstone_stray=0 halves=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  load (3 partition(s)): state tables=16 source_rows=184317 events=186859 rebuilt_rows=184317 missing=0 extra=0 different=0
+PASS  load (3 partition(s)): events from=0/19999D0 upto=0/45C0D68 reference_transactions=1436 reference_events=186859 sink_transactions=1436 sink_events=186859 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  load (3 partition(s)): journal transactions=1674 committed=1436 rolled_back=238 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  load (3 partition(s)): 14 not delivered, 71 changed keys, 47 TRUNCATE, 16 tables; schemas tables=16 versions=71 events=186859 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  tombstones: kafka topics=5 partitions=9 records=45 events=45 tombstones=4 schemas=2 position=0/199B4C0 uncommitted=5 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 tombstone_missing=0 tombstone_stray=0 halves=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
 PASS  tombstones: another key for a table the sink has events of, and none, are refused; the position record is unchanged
 PASS  tombstones: a DELETE without a tombstone and a tombstone without its DELETE are reported
 PASS  tombstones: a chosen column the table does not have ends the pipeline at the table's first change, and nothing is stored
-PASS  load (3 partition(s)): load seed=1 run=1 sessions=6 transactions=1800 committed=1557 rolled_back=243 failed=17 unknown=0 reconnects=0 ddl=55 seconds=9.9
-PASS  load (3 partition(s)): kafka topics=19 partitions=51 records=186918 events=186824 tombstones=362 schemas=71 position=0/44F93A0 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 tombstone_missing=0 tombstone_stray=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
-PASS  load (3 partition(s)): state tables=16 source_rows=184300 events=186824 rebuilt_rows=184300 missing=0 extra=0 different=0
-PASS  load (3 partition(s)): events from=0/19999D0 upto=0/44F93A0 reference_transactions=1431 reference_events=186824 sink_transactions=1431 sink_events=186824 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
-PASS  load (3 partition(s)): journal transactions=1674 committed=1431 rolled_back=243 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
-PASS  load (3 partition(s)): 14 not delivered, 69 changed keys, 47 TRUNCATE, 16 tables; schemas tables=16 versions=71 events=186824 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
-ALL PASS: tombstones
+PASS  load (3 partition(s)): load seed=1 run=1 sessions=6 transactions=1800 committed=1555 rolled_back=245 failed=16 unknown=0 reconnects=0 ddl=55 seconds=10.1
+PASS  load (3 partition(s)): kafka topics=19 partitions=51 records=186936 events=186846 tombstones=369 schemas=71 position=0/4562238 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 tombstone_missing=0 tombstone_stray=0 halves=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  load (3 partition(s)): state tables=16 source_rows=184304 events=186846 rebuilt_rows=184304 missing=0 extra=0 different=0
+PASS  load (3 partition(s)): events from=0/19999D0 upto=0/4562238 reference_transactions=1429 reference_events=186846 sink_transactions=1429 sink_events=186846 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  load (3 partition(s)): journal transactions=1674 committed=1429 rolled_back=245 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  load (3 partition(s)): 14 not delivered, 69 changed keys, 45 TRUNCATE, 16 tables; schemas tables=16 versions=71 events=186846 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  debezium: kafka topics=7 partitions=15 records=174 events=149 tombstones=35 schemas=4 position=0/19A1CA8 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 tombstone_missing=0 tombstone_stray=0 halves=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  debezium: state tables=4 source_rows=53 events=149 rebuilt_rows=53 missing=0 extra=0 different=0
+PASS  debezium: events from=0/19999D0 upto=0/19A1CA8 reference_transactions=5 reference_events=149 sink_transactions=5 sink_events=149 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  debezium: reported: a DELETE without a tombstone, a tombstone without its DELETE, half of a changed key, another key, an unknown schema version, another content, an event twice; a copy written at another time is not
+PASS  debezium: an UPDATE that never was is reported by `verifier state` and `verifier events`
+PASS  debezium: a sink with a column whose text the format does not keep is refused with exit code 2
+PASS  load (3 partition(s)): load seed=1 run=1 sessions=6 transactions=1800 committed=1561 rolled_back=239 failed=11 unknown=0 reconnects=0 ddl=55 seconds=9.5
+PASS  load (3 partition(s)): kafka topics=19 partitions=51 records=187114 events=186885 tombstones=502 schemas=71 position=0/45463D8 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 tombstone_missing=0 tombstone_stray=0 halves=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  load (3 partition(s)): state tables=16 source_rows=184329 events=186885 rebuilt_rows=184329 missing=0 extra=0 different=0
+PASS  load (3 partition(s)): events from=0/19999D0 upto=0/45463D8 reference_transactions=1435 reference_events=186885 sink_transactions=1435 sink_events=186885 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  load (3 partition(s)): journal transactions=1674 committed=1435 rolled_back=239 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  load (3 partition(s)): 14 not delivered, 70 changed keys, 47 TRUNCATE, 16 tables; schemas tables=16 versions=71 events=186885 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  undamaged: kafka topics=6 partitions=12 records=94 events=92 tombstones=0 schemas=3 position=0/199D470 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 tombstone_missing=0 tombstone_stray=0 halves=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  an event that is in its partition twice is reported: duplicated=1
+PASS  an event that is also in another partition is reported: misplaced=1 split=1, as read twice, and as out of order behind the later events of that partition
+PASS  an event of an earlier transaction after a later one is reported: misordered=2
+PASS  a record whose key is not the key of its event is reported: malformed=1
+PASS  a TRUNCATE that is not in every partition is reported: truncate_copies=1
+PASS  a copy with another content that was never committed is reported: changed=1 (and not as read twice)
+PASS  a transaction that is open is not read past: exit code 2 until the broker ended it
+PASS  a schema version that is recorded twice is reported: schema_twice=1
+PASS  an event beyond the position the sink recorded is reported: ahead=1
+PASS  a position that moved back is reported: position_back=1
+PASS  snapshot: run 1 before the slot (641 transactions), run 2 during the snapshot (528 of 636 in the stream), run 3 after it (641); 21969 READ events of 20 tables in 3 partitions, up to 32 chunks a table; the first start began again 0 time(s) for tables that DDL kept changing
+PASS  snapshot: kafka topics=31 partitions=87 records=68614 events=68442 tombstones=0 schemas=71 position=0/2EA62D0 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 tombstone_missing=0 tombstone_stray=0 halves=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  snapshot: state tables=28 source_rows=66390 events=68442 rebuilt_rows=66390 missing=0 extra=0 different=0
+PASS  snapshot: snapshot tables=20 done=20 reads=21969 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  snapshot: journal transactions=1484 committed=1277 rolled_back=207 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0 before_snapshot=749
+PASS  snapshot: journal transactions=740 committed=641 rolled_back=99 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  snapshot: events from=0/28773B8 upto=0/2EA62D0 reference_transactions=641 reference_events=19738 sink_transactions=641 sink_events=19738 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  snapshot: schemas tables=28 versions=71 events=68442 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  snapshot: `cdc snapshot public.orders accounts` on a Kafka sink: the running pipeline ended as superseded, the next one ended after the first chunk, the third read both tables again (5 SNAPSHOT_BEGIN, 4 SNAPSHOT_END in all); one row in its partition: INSERT:1 READ:0 UPDATE:9 
+PASS  snapshot: kafka topics=31 partitions=87 records=145763 events=145581 tombstones=0 schemas=71 position=0/2EC1628 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 tombstone_missing=0 tombstone_stray=0 halves=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  snapshot: state tables=28 source_rows=66441 events=145581 rebuilt_rows=66441 missing=0 extra=0 different=0
+PASS  snapshot: snapshot tables=20 done=20 reads=99051 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  snapshot: events from=0/2EB8588 upto=0/2EC1628 reference_transactions=4 reference_events=57 sink_transactions=2 sink_events=52 missing=0 extra=0 different=0 misordered=0 before_snapshot=5
+PASS  snapshot: a SNAPSHOT_END that is in one partition only is reported: snapshot_copies=1, and by `verifier snapshot` on the copy: snapshot tables=20 done=20 reads=99051 unpaired=1 mismatch=0 stray=1 repeated=0 early=0 gaps=0
+ALL PASS: multi load tombstones debezium damage snapshot
+```
+
+`make verifier-check`:
+
+```text
+PASS  undamaged events: state tables=4 source_rows=41 events=79 rebuilt_rows=41 missing=0 extra=0 different=0
+PASS  a changed value in the last event of a row is reported as different
+PASS  a removed DELETE is reported as an extra row
+PASS  a removed INSERT is reported as a missing row
+PASS  a removed UPDATE is reported as different
+PASS  a comparison that cannot be made ends with code 2, not with a verdict
+PASS  undamaged events: events from=0/19AB810 upto=0/1AC8F10 reference_transactions=201 reference_events=2386 sink_transactions=201 sink_events=2386 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  a removed event is reported as missing
+PASS  a changed value is reported as different
+PASS  a number stored as a text of the same digits is reported as different
+PASS  an event that points to a schema version that is not recorded is reported
+PASS  an event without the key of its row is reported as different
+PASS  a value in the place of one that was not delivered is reported as different
+PASS  a removed TRUNCATE is reported as missing
+PASS  a TRUNCATE with another option is reported as different
+PASS  a changed value in the old row is reported as different
+PASS  two events that exchanged places are reported as different
+PASS  an event the server did not decode is reported as extra
+PASS  a transaction the server did not decode is reported as extra
+PASS  a transaction at another place in the order of commits is reported as misordered
+PASS  the reference slot is dropped after the comparison; without it there is no verdict
+PASS  undamaged state of the load: state tables=10 source_rows=2077 events=2465 rebuilt_rows=2077 missing=0 extra=0 different=0
+PASS  a removed TRUNCATE is reported as the rows that are still there
+PASS  a row whose value was not delivered and is in no earlier event is reported as different
+PASS  a made-up value in the last event of a row is reported as different
+PASS  undamaged schemas: schemas tables=10 versions=20 events=2465 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  events whose schema version is not recorded are reported
+PASS  a schema version equal to the one before it is reported as repeated
+PASS  version numbers with a gap are reported
+PASS  an event with a column its schema version does not have is reported as stray
+PASS  an event without a column of its schema version is reported as stray
+PASS  a newest schema version that is not what the catalog says is reported as stale
+PASS  a schema version that is not what the DDL of the journal made is reported
+PASS  without the journal that damage is not seen: the journal is what the check adds
+PASS  undamaged journal: journal transactions=224 committed=200 rolled_back=24 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  a committed transaction that is not in the sink is reported as missing
+PASS  a committed transaction that is in the sink twice is reported as duplicated
+PASS  an event of a transaction that was rolled back is reported
+PASS  an event of a statement whose savepoint was rolled back is reported
+PASS  a statement with fewer rows in the sink than it wrote is reported
+PASS  a transaction of the load that the journal does not know is reported as unrecorded
+PASS  cdc setup names a reference slot that was left; verifier reference stop drops it
+PASS  undamaged snapshots: snapshot tables=4 done=4 reads=90 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  undamaged state after a snapshot: state tables=4 source_rows=89 events=101 rebuilt_rows=89 missing=0 extra=0 different=0
+PASS  a row that the snapshot does not have is reported: a number is missing among its events (gaps), and the row in the state (missing=1)
+PASS  a row that the snapshot delivered twice is reported as repeated
+PASS  a snapshot without its SNAPSHOT_END is reported: the record says done and the events do not (mismatch)
+PASS  a snapshot without its SNAPSHOT_BEGIN is reported as unpaired
+PASS  a change of a table that committed before its snapshot is reported as early
+PASS  a READ that names a source transaction is reported as stray
+PASS  a READ that is not between the markers of its table is reported as stray
+PASS  a record that says a table is still being read, when its snapshot has an end, is reported as mismatch
+PASS  a record with another position than the snapshot's events is reported as mismatch
+PASS  undamaged, with a transaction running at the boundary: boundary xmin=746 xmax=748 running=1 position=0/199AA38 events_after=0 state tables=4 source_rows=22 events=30 rebuilt_rows=22 missing=0 extra=0 different=0
+PASS  online: a removed INSERT of a transaction that began after the one that is running is reported as missing
+PASS  online: a removed INSERT of a transaction that ended before the one that is running is reported as missing
+PASS  online: a removed READ is reported as missing
+PASS  online: a changed value is reported as different
+PASS  online: an added event of a transaction the snapshot saw is reported as extra
+PASS  online: the event of a transaction that committed after the snapshot is left out: boundary xmin=746 xmax=749 running=1 position=0/199AB08 events_after=1
+PASS  online: once the transaction is seen, its removed INSERT is reported as missing
+PASS  online: a table that is asked for again, and a sink that does not come, end with code 2, not with a verdict
+ALL PASS
 ```

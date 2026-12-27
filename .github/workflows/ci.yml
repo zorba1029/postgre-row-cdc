@@ -172,6 +172,10 @@ jobs:
   # then every table asked for again with the pipeline killed and the broker restarted.
   kafka-faults:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        format: [native, debezium]
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -186,12 +190,12 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
       - name: Faults on the Kafka path
-        run: make kafka-faults BIG_ROWS=100000
+        run: make kafka-faults BIG_ROWS=100000 FORMAT=${{ matrix.format }}
       - name: Keep the logs of a failed run
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: kafka-faults-logs
+          name: kafka-faults-logs-${{ matrix.format }}
           path: target/kafka-faults-logs
           retention-days: 7
 

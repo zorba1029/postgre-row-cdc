@@ -20,12 +20,16 @@
 //! - a tombstone (a record without a value) comes right after the DELETE of its key, in the
 //!   same partition and with the same `lsn` and `index` (`tombstone_stray`); with
 //!   `VERIFIER_KAFKA_TOMBSTONES=1` every DELETE with a key has one (`tombstone_missing`);
+//! - with the Debezium format, an UPDATE that changed the key is there as the `d` of the old
+//!   key and the `c` of the new one, which name each other (`halves`), and the rows of a
+//!   transaction are in the order of the WAL (`malformed`);
 //! - a schema version is recorded once (`schema_twice`);
 //! - read without regard to transactions, an event that is in the log more than once has
 //!   the same bytes each time (`changed`).
 //!
 //! Nothing here is shared with the pipeline: the rule for the partition, the names of the
 //! topics and the layout of the records are written down again from the specification.
+use crate::debezium::{self, Half, Schema, Schemas};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use postgres::Client;
 use rdkafka::{
@@ -233,6 +237,12 @@ struct Record {
     headers: (Option<String>, Option<String>),
     /// The header `part`: which record of its event it is, if it is not the first.
     part: Option<String>,
+    /// Headers of the Debezium format: the version of the table's schema,
+    oid: Option<String>,
+    schema_version: Option<String>,
+    /// and the other key of an UPDATE that changed it.
+    newkey: Option<String>,
+    oldkey: Option<String>,
 }
 
 impl Record {
@@ -263,6 +273,10 @@ fn record(message: &BorrowedMessage<'_>) -> Record {
         value: message.payload().map(<[u8]>::to_vec),
         headers: (header("lsn"), header("index")),
         part: header("part"),
+        oid: header("oid"),
+        schema_version: header("schema_version"),
+        newkey: header("__debezium.newkey"),
+        oldkey: header("__debezium.oldkey"),
     }
 }
 
@@ -359,7 +373,7 @@ pub struct Outcome {
     examples: Vec<String>,
 }
 
-const KINDS: [&str; 14] = [
+const KINDS: [&str; 15] = [
     "duplicated",
     "misordered",
     "misplaced",
@@ -369,6 +383,7 @@ const KINDS: [&str; 14] = [
     "malformed",
     "tombstone_missing",
     "tombstone_stray",
+    "halves",
     "ahead",
     "position_back",
     "schema_twice",
@@ -437,7 +452,22 @@ struct Event {
     /// The key its record is to have: the one the value names, or the columns that were
     /// chosen for the table. `Null` for none.
     key: Value,
+    /// Its record has a tombstone after it.
     delete: bool,
+    /// The number its record is to have in the event, if it is not the first.
+    part: Option<String>,
+    /// Of the Debezium format: where the row is in the WAL,
+    wal: Option<u64>,
+    /// and whether this is one of the two records of an UPDATE that changed the key. Then
+    /// `row` is empty until the other one is there.
+    half: Half,
+    native: Value,
+}
+
+/// How the sink writes its events: as its position record says.
+enum Format {
+    Native,
+    Debezium(Schemas),
 }
 
 /// The columns that were chosen to key tables whose identity names none, by schema and
@@ -544,14 +574,72 @@ fn event(sink: &Sink, keys: &Keys, value: &[u8]) -> Result<Event> {
         topic: sink.table(&table.0, &table.1),
         key,
         delete,
+        part: None,
+        wal: None,
+        half: Half::Whole,
+        native: Value::Null,
     })
 }
 
+/// The event of a record of the Debezium format.
+fn debezium_event(sink: &Sink, keys: &Keys, schemas: &Schemas, record: &Record) -> Result<Event> {
+    let (lsn, index) = record.named().context("no headers `lsn` and `index`")?;
+    let headers = debezium::Headers {
+        lsn,
+        part: record.part.clone(),
+        oid: record.oid.clone(),
+        schema_version: record.schema_version.clone(),
+        newkey: record.newkey.clone(),
+        oldkey: record.oldkey.clone(),
+    };
+    let chosen = |schema: &str, table: &str| keys.get(&(schema.to_owned(), table.to_owned()));
+    let read = debezium::read(&sink.prefix, schemas, chosen, &headers, record.value())?;
+    let op = read.event["op"].as_str().context("op")?.to_owned();
+    let mut event = Event {
+        lsn,
+        index,
+        everywhere: (op == "TRUNCATE").then_some("truncate_copies"),
+        of_snapshot: op == "READ",
+        row: String::new(),
+        topic: sink.table(&read.schema, &read.table),
+        key: read.key.clone(),
+        delete: op == "DELETE",
+        part: record.part.clone(),
+        wal: Some(read.wal),
+        half: Half::Whole,
+        native: Value::Null,
+    };
+    event.row = copy_row(lsn, index, &read, &read.event);
+    event.native = read.event;
+    event.half = read.half;
+    Ok(event)
+}
+
+/// A row of the copy, without the event of a half: that is put in when both are there.
+fn copy_row(at: u64, index: u64, read: &debezium::Read, event: &Value) -> String {
+    let xid = read.xid.map_or("\\N".to_owned(), |xid| xid.to_string());
+    let commit_time = read.commit_time.as_deref().unwrap_or("\\N");
+    let start = format!(
+        "{}\t{index}\t{xid}\t{}\t{}\t{commit_time}\t",
+        lsn(at),
+        read.oid,
+        read.version
+    );
+    match read.half {
+        Half::Whole => format!("{start}{}\n", field(&event.to_string())),
+        _ => start,
+    }
+}
+
 /// A hash of what a record holds, to compare its copies without keeping them.
-fn content(record: &Record) -> u64 {
+/// When a record was written does not count: the Debezium format says it.
+fn content(format: &Format, record: &Record) -> u64 {
     let mut hasher = DefaultHasher::new();
     record.key.hash(&mut hasher);
-    record.value.hash(&mut hasher);
+    match (format, record.value.as_deref()) {
+        (Format::Debezium(_), Some(value)) => debezium::without_clock(value).hash(&mut hasher),
+        (_, value) => value.hash(&mut hasher),
+    }
     hasher.finish()
 }
 
@@ -606,8 +694,12 @@ fn store(copy: &mut Client, table: &str, rows: &str) -> Result<()> {
     Ok(())
 }
 
+/// The sink's position, its row of the copy, the chosen keys, and whether the events are of
+/// the Debezium format.
+type Position = (u64, String, Keys, bool);
+
 /// The position records in order: the last one is the sink's position.
-fn position(sink: &Sink, records: &[Record], outcome: &mut Outcome) -> Result<(u64, String, Keys)> {
+fn position(sink: &Sink, records: &[Record], outcome: &mut Outcome) -> Result<Position> {
     let mut last: Option<(u64, i64, Value)> = None;
     for record in records {
         if record.key.as_deref() != Some(slot().as_bytes()) {
@@ -656,7 +748,12 @@ fn position(sink: &Sink, records: &[Record], outcome: &mut Outcome) -> Result<(u
         lsn(at),
         field(text("owner")?)
     );
-    Ok((at, row, chosen(&value)?))
+    let debezium = match value["format"].as_str() {
+        None if value["format"].is_null() => false,
+        Some("debezium") => true,
+        _ => bail!("the sink has events of the format {}", value["format"]),
+    };
+    Ok((at, row, chosen(&value)?, debezium))
 }
 
 /// The record of snapshots as rows of the copy: of each table the newest record.
@@ -709,8 +806,54 @@ fn snapshots(topic: &str, records: &[Record], outcome: &mut Outcome) -> String {
     newest.into_values().collect()
 }
 
-/// The schema versions as rows of the copy.
-fn schemas(records: &[Record], outcome: &mut Outcome) -> Result<String> {
+/// The markers of snapshots, which a sink of the Debezium format has beside its record of
+/// snapshots: as they are in the native format, under a key of their own.
+fn markers(sink: &Sink, records: &[Record], copied: &mut Copied, outcome: &mut Outcome) {
+    for record in records {
+        let marker = || -> Result<Event> {
+            let event = event(sink, &Keys::new(), record.value())?;
+            ensure!(
+                event.everywhere == Some("snapshot_copies"),
+                "not a marker of a snapshot"
+            );
+            let value: Value = serde_json::from_slice(record.value())?;
+            let oid = value["source"]["oid"].as_i64().context("oid")?;
+            let key = format!("{oid}/{}/{}", lsn(event.lsn), event.index);
+            ensure!(
+                record.key.as_deref() == Some(key.as_bytes()),
+                "its key is not {key}"
+            );
+            ensure!(
+                record.named() == Some((event.lsn, event.index)),
+                "other headers"
+            );
+            Ok(event)
+        };
+        match marker() {
+            Ok(event) => {
+                if copied.stored.insert((event.lsn, event.index)) {
+                    outcome.events += 1;
+                    copied.rows.push_str(&event.row);
+                } else {
+                    outcome.found("duplicated", || {
+                        format!(
+                            "{} offset {}: the marker again",
+                            sink.snapshots(),
+                            record.offset
+                        )
+                    });
+                }
+            }
+            Err(e) => outcome.found("malformed", || {
+                format!("{} [0] offset {}: {e:#}", sink.snapshots(), record.offset)
+            }),
+        }
+    }
+}
+
+/// The schema versions as rows of the copy, and as the values of the events are read with.
+fn schemas(records: &[Record], outcome: &mut Outcome) -> Result<(String, Schemas)> {
+    let mut read = Schemas::new();
     let mut seen = HashSet::new();
     let mut rows = String::new();
     for record in records {
@@ -748,6 +891,7 @@ fn schemas(records: &[Record], outcome: &mut Outcome) -> Result<String> {
             });
             continue;
         }
+        read.insert((oid, version), Schema::read(&value)?);
         rows.push_str(&format!(
             "{oid}\t{version}\t{}\t{}\t{}\t{}\t{}\n",
             field(text("schema")?),
@@ -758,7 +902,7 @@ fn schemas(records: &[Record], outcome: &mut Outcome) -> Result<String> {
         ));
     }
     outcome.schemas = seen.len();
-    Ok(rows)
+    Ok((rows, read))
 }
 
 /// The events of the copy.
@@ -768,6 +912,16 @@ struct Copied {
     stored: HashSet<(u64, u64)>,
     /// and rows that are not sent to it yet.
     rows: String,
+}
+
+/// A record that ends a key: its event, the key, and the key that follows it, if it is one.
+type Deleted = ((u64, u64), Vec<u8>, Option<String>);
+
+struct Waiting {
+    half: Half,
+    key: Value,
+    row: String,
+    native: Value,
 }
 
 /// The committed records of one table's topic, as they are read.
@@ -781,16 +935,23 @@ struct Table<'a> {
     /// is not damage, and is left out of the copy.
     online: bool,
     keys: &'a Keys,
+    format: &'a Format,
+    /// One record of an UPDATE that changed the key, until the other one is read: the event
+    /// it is part of, its row, the key it has and the one it names.
+    halves: HashMap<(u64, u64), Waiting>,
+    /// The commit and the place in the WAL of the row read last from each partition.
+    wal: HashMap<i32, (u64, u64)>,
     /// Every DELETE with a key has a tombstone.
     tombstones: bool,
     /// The DELETE a partition gave last, until its tombstone or another record comes.
-    deleted: HashMap<i32, ((u64, u64), Vec<u8>)>,
+    deleted: HashMap<i32, Deleted>,
     /// Where each key was read,
     homes: HashMap<Vec<u8>, i32>,
     /// in which partitions each event that every partition gets, and what it is,
     everywhere: BTreeMap<(u64, u64), (&'static str, Vec<i32>)>,
     /// every event of every partition,
-    seen: HashSet<(i32, u64, u64)>,
+    /// or half of one,
+    seen: HashSet<(i32, u64, u64, bool)>,
     /// and the event read last from each partition.
     last: HashMap<i32, (u64, u64)>,
 }
@@ -803,6 +964,7 @@ impl<'a> Table<'a> {
         position: u64,
         online: bool,
         keys: &'a Keys,
+        format: &'a Format,
     ) -> Self {
         Self {
             sink,
@@ -811,6 +973,9 @@ impl<'a> Table<'a> {
             position,
             online,
             keys,
+            format,
+            halves: HashMap::new(),
+            wal: HashMap::new(),
             tombstones: std::env::var("VERIFIER_KAFKA_TOMBSTONES").is_ok_and(|v| v == "1"),
             deleted: HashMap::new(),
             homes: HashMap::new(),
@@ -821,9 +986,9 @@ impl<'a> Table<'a> {
     }
 
     /// A DELETE whose tombstone did not come right after it.
-    fn left(&self, deleted: ((u64, u64), Vec<u8>), partition: i32, outcome: &mut Outcome) {
+    fn left(&self, deleted: Deleted, partition: i32, outcome: &mut Outcome) {
         if self.tombstones {
-            let ((at, index), key) = deleted;
+            let ((at, index), key, _) = deleted;
             outcome.found("tombstone_missing", || {
                 format!(
                     "{} [{partition}]: {}#{index}, the DELETE of {}",
@@ -845,9 +1010,9 @@ impl<'a> Table<'a> {
         outcome.tombstones += 1;
         let before = self.deleted.remove(&record.partition);
         let follows = record.part.as_deref() == Some("1")
-            && before
-                .as_ref()
-                .is_some_and(|(id, key)| Some(*id) == named && Some(key) == record.key.as_ref());
+            && before.as_ref().is_some_and(|(id, key, next)| {
+                Some(*id) == named && Some(key) == record.key.as_ref() && *next == record.newkey
+            });
         if !follows {
             outcome.found("tombstone_stray", || {
                 format!(
@@ -872,7 +1037,11 @@ impl<'a> Table<'a> {
         }
         let topic = self.topic;
         let place = format!("{topic} [{}] offset {}", record.partition, record.offset);
-        let event = match event(self.sink, self.keys, record.value()) {
+        let read = match self.format {
+            Format::Native => event(self.sink, self.keys, record.value()),
+            Format::Debezium(schemas) => debezium_event(self.sink, self.keys, schemas, record),
+        };
+        let event = match read {
             Ok(event) => event,
             Err(e) => {
                 outcome.found("malformed", || format!("{place}: {e:#}"));
@@ -892,7 +1061,9 @@ impl<'a> Table<'a> {
             self.left(deleted, record.partition, outcome);
         }
         if let (true, Some(key)) = (event.delete, &record.key) {
-            self.deleted.insert(record.partition, (id, key.clone()));
+            let next = record.newkey.clone();
+            self.deleted
+                .insert(record.partition, (id, key.clone(), next));
         }
 
         // The record is what its value says.
@@ -910,7 +1081,7 @@ impl<'a> Table<'a> {
                     record.key.as_deref().map(String::from_utf8_lossy)
                 )
             });
-        } else if record.headers != headers || record.part.is_some() {
+        } else if record.headers != headers || record.part != event.part {
             outcome.found("malformed", || {
                 format!(
                     "{place}: {name} has the headers {:?} part {:?}",
@@ -924,7 +1095,11 @@ impl<'a> Table<'a> {
         }
 
         // Once in a partition, and in the order of the source.
-        if !self.seen.insert((record.partition, event.lsn, event.index)) {
+        let begins = matches!(event.half, Half::Begins(_));
+        if !self
+            .seen
+            .insert((record.partition, event.lsn, event.index, begins))
+        {
             outcome.found("duplicated", || format!("{place}: {name} again"));
             return;
         }
@@ -932,6 +1107,17 @@ impl<'a> Table<'a> {
             if id < (lsn_before, index_before) {
                 outcome.found("misordered", || {
                     format!("{place}: {name} after {}#{index_before}", lsn(lsn_before))
+                });
+            }
+        }
+
+        // The rows of a transaction are in the order of the WAL: a consumer that takes a
+        // change only if its `source.lsn` is not behind loses none.
+        if let Some(wal) = event.wal {
+            let before = self.wal.insert(record.partition, (event.lsn, wal));
+            if before.is_some_and(|(commit, before)| commit == event.lsn && wal < before) {
+                outcome.found("malformed", || {
+                    format!("{place}: {name} has a source.lsn before that of the row before it")
                 });
             }
         }
@@ -979,14 +1165,55 @@ impl<'a> Table<'a> {
                 )
             });
         }
+        let everywhere = event.everywhere;
+        let Some(row) = self.whole(event, &place, outcome) else {
+            return;
+        };
         // One row for an event, whichever partition gave it first.
         if copied.stored.insert(id) {
             outcome.events += 1;
-            copied.rows.push_str(&event.row);
-        } else if event.everywhere.is_none() {
+            copied.rows.push_str(&row);
+        } else if everywhere.is_none() {
             outcome.found("duplicated", || {
                 format!("{place}: {name} is in another topic or partition too")
             });
+        }
+    }
+
+    /// The row of the copy: at once, or with the second half of an UPDATE.
+    fn whole(&mut self, event: Event, place: &str, outcome: &mut Outcome) -> Option<String> {
+        if event.half == Half::Whole {
+            return Some(event.row);
+        }
+        let id = (event.lsn, event.index);
+        let this = Waiting {
+            half: event.half,
+            key: event.key,
+            row: event.row,
+            native: event.native,
+        };
+        let Some(other) = self.halves.remove(&id) else {
+            self.halves.insert(id, this);
+            return None;
+        };
+        let (ends, begins) = match this.half {
+            Half::Ends(_) => (this, other),
+            _ => (other, this),
+        };
+        match (&ends.half, &begins.half) {
+            (Half::Ends(new), Half::Begins(old)) if *new == begins.key && *old == ends.key => {
+                let event = debezium::joined(&ends.native, &begins.native);
+                Some(format!("{}{}\n", begins.row, field(&event.to_string())))
+            }
+            _ => {
+                outcome.found("halves", || {
+                    format!(
+                        "{place}: the records of the keys {} and {} do not name each other",
+                        ends.key, begins.key
+                    )
+                });
+                None
+            }
         }
     }
 
@@ -996,6 +1223,15 @@ impl<'a> Table<'a> {
             self.left(deleted, partition, outcome);
         }
         let (topic, partitions) = (self.topic, self.partitions);
+        for ((at, index), half) in std::mem::take(&mut self.halves) {
+            outcome.found("halves", || {
+                format!(
+                    "{topic}: {}#{index} changed a key, and only the record of {} is there",
+                    lsn(at),
+                    half.key
+                )
+            });
+        }
         let everywhere: Vec<i32> = (0..partitions).collect();
         for ((at, index), (kind, mut found)) in self.everywhere {
             found.sort_unstable();
@@ -1016,15 +1252,23 @@ impl<'a> Table<'a> {
 #[derive(Default)]
 struct Everything {
     /// The content of the first copy of each event of each partition.
-    first: HashMap<(i32, u64, u64, bool), u64>,
+    first: HashMap<(i32, u64, u64, Option<String>, bool), u64>,
 }
 
 impl Everything {
-    fn record(&mut self, sink: &Sink, topic: &str, record: &Record, outcome: &mut Outcome) {
+    fn record(
+        &mut self,
+        sink: &Sink,
+        format: &Format,
+        topic: &str,
+        record: &Record,
+        outcome: &mut Outcome,
+    ) {
         let tombstone = record.value.is_none();
-        let named = match tombstone {
-            true => record.named(),
-            false => event(sink, &Keys::new(), record.value())
+        let named = match format {
+            Format::Debezium(_) => record.named(),
+            Format::Native if tombstone => record.named(),
+            Format::Native => event(sink, &Keys::new(), record.value())
                 .ok()
                 .map(|event| (event.lsn, event.index)),
         };
@@ -1032,10 +1276,10 @@ impl Everything {
             // A record nobody can read is reported where it is committed.
             return;
         };
-        let content = content(record);
+        let content = content(format, record);
         let before = *self
             .first
-            .entry((record.partition, at, index, tombstone))
+            .entry((record.partition, at, index, record.part.clone(), tombstone))
             .or_insert(content);
         if before != content {
             outcome.found("changed", || {
@@ -1117,7 +1361,7 @@ fn limits(sink: &Sink, topics: &BTreeMap<String, i32>) -> Result<(Limits, Vec<St
 }
 
 /// The position record that a consumer of committed records reads last now.
-fn position_now(sink: &Sink, outcome: &mut Outcome) -> Result<(u64, String, Keys)> {
+fn position_now(sink: &Sink, outcome: &mut Outcome) -> Result<Position> {
     let topic = sink.checkpoint();
     let ends = ends(&consumer(sink, true)?, &topic, 1)?;
     position(sink, &read_all(sink, &topic, &ends)?, outcome)
@@ -1142,7 +1386,7 @@ pub fn run(url: &str, copy: &mut Client, online: Option<Duration>) -> Result<Out
     };
 
     let started = Instant::now();
-    let (limits, at, checkpoint_row, keys) = match online {
+    let (limits, at, checkpoint_row, keys, is_debezium) = match online {
         // Where each partition ends for a consumer of committed records, and where its log
         // ends. They differ while a transaction is open: what follows it is not readable
         // yet, so a comparison now would report events as missing that are only late.
@@ -1157,8 +1401,8 @@ pub fn run(url: &str, copy: &mut Client, online: Option<Duration>) -> Result<Out
                 open.join(", ")
             );
             let records = read_all(&sink, &checkpoint, &limits[&checkpoint].0)?;
-            let (at, row, keys) = position(&sink, &records, &mut outcome)?;
-            (limits, at, row, keys)
+            let (at, row, keys, debezium) = position(&sink, &records, &mut outcome)?;
+            (limits, at, row, keys, debezium)
         }
         // A position record can be read before the markers of its transaction are written
         // to the partitions of the tables: the broker writes them one partition after the
@@ -1166,21 +1410,21 @@ pub fn run(url: &str, copy: &mut Client, online: Option<Duration>) -> Result<Out
         // (the broker does not let it begin before), or when no transaction is open at all.
         // So: a position, then a later one or a sink at rest, and only then the ends.
         Some(wait) => {
-            let (at, row, keys) = position_now(&sink, &mut outcome)?;
+            let (at, row, keys, debezium) = position_now(&sink, &mut outcome)?;
             loop {
                 let (limits, open) = limits(&sink, &topics)?;
                 if open.is_empty() {
                     // The position may have moved before the ends were asked for; what is
                     // beyond the one that was read is left out either way.
                     outcome.online = Some(started.elapsed());
-                    break (limits, at, row, keys);
+                    break (limits, at, row, keys, debezium);
                 }
                 if !reached(url, &lsn(at))?.1 {
                     bail!("the position went back from {}", lsn(at));
                 }
                 if reached(url, &lsn(at + 1))?.1 {
                     outcome.online = Some(started.elapsed());
-                    break (self::limits(&sink, &topics)?.0, at, row, keys);
+                    break (self::limits(&sink, &topics)?.0, at, row, keys, debezium);
                 }
                 ensure!(
                     started.elapsed() < wait,
@@ -1195,15 +1439,31 @@ pub fn run(url: &str, copy: &mut Client, online: Option<Duration>) -> Result<Out
         }
     };
     outcome.position = lsn(at);
-    let schema_rows = {
+    let (schema_rows, versions) = {
         let records = read_all(&sink, &schema_topic, &limits[&schema_topic].0)?;
         schemas(&records, &mut outcome)?
     };
+    let format = match is_debezium {
+        true => {
+            for version in versions.values() {
+                version.comparable()?;
+            }
+            Format::Debezium(versions)
+        }
+        false => Format::Native,
+    };
+    let mut copied = Copied::default();
     // A sink that was set up before there were snapshots has no such topic.
     let snapshot_topic = sink.snapshots();
     let snapshot_rows = match limits.get(&snapshot_topic) {
         Some((readable, _)) => {
             let records = read_all(&sink, &snapshot_topic, readable)?;
+            // The key of a marker is not a number alone.
+            let of_marker = |r: &Record| r.key.as_deref().is_some_and(|k| k.contains(&b'/'));
+            let (of_markers, records): (Vec<_>, Vec<_>) = records
+                .into_iter()
+                .partition(|record| is_debezium && of_marker(record));
+            markers(&sink, &of_markers, &mut copied, &mut outcome);
             snapshots(&snapshot_topic, &records, &mut outcome)
         }
         None => String::new(),
@@ -1211,7 +1471,6 @@ pub fn run(url: &str, copy: &mut Client, online: Option<Duration>) -> Result<Out
 
     prepare(copy, url)?;
     let mut tx = copy.transaction()?;
-    let mut copied = Copied::default();
     for (topic, partitions) in &topics {
         if *topic == checkpoint || *topic == schema_topic || *topic == snapshot_topic {
             continue;
@@ -1222,7 +1481,15 @@ pub fn run(url: &str, copy: &mut Client, online: Option<Duration>) -> Result<Out
             continue;
         }
         let (readable, whole) = &limits[topic];
-        let mut table = Table::new(&sink, topic, *partitions, at, online.is_some(), &keys);
+        let mut table = Table::new(
+            &sink,
+            topic,
+            *partitions,
+            at,
+            online.is_some(),
+            &keys,
+            &format,
+        );
         let mut writer = tx.copy_in("COPY public.row_events FROM STDIN")?;
         let committed = read(&sink, true, topic, readable, |record| {
             table.record(&record, &mut copied, &mut outcome);
@@ -1238,12 +1505,14 @@ pub fn run(url: &str, copy: &mut Client, online: Option<Duration>) -> Result<Out
         table.finish(&mut outcome);
         let mut everything = Everything::default();
         let all = read(&sink, false, topic, whole, |record| {
-            everything.record(&sink, topic, &record, &mut outcome);
+            everything.record(&sink, &format, topic, &record, &mut outcome);
             Ok(())
         })?;
         outcome.uncommitted += all.saturating_sub(committed);
     }
     tx.commit()?;
+    // The markers of snapshots, if there was no table to store them with.
+    store(copy, "row_events", &copied.rows)?;
     store(copy, "row_schemas", &schema_rows)?;
     store(copy, "row_checkpoint", &checkpoint_row)?;
     store(copy, "row_snapshots", &snapshot_rows)?;
@@ -1378,6 +1647,10 @@ mod tests {
             value: Some(value.as_bytes().to_vec()),
             headers: (None, None),
             part: None,
+            oid: None,
+            schema_version: None,
+            newkey: None,
+            oldkey: None,
         };
         let records = [
             record(
@@ -1438,7 +1711,15 @@ mod tests {
             {"schema": "public", "table": "orders", "columns": ["id"]}]});
         let keys = chosen(&position).unwrap();
         let (mut outcome, mut copied) = (outcome(), Copied::default());
-        let mut table = Table::new(&sink, "lab.public.orders", 1, 100, false, &keys);
+        let mut table = Table::new(
+            &sink,
+            "lab.public.orders",
+            1,
+            100,
+            false,
+            &keys,
+            &Format::Native,
+        );
         table.tombstones = tombstones;
         for record in records {
             table.record(record, &mut copied, &mut outcome);
@@ -1466,6 +1747,10 @@ mod tests {
             value: Some(value.into_bytes()),
             headers: (Some("0/10".into()), Some(index.to_string())),
             part: None,
+            oid: None,
+            schema_version: None,
+            newkey: None,
+            oldkey: None,
         }
     }
 

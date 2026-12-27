@@ -8,6 +8,11 @@
 # Provides broker_start, broker_stop, broker_wait, broker_evidence, kafka (a tool of the broker's
 # distribution, run in the container against the broker), and KAFKA_BROKERS for the programs.
 KAFKA_IMAGE=${KAFKA_IMAGE:-apache/kafka:4.4.0}
+# What the console consumer calls the settings of its output: renamed in Kafka 4.2.
+case $KAFKA_IMAGE in
+*:3.* | *:4.[01].*) FORMATTER=--property ;;
+*) FORMATTER=--formatter-property ;;
+esac
 KAFKA_INNER=$((KAFKA_PORT + 1))
 KAFKA_PROXIED=$((KAFKA_PORT + 2))
 KAFKA_BROKERS=127.0.0.1:$KAFKA_PORT

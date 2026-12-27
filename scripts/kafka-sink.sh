@@ -19,6 +19,8 @@
 #             refused, and what the verifier says of a tombstone that is missing or stray
 #   format    a sink keeps the format of its events (condition 5 of notes/v1.0-spec.md); the
 #             markers of a snapshot in the Debezium format
+#   debezium  the verifier on a sink of the Debezium format: types, damage, the workload
+#             (condition 4 of notes/v1.0-spec.md)
 #   damage    a Kafka sink damaged on purpose: the verifier must report each damage
 #   snapshot  the initial snapshot into Kafka (notes/v0.7-spec.md, condition 4): a first
 #             start without a slot while the workload runs, on topics of 3 partitions; then
@@ -44,7 +46,7 @@ K=$C-broker
 SOURCE_PORT=55439
 SINK_PORT=55449
 KAFKA_PORT=55497
-ONLY=${ONLY:-"contract new setup events crash batch one multi load tombstones format damage snapshot"}
+ONLY=${ONLY:-"contract new setup events crash batch one multi load tombstones format debezium damage snapshot dsnapshot"}
 SNAPSHOT_WAIT=${SNAPSHOT_WAIT:-300}
 SNAP_SESSIONS=${SNAP_SESSIONS:-4}
 SNAP_TRANSACTIONS=${SNAP_TRANSACTIONS:-200}
@@ -280,8 +282,8 @@ cevents() {
   awk -F"$TAB" '{ print $1 "\tx" }' "$logs/ours" |
     kafka console-producer --topic scratch.keys --reader-property parse.key=true >/dev/null 2>"$logs/java-producer"
   kafka console-consumer --topic scratch.keys --from-beginning --timeout-ms 8000 \
-    --formatter-property print.partition=true --formatter-property print.key=true \
-    --formatter-property print.value=false 2>"$logs/java-consumer" |
+    "$FORMATTER" print.partition=true "$FORMATTER" print.key=true \
+    "$FORMATTER" print.value=false 2>"$logs/java-consumer" |
     awk -F"$TAB" '{ sub(/^Partition:/, "", $1); print $2 "\t" $1 }' | sort -u >"$logs/java" || :
   cmp -s "$logs/ours" "$logs/java" || fail "events: partitions differ from those of the Java client: $(diff "$logs/ours" "$logs/java" | head -3)"
   # A key that changes: one event, read where the row was before.
@@ -505,13 +507,7 @@ tx_shape() {
 # nth XID N FIELD: a field of the N-th event of a transaction (from 0), as JSON text.
 nth() { qs "SELECT coalesce((event->'$3')::text, 'absent') FROM row_events WHERE xid = $1 ORDER BY event_index OFFSET $2 LIMIT 1"; }
 
-cmulti() { # condition 10: what `multi` of scripts/verify.sh checks, read from Kafka
-  fresh multi 3
-  q "CREATE TABLE other(x int)" # not published
-  "$bin/verifier" reference start >"$logs/reference" 2>&1 || fail "multi: the reference slot was not created"
-  consumer_start multi
-  sleep 3
-  alive || fail "multi: the pipeline did not start"
+type_rows() {
   # The ends of each type's range, and what another representation would lose.
   q "INSERT INTO type_lab VALUES
    (1, 'm', true, -32768, -2147483648, -9223372036854775808, 0.1, '-0', 1.50, 1234567890.12, '', 'abc', 'ab',
@@ -527,6 +523,16 @@ cmulti() { # condition 10: what `multi` of scripts/verify.sh checks, read from K
     'xyz', NULL, '0044-03-15 BC', '00:00:00', '0001-01-01 00:00:00 BC', '1970-01-01 00:00:00+00', '178000000 years',
     '\\xdeadbeef', '\"text\"', '\"null\"', '{{1,2},{3,4}}', 'happy', 0, '192.168.0.0/16');
    UPDATE type_lab SET f8 = 0.30000000000000004, f4 = '-0', jb = '[]', i8 = 1 WHERE id = 2"
+}
+
+cmulti() { # condition 10: what `multi` of scripts/verify.sh checks, read from Kafka
+  fresh multi 3
+  q "CREATE TABLE other(x int)" # not published
+  "$bin/verifier" reference start >"$logs/reference" 2>&1 || fail "multi: the reference slot was not created"
+  consumer_start multi
+  sleep 3
+  alive || fail "multi: the pipeline did not start"
+  type_rows
   # One transaction over tables that identify their rows in three ways.
   q "BEGIN;
    INSERT INTO orders(id,customer,total_cents) VALUES (9001,'multi',1);
@@ -658,7 +664,7 @@ expect() {
   copy damage.kafka
   [ "$rc" = "$want" ] || fail "damage, $label: exit code $rc, expected $want: $(kafka_line damage.kafka || tail -1 "$logs/damage.kafka.err")"
   line=$(kafka_line damage.kafka)
-  for kind in duplicated misordered misplaced split truncate_copies snapshot_copies malformed tombstone_missing tombstone_stray ahead position_back schema_twice changed unknown_topics; do
+  for kind in duplicated misordered misplaced split truncate_copies snapshot_copies malformed tombstone_missing tombstone_stray halves ahead position_back schema_twice changed unknown_topics; do
     count=0
     for given in "$@"; do
       case $given in "$kind="*) count=${given#*=} ;; esac
@@ -800,6 +806,114 @@ cformat() { # notes/v1.0-spec.md, condition 5, and what the Debezium format does
   pass "format: a sink keeps its format: another one is refused by the pipeline, \`cdc setup sink\` and \`cdc snapshot\`, and the sink is unchanged; two snapshots in the Debezium format: $reads rows as r, no marker in the table's topic, $markers of them in $PREFIX.snapshots"
 }
 
+# with_headers TOPIC: its records as kafka_put takes them, with their headers.
+with_headers() {
+  kafka console-consumer --topic "$1" --from-beginning --timeout-ms 8000 --isolation-level read_committed \
+    "$FORMATTER" print.headers=true "$FORMATTER" print.key=true \
+    "$FORMATTER" null.literal=- 2>>"$logs/console" </dev/null |
+    awk -F"$TAB" -v OFS="$TAB" '{
+      h = "," $1
+      part = "-"
+      if (match(h, /,part:[0-9]*/)) part = substr(h, RSTART + 6, RLENGTH - 6)
+      match(h, /,lsn:[^,]*/); lsn = substr(h, RSTART + 5, RLENGTH - 5)
+      match(h, /,index:[0-9]*/); n = substr(h, RSTART + 7, RLENGTH - 7)
+      match(h, /,oid:[0-9]*/); oid = substr(h, RSTART + 5, RLENGTH - 5)
+      match(h, /,schema_version:[0-9]*/); v = substr(h, RSTART + 16, RLENGTH - 16)
+      if (h !~ /__debezium/) print $2, $3, lsn, n, part, "oid=" oid, "schema_version=" v
+    }'
+}
+
+cdebezium() { # notes/v1.0-spec.md, condition 4: the verifier on a sink of the Debezium format
+  export CDC_KAFKA_FORMAT=debezium CDC_KAFKA_KEYS=public.orders=id VERIFIER_KAFKA_TOMBSTONES=1
+  fresh dbz 3
+  "$bin/verifier" reference start >"$logs/reference" 2>&1 || fail "debezium: the reference slot was not created"
+  type_rows
+  q "INSERT INTO orders(customer,total_cents) SELECT 'z' || n, n FROM generate_series(1,30) n;
+     INSERT INTO accounts(code,balance) SELECT 'z-' || n, n FROM generate_series(1,30) n;
+     INSERT INTO order_items SELECT 1, 1, 'z', 'sku', string_agg(md5(random()::text), '') FROM generate_series(1,200)"
+  q "UPDATE accounts SET balance = -1 WHERE code < 'z-2'; UPDATE accounts SET code = 'y' || code WHERE code LIKE 'z-2%';
+     UPDATE orders SET id = id + 1000 WHERE customer LIKE 'z2%'; UPDATE orders SET status = 'paid';
+     UPDATE order_items SET sku = 'other'; UPDATE order_items SET line = 2; TRUNCATE type_lab;"
+  type_rows
+  q "DELETE FROM orders WHERE customer LIKE 'z1%'; DELETE FROM accounts WHERE code = 'z-3'"
+  once dbz
+  [ "$rc" = 0 ] || fail "debezium: the pipeline failed: $(tail -1 "$logs/dbz")"
+  label="undamaged"
+  expect 0
+  compare dbz.state state || fail "debezium: state differs: $(sed -n '1,3p' "$logs/dbz.state" | cut -c1-600)"
+  compare dbz.events events --wait 0 || fail "debezium: the events differ: $(sed -n '1,3p' "$logs/dbz.events" | cut -c1-900)"
+  compare dbz.schemas schemas || fail "debezium: the record of the schemas is not right"
+  pass "debezium: $line"
+  pass "debezium: $(grep '^state ' "$logs/dbz.state")"
+  pass "debezium: $(grep '^events ' "$logs/dbz.events")"
+
+  topic=dbz.public.accounts
+  with_headers "$topic" >"$logs/dbz.records"
+  insert=$(grep '"op":"c"' "$logs/dbz.records" | head -1)
+  # The DELETE of the last transaction: what is put under its LSN is not out of order.
+  deleted=$(grep '"op":"d"' "$logs/dbz.records" | tail -1)
+  stone=$(echo "$deleted" | awk -F"$TAB" -v OFS="$TAB" '{ $2 = "-"; $5 = 1; print }')
+  numbered() { awk -F"$TAB" -v OFS="$TAB" -v n="$1" '{ $4 = n; print }'; }
+  [ -n "$insert" ] && [ -n "$deleted" ] || fail "debezium: no records to damage"
+
+  label="a DELETE without its tombstone"
+  echo "$deleted" | numbered 9000 | put "$topic" -1
+  expect 1 tombstone_missing=1
+  label="a tombstone without its DELETE"
+  echo "$stone" | numbered 9001 | put "$topic" -1
+  expect 1 tombstone_missing=1 tombstone_stray=1
+  label="half of a changed key"
+  { echo "$deleted"; echo "$stone"; } | numbered 9002 | sed "s/\$/${TAB}__debezium.newkey={\"code\":\"gone\"}/" | put "$topic" -1
+  expect 1 tombstone_missing=1 tombstone_stray=1 halves=1
+  label="another key"
+  { echo "$deleted"; echo "$stone"; } | numbered 9003 | sed "s/^[^$TAB]*/{\"code\":\"not-it\"}/" | put "$topic" -1
+  expect 1 tombstone_missing=1 tombstone_stray=1 halves=1 malformed=1
+  label="a schema version there is none of"
+  { echo "$deleted"; echo "$stone"; } | numbered 9004 | sed "s/schema_version=1/schema_version=9/" | put "$topic" -1
+  expect 1 tombstone_missing=1 tombstone_stray=2 halves=1 malformed=2
+  label="written again at another time, not committed"
+  echo "$insert" | sed 's/"ts_ms":[0-9]*,"ts_us":[0-9]*,"ts_ns":[0-9]*}$/"ts_ms":1,"ts_us":1,"ts_ns":1}/' | put "$topic" -1 --abort
+  expect 1 tombstone_missing=1 tombstone_stray=2 halves=1 malformed=2
+  label="another content, not committed"
+  echo "$insert" | sed 's/"balance":[0-9]*/"balance":-5/' | put "$topic" -1 --abort
+  expect 1 tombstone_missing=1 tombstone_stray=2 halves=1 malformed=2 changed=1
+  label="twice"
+  echo "$deleted" | put "$topic" -1
+  echo "$stone" | put "$topic" -1
+  copy damage.kafka
+  case "$(kafka_line damage.kafka) " in *" duplicated=1 "*) ;; *) fail "debezium, $label: $(kafka_line damage.kafka)" ;; esac
+  pass "debezium: reported: a DELETE without a tombstone, a tombstone without its DELETE, half of a changed key, another key, an unknown schema version, another content, an event twice; a copy written at another time is not"
+
+  # A value that is wrong and a record that is right: only the comparisons see it.
+  fresh dbzval 3
+  "$bin/verifier" reference start >"$logs/reference" 2>&1 || fail "debezium: the second reference slot was not created"
+  q "INSERT INTO accounts(code,balance) VALUES ('v', 1)"
+  once dbzval
+  [ "$rc" = 0 ] || fail "debezium: the pipeline failed"
+  with_headers dbzval.public.accounts | sed 's/"op":"c"/"op":"u"/; s/"balance":1/"balance":2/' | numbered 1 | put dbzval.public.accounts -1
+  label="a wrong value"
+  expect 0
+  if compare dbzval.state state; then fail "debezium: a wrong value is not seen by \`verifier state\`"; fi
+  if compare dbzval.events events --wait 0; then fail "debezium: an event too many is not seen by \`verifier events\`"; fi
+  case "$(grep '^state ' "$logs/dbzval.state") $(grep '^events ' "$logs/dbzval.events") " in
+  *" different=1 "*" extra=1 "*) ;;
+  *) fail "debezium: a wrong value: $(cat "$logs/dbzval.state" "$logs/dbzval.events" | cut -c1-300)" ;;
+  esac
+  pass "debezium: an UPDATE that never was is reported by \`verifier state\` and \`verifier events\`"
+
+  # A type whose text the format does not keep: said, not reported as a difference.
+  q "CREATE TABLE lost(id int PRIMARY KEY, z timetz); ALTER PUBLICATION row_lab_pub ADD TABLE lost"
+  sink dbzlost 1
+  q "INSERT INTO lost VALUES (1, '10:00:00+09')"
+  once dbzlost
+  copy dbzlost.kafka
+  [ "$rc" = 2 ] && grep -q "such a sink cannot be compared" "$logs/dbzlost.kafka.err" || fail "debezium: a sink with a timetz was compared (exit code $rc)"
+  pass "debezium: a sink with a column whose text the format does not keep is refused with exit code 2"
+
+  loaded dbzload 3
+  unset CDC_KAFKA_FORMAT CDC_KAFKA_KEYS VERIFIER_KAFKA_TOMBSTONES
+}
+
 cdamage() { # condition 13: the verifier reports a Kafka sink that was damaged
   fresh damage 3
   q "INSERT INTO accounts(code,balance) SELECT 'd-' || n, n FROM generate_series(1,30) n;
@@ -903,7 +1017,7 @@ csnapshot() { # notes/v0.7-spec.md, condition 4 on Kafka, and tables asked for a
   load="load --seed $LOAD_SEED --sessions $SNAP_SESSIONS --transactions $SNAP_TRANSACTIONS --big-rows $SNAP_BIG_ROWS --two-phase"
   # No slot: the pipeline creates it at its first start.
   PAIR_SETUP="setup --no-slot"
-  fresh snap 3 -c logical_decoding_work_mem=64kB -c max_prepared_transactions=20 -c deadlock_timeout=100ms
+  fresh "$snap" 3 -c logical_decoding_work_mem=64kB -c max_prepared_transactions=20 -c deadlock_timeout=100ms
   PAIR_SETUP=
   [ "$(q "SELECT count(*) FROM pg_replication_slots")" = 0 ] || fail "snapshot: the setup created a slot"
   [ "$(position_now)" = 0/0 ] || fail "snapshot: the sink has a position before the first start: $(position_now)"
@@ -983,7 +1097,18 @@ csnapshot() { # notes/v0.7-spec.md, condition 4 on Kafka, and tables asked for a
     fail "snapshot: run 2 was not on both sides of the snapshot: $in2 of $(committed 2) transactions in the stream"
   # A marker and a TRUNCATE are one event and a record in each of the three partitions;
   # the rows of the snapshot are spread over all of them.
-  shape=$(qs "SELECT count(*) || ' ' || 2 * count(*) FILTER (WHERE event->>'op' IN ('SNAPSHOT_BEGIN', 'SNAPSHOT_END', 'TRUNCATE'))
+  # In the Debezium format a changed key is two records, and the markers are beside them.
+  if [ "${CDC_KAFKA_FORMAT:-}" = debezium ]; then
+    copies="2 * count(*) FILTER (WHERE event->>'op' = 'TRUNCATE') + count(*) FILTER (WHERE event->>'op' = 'UPDATE' AND event->'key' <> 'null' AND NOT event->'after' @> (event->'key'))
+      + count(*) FILTER (WHERE event->>'op' = 'UPDATE' AND event->'key' = 'null' AND event->'before'->'id' <> event->'after'->'id' AND relation_oid IN
+          (SELECT relation_oid FROM row_schemas WHERE table_name = 'orders'))
+      - count(*) FILTER (WHERE event->>'op' IN ('SNAPSHOT_BEGIN', 'SNAPSHOT_END'))"
+    read_op='"op":"r"'
+  else
+    copies="2 * count(*) FILTER (WHERE event->>'op' IN ('SNAPSHOT_BEGIN', 'SNAPSHOT_END', 'TRUNCATE'))"
+    read_op='"op":"READ"'
+  fi
+  shape=$(qs "SELECT count(*) || ' ' || $copies
       || ' ' || count(*) FILTER (WHERE event->>'op' = 'READ') FROM row_events")
   reads=${shape##* }
   shape=${shape% *}
@@ -992,7 +1117,7 @@ csnapshot() { # notes/v0.7-spec.md, condition 4 on Kafka, and tables asked for a
   *) fail "snapshot: $shape events and copies of them expected: $first" ;;
   esac
   [ "$(markers "$(qs "SELECT string_agg(table_name, ',') FROM row_snapshots")")" = "$tables $tables" ] || fail "snapshot: the markers of $tables tables (begin, end) are: $(markers "$(qs "SELECT string_agg(table_name, ',') FROM row_snapshots")")"
-  used=$(records | awk -F"$TAB" '$5 ~ /"op":"READ"/ { print $2 }' | sort -u | wc -l | tr -d ' ')
+  used=$(records | awk -F"$TAB" -v op="$read_op" 'index($5, op) { print $2 }' | sort -u | wc -l | tr -d ' ')
   [ "$used" = 3 ] || fail "snapshot: the rows of the snapshot are in $used partitions"
   pass "snapshot: run 1 before the slot ($(committed 1) transactions), run 2 during the snapshot ($in2 of $(committed 2) in the stream), run 3 after it ($(committed 3)); $reads READ events of $tables tables in 3 partitions, up to $most chunks a table; the first start began again $again time(s) for tables that DDL kept changing"
   pass "snapshot: $first"
@@ -1052,7 +1177,8 @@ csnapshot() { # notes/v0.7-spec.md, condition 4 on Kafka, and tables asked for a
   # In the partition of its key, in the order a consumer reads them: the row as the stream
   # gave it, as the snapshots found it (once more if the attempt that was given up read
   # this table), and what happened to it afterwards.
-  of accounts >"$logs/snap.accounts"
+  # The names of the operations in the Debezium format are made those of the native one.
+  of accounts | sed 's/"op":"c"/"op":"INSERT"/; s/"op":"r"/"op":"READ"/; s/"op":"u"/"op":"UPDATE"/' >"$logs/snap.accounts"
   order=$(awk -F"$TAB" '$4 == "{\"code\":\"k-1\"}" { s = $5; sub(/.*"op":"/, "", s); sub(/".*/, "", s); b = $5; sub(/.*"balance":/, "", b); sub(/[,}].*/, "", b); printf "%s:%s ", s, b }' "$logs/snap.accounts")
   case $order in
   "INSERT:1 READ:0 UPDATE:9 " | "INSERT:1 READ:0 READ:0 UPDATE:9 ") ;;
@@ -1064,8 +1190,16 @@ csnapshot() { # notes/v0.7-spec.md, condition 4 on Kafka, and tables asked for a
   pass "snapshot: $(grep '^snapshot ' "$logs/snap.snapshot2")"
   pass "snapshot: $(grep '^events ' "$logs/snap.events2")"
 
+  if [ "${CDC_KAFKA_FORMAT:-}" = debezium ]; then
+    with_headers "$snap.snapshots" | grep '"op":"SNAPSHOT_END"' | tail -1 | put "$snap.snapshots" 0
+    label="a marker twice"
+    copy damage.kafka
+    case "$rc $(kafka_line damage.kafka) " in "1 "*" duplicated=1 "*) ;; *) fail "snapshot, $label: exit code $rc: $(kafka_line damage.kafka)" ;; esac
+    pass "snapshot: a marker that is there twice is reported: duplicated=1"
+    return 0
+  fi
   # A marker that one partition holds and the others do not.
-  awk -F"$TAB" '$5 ~ /"op":"SNAPSHOT_END"/' "$logs/snap.accounts" | tail -1 | as_records | renumbered 0 "FFFF/0" | put snap.public.accounts 1
+  awk -F"$TAB" '$5 ~ /"op":"SNAPSHOT_END"/' "$logs/snap.accounts" | tail -1 | as_records | renumbered 0 "FFFF/0" | put "$snap.public.accounts" 1
   label="a marker in one partition"
   copy damage.kafka
   [ "$rc" = 1 ] || fail "snapshot, $label: exit code $rc: $(kafka_line damage.kafka || tail -1 "$logs/damage.kafka.err")"
@@ -1113,11 +1247,13 @@ broker_start || fail "the broker did not start"
 # from creating the tables of a PostgreSQL sink where the verifier's copy goes.
 export CDC_SINK_URL=kafka://$KAFKA_BROKERS/init
 pair_start || fail "databases did not start"
-for part in contract new setup events crash batch one multi load tombstones format damage; do
+for part in contract new setup events crash batch one multi load tombstones format debezium damage; do
   if wants "$part"; then "c$part"; fi
 done
-# `snapshot` again, with a fresh source, when the source server itself ended.
-if wants snapshot; then
+# `snapshot` again, with a fresh source, when the source server itself ended. Then the same
+# with the Debezium format (dsnapshot).
+snapshot_part() {
+  snap=$1
   for attempt in 1 2 3 4; do
     # A name of its own: the part sets rc.
     again=0
@@ -1129,5 +1265,13 @@ if wants snapshot; then
     wait "$cp" 2>/dev/null || :
     pair_stop
   done
+}
+if wants snapshot; then snapshot_part snap; fi
+if wants dsnapshot; then
+  pair_stop
+  rm -f "$logs"/sjournal*
+  export CDC_KAFKA_FORMAT=debezium CDC_KAFKA_KEYS=public.orders=id VERIFIER_KAFKA_TOMBSTONES=1
+  snapshot_part dsnap
+  unset CDC_KAFKA_FORMAT CDC_KAFKA_KEYS VERIFIER_KAFKA_TOMBSTONES
 fi
 echo "ALL PASS: $ONLY"
