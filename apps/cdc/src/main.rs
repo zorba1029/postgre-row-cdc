@@ -22,7 +22,8 @@ use std::{
 };
 use tracing::{error, info, warn};
 
-const USAGE: &str = "cdc setup             both of the following
+const USAGE: &str = "cdc --version | --help
+cdc setup             both of the following
 cdc setup source      create the table, publication, slot and the two roles on the source
 cdc setup sink        create the tables on the sink and initialise it for the source
 cdc setup [source] --no-slot
@@ -868,6 +869,17 @@ fn configure(file: Option<&str>) -> Result<()> {
 
 fn main() -> ExitCode {
     let mut args = env::args().skip(1).collect::<Vec<_>>();
+    match args.first().map(String::as_str) {
+        Some("--version" | "-V") => {
+            println!("cdc {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        Some("--help" | "-h") => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        _ => {}
+    }
     // A wrong command line is answered with the usage text, not with a log line, and so
     // is a configuration that cannot be read.
     let command = config_file(&mut args).and_then(|file| {
