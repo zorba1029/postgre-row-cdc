@@ -386,3 +386,79 @@ PASS  online: once the transaction is seen, its removed INSERT is reported as mi
 PASS  online: a table that is asked for again, and a sink that does not come, end with code 2, not with a verdict
 ALL PASS
 ```
+
+### CI (Step 4의 커밋)
+
+실행 52100557518(커밋 `caa7f71`): 아홉 작업 모두 성공. Step 3의 실행 52097459317은 이 푸시로 취소되었다(`kafka-cluster`는 끝나지 않았다).
+
+## Step 6 (2026-12-27)
+
+`gitleaks git --log-opts="--all"`: `96 commits scanned`, `no leaks found`. `make deny`:
+
+```text
+advisories ok, bans ok, licenses ok, sources ok
+```
+
+`make security`의 첫 실행. 노출 두 건을 찾았다:
+
+```text
+FAIL  secrets: a password is in the output of: kafka-verifier config8 : 2026-12-27 20:50:47.265 ERROR verifier: VERIFIER_KAFKA_CLIENT: "geheim-rest" is not name=value
+```
+
+부분 `admin`(앞의 부분이 슬롯을 지웠다)과 `names`(기대한 변경의 수 22가 틀렸다. 21이다)는 스크립트의 잘못으로 한 번씩 실패했다. 고친 뒤 전체:
+
+```text
+PASS  secrets: 60 runs with RUST_LOG=trace, 8883 lines: no password in any
+PASS  admin: 0.0.0.0 is refused unless it is allowed; 268 of 300 slow clients turned away, the others given up after 10 s; grew by 1440 kB; a head of 1 MB and a body of 100 GB are not read; the pipeline went on
+PASS  names: postgres: state tables=6 source_rows=94 events=231 rebuilt_rows=94 missing=0 extra=0 different=0
+PASS  names: native: state tables=6 source_rows=94 events=231 rebuilt_rows=94 missing=0 extra=0 different=0
+PASS  names: debezium: state tables=6 source_rows=94 events=231 rebuilt_rows=94 missing=0 extra=0 different=0
+PASS  names: a schema, tables and columns with quotes, statements, line breaks, tabs and dots went through the snapshot, the stream and `cdc snapshot` of all three; no name was run
+PASS  roles: LOGIN, REPLICATION and SELECT on the published tables are enough for the source, one database for the sink; 13 other things are refused to each role of the source; state tables=6 source_rows=104 events=232 rebuilt_rows=104 missing=0 extra=0 different=0
+ALL PASS: secrets admin names roles
+```
+
+같은 트리의 `make check`: 종료 코드 0. `make ops`:
+
+```text
+PASS  config: a setting comes from the environment, then the file, then the default; --config before CDC_CONFIG; a password is not printed; 8 wrong settings are refused before anything is opened
+PASS  names: slot ops_slot and publication ops_pub from a settings file: run 1 before the slot, run 2 during the snapshot of 20 tables, the pipeline killed in run 3 and started again; the sums of /metrics equal the sink (5652 events of the stream, 18607 READ)
+PASS  names: state tables=28 source_rows=29508 events=30765 rebuilt_rows=29508 missing=0 extra=0 different=0
+PASS  names: snapshot tables=20 done=20 reads=18607 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  names: journal transactions=1115 committed=971 rolled_back=144 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0 before_snapshot=716
+PASS  names: journal transactions=550 committed=485 rolled_back=65 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  names: events from=0/21BCC08 upto=0/25A9F80 reference_transactions=485 reference_events=6466 sink_transactions=485 sink_events=6466 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  names: schemas tables=28 versions=56 events=30765 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  names: with another slot's name, --once, setup sink, status and snapshot are refused, the sink is unchanged and no slot is created
+PASS  metrics: /metrics, /status, /health answer; with the sink stopped the pipeline was 198584 bytes and 6.132 s behind, then 0; 1200 rows received and committed in 3 transactions; 3 lines of statistics; 67 lines of a JSON log read
+PASS  status: exit code 1 with its reason before the sink is set up, before the first start, with a table that cannot be read or has a row filter or a column list, stopped and behind, with a snapshot that waits (and the one that asked as owner), with the slot gone, with the slot invalidated; 0 while running, also after DDL (versions_since_snapshot=1); 2 without the source; --json
+PASS  idle: with idle advances an hour apart and no check, a pipeline ran on for 15 s after tables were asked for; with a check every 3 s it ended as superseded after 3 s, and the next one read the tables
+PASS  idle: state tables=4 source_rows=350 events=712 rebuilt_rows=350 missing=0 extra=0 different=0
+PASS  kafka: slot ops_slot and publication ops_pub into topics of 3 partitions: run 1 before the slot, run 2 during the snapshot of 20 tables, the pipeline killed in run 3 and started again; the sums of /metrics equal the sink (11962 events of the stream, 12531 READ)
+PASS  kafka: kafka topics=31 partitions=87 records=31157 events=31007 tombstones=0 schemas=60 position=0/258FDE0 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 tombstone_missing=0 tombstone_stray=0 halves=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  kafka: state tables=28 source_rows=29517 events=31007 rebuilt_rows=29517 missing=0 extra=0 different=0
+PASS  kafka: snapshot tables=20 done=20 reads=12531 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  kafka: journal transactions=1115 committed=971 rolled_back=144 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0 before_snapshot=588
+PASS  kafka: journal transactions=550 committed=485 rolled_back=65 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  kafka: events from=0/2239AA8 upto=0/258FDE0 reference_transactions=485 reference_events=6474 sink_transactions=485 sink_events=6474 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  kafka: schemas tables=28 versions=60 events=31007 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+PASS  kafka: `cdc status` reads a Kafka sink; with another slot's name, --once, setup sink, status and snapshot are refused and the sink is unchanged
+PASS  online: 63 comparisons made while the load ran (0 could not be made), the pipeline killed after the second; 63 cut where transactions were running or events followed; none differs
+PASS  online: the last one: boundary xmin=3819 xmax=3819 running=0 position=0/27CEC28 events_after=1 state tables=20 source_rows=45658 events=47412 rebuilt_rows=45658 missing=0 extra=0 different=0
+PASS  online: afterwards, with the writes stopped: state tables=20 source_rows=45659 events=47413 rebuilt_rows=45659 missing=0 extra=0 different=0
+PASS  online: Kafka: 3 comparisons made while the load ran (0 could not be made), the pipeline killed after the second; 3 cut where transactions were running or events followed; none differs
+PASS  online: Kafka: the last one: kafka topics=23 partitions=63 records=36895 events=36797 tombstones=0 schemas=52 position=0/25261E0 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 tombstone_missing=0 tombstone_stray=0 halves=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0 later=68 waited_ms=976
+PASS  online: Kafka: the last one: boundary xmin=2904 xmax=2904 running=0 position=0/2417230 events_after=4761 state tables=20 source_rows=30881 events=32036 rebuilt_rows=30881 missing=0 extra=0 different=0
+PASS  online: Kafka: afterwards, with the writes stopped: state tables=20 source_rows=45661 events=47408 rebuilt_rows=45661 missing=0 extra=0 different=0
+PASS  tls: both servers refuse unencrypted connections; with sslmode=verify-full and passwords from files: the first start, a load, 1 encrypted replication connection, TLS on all connections from outside (source: 2 0, sink: 2 0 with and without)
+PASS  tls: state tables=8 source_rows=947 events=1169 rebuilt_rows=947 missing=0 extra=0 different=0
+PASS  tls: events from=0/19A5D00 upto=0/1A6B3F0 reference_transactions=131 reference_events=861 sink_transactions=131 sink_events=861 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  tls: journal transactions=145 committed=131 rolled_back=14 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  tls: a certificate of another authority (source, sink, , verifier, producer), a host the certificate does not name, an unencrypted connection, sslmode=prefer and a missing sslrootcert end the command without a retry and without a slot; sslmode=require runs; no password in the logs, `cdc config` or `cdc status`
+PASS  ktls: a broker with TLS and SCRAM-SHA-256: setup, the first start with its snapshot, changes, a request for a table and the next start, `cdc status`, `cdc inspect`, and the verifier with its own client
+PASS  ktls: kafka topics=7 partitions=15 records=1196 events=1176 tombstones=0 schemas=4 position=0/19C4438 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 tombstone_missing=0 tombstone_stray=0 halves=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  ktls: state tables=4 source_rows=429 events=1176 rebuilt_rows=429 missing=0 extra=0 different=0
+PASS  ktls: snapshot tables=4 done=4 reads=729 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
+PASS  ktls: no encryption, a certificate of another authority and a wrong password are refused (setup); no encryption is refused to the verifier; no password in the logs or `cdc config`
+ALL PASS: config names metrics status idle kafka online tls ktls
+```

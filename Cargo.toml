@@ -8,6 +8,9 @@ edition = "2021"
 rust-version = "1.88"
 publish = false
 
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
 [workspace.dependencies]
 cdc-core = { path = "crates/cdc-core" }
 cdc-engine = { path = "crates/cdc-engine" }

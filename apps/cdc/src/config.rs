@@ -68,6 +68,7 @@ pub const KEYS: &[Key] = &[
     key("snapshot.workers", "CDC_SNAPSHOT_WORKERS", "4"),
     key("snapshot.start_secs", "CDC_SNAPSHOT_START_SECS", "300"),
     key("admin.listen", "CDC_ADMIN_LISTEN", ""),
+    key("admin.allow_remote", "CDC_ADMIN_ALLOW_REMOTE", "0"),
     key("log.format", "CDC_LOG_FORMAT", "text"),
 ];
 
@@ -119,7 +120,12 @@ fn flatten(prefix: &str, table: &toml::Table, into: &mut Vec<(String, toml::Valu
 fn parse(name: &str, content: &str) -> Result<File> {
     let table: toml::Table = content
         .parse()
-        .map_err(|e| anyhow!("{name} cannot be read: {e}"))?;
+        // Not the error as it is: it shows the line, and the line can hold a password.
+        .map_err(|e: toml::de::Error| {
+            let before = e.span().and_then(|at| content.get(..at.start));
+            let line = before.map_or(0, |text| text.matches('\n').count() + 1);
+            anyhow!("{name} cannot be read: line {line}: {}", e.message())
+        })?;
     let mut found = vec![];
     flatten("", &table, &mut found);
     let mut values = BTreeMap::new();
@@ -244,22 +250,35 @@ pub fn var<T: FromStr>(name: &str) -> Result<Option<T>> {
     }
 }
 
-/// A connection URL without its password.
+/// A connection URL without its password, in whichever of the driver's forms it is given.
+/// A URL that is not well formed loses more than the password rather than less.
 pub fn masked(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
-        return url.to_owned();
+        // `host=... password=...`: the value can be quoted, so nothing after it is shown.
+        return match url.to_ascii_lowercase().find("password") {
+            Some(at) => format!("{}password=***", &url[..at]),
+            None if url.contains('=') => url.to_owned(),
+            // Not a connection string: whatever was put here by mistake.
+            None => "***".to_owned(),
+        };
     };
-    let (authority, path) = match rest.find(['/', '?']) {
-        Some(at) => rest.split_at(at),
-        None => (rest, ""),
-    };
-    match authority.rsplit_once('@') {
-        Some((user, host)) => match user.split_once(':') {
-            Some((user, _)) => format!("{scheme}://{user}:***@{host}{path}"),
-            None => url.to_owned(),
+    // From the `:` after the user to the last `@`: the driver takes a password with `/`.
+    let rest = match rest.find([':', '@']) {
+        Some(at) if rest[at..].starts_with(':') => match rest.rfind('@') {
+            Some(end) => format!("{}:***{}", &rest[..at], &rest[end..]),
+            None => rest.to_owned(),
         },
-        None => url.to_owned(),
-    }
+        _ => rest.to_owned(),
+    };
+    let Some((head, parameters)) = rest.split_once('?') else {
+        return format!("{scheme}://{rest}");
+    };
+    let parameters = parameters.split('&').map(|one| match one.split_once('=') {
+        Some((name, _)) if name.eq_ignore_ascii_case("password") => "password=***",
+        _ => one,
+    });
+    let parameters: Vec<&str> = parameters.collect();
+    format!("{scheme}://{head}?{}", parameters.join("&"))
 }
 
 /// `cdc config`: every setting with its value and where the value comes from, one a line,
@@ -274,7 +293,7 @@ pub fn print() {
             Some((value, _)) => (value, "file".to_owned()),
             None => (default.to_owned(), "default".to_owned()),
         };
-        let value = match path.ends_with("url") {
+        let value = match path.ends_with("url") && origin != "default" {
             true => masked(&value),
             false => value,
         };
@@ -384,5 +403,24 @@ int8_as_text = true
             "kafka://k1:9092,k2:9092/shop"
         );
         assert_eq!(masked("postgres://u:p@ss@h/d"), "postgres://u:***@h/d");
+        assert_eq!(masked("postgres://u:p/s?s@h/d"), "postgres://u:***@h/d");
+        assert_eq!(
+            masked("postgresql://u@h:1/d?password=secret&sslmode=require"),
+            "postgresql://u@h:1/d?password=***&sslmode=require"
+        );
+        assert_eq!(
+            masked("host=h user=u password='a secret' dbname=d"),
+            "host=h user=u password=***"
+        );
+        assert_eq!(masked("host=h user=u"), "host=h user=u");
+        assert_eq!(masked("secret"), "***");
+    }
+
+    #[test]
+    fn an_error_of_the_file_does_not_show_the_line() {
+        let content = "[sink.kafka.client]\n\"sasl.password\" = \"secret\nx = 1\n";
+        let error = format!("{:#}", parse("cdc.toml", content).unwrap_err());
+        assert!(error.contains("cdc.toml cannot be read: line 2"), "{error}");
+        assert!(!error.contains("secret"), "{error}");
     }
 }

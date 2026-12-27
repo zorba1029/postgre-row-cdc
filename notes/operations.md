@@ -85,6 +85,7 @@ listen = "127.0.0.1:9187"
 | `sink.kafka.keys` | `CDC_KAFKA_KEYS=스키마.테이블=컬럼+컬럼,…` | 없음 | 식별자가 `FULL`, `NOTHING`인 테이블의 레코드 키. 파일에서는 `"public.orders" = ["id"]` |
 | `sink.kafka.client` | `CDC_KAFKA_CLIENT=이름=값,…` | 없음 | Kafka 클라이언트 설정 |
 | `admin.listen` | `CDC_ADMIN_LISTEN` | 없음(듣지 않음) | `/metrics`, `/status`, `/health`의 주소 |
+| `admin.allow_remote` | `CDC_ADMIN_ALLOW_REMOTE` | 0 | 1이면 다른 호스트가 닿을 수 있는 주소도 연다. 아니면 시작을 거부한다 |
 | `log.format` | `CDC_LOG_FORMAT` | `text` | `json`이면 한 줄에 JSON 객체 하나 |
 
 설정은 시작할 때만 읽는다. **Sink 하나는 슬롯 하나의 것이다.** 사용 중인 Sink에 다른 슬롯 이름으로 실행하면 `a sink belongs to one slot`으로 거부되고 Sink는 바뀌지 않는다.
@@ -120,7 +121,7 @@ status result=ok
 
 `versions_since_snapshot`이 0이 아닌 테이블은 마지막 스냅샷 뒤에 스키마가 바뀐 테이블이다. 기존 행을 바꾸는 DDL(기본값이 있는 컬럼 추가, 컬럼 이름 변경)이었다면 이벤트만으로는 테이블을 복원할 수 없으므로 `cdc snapshot`으로 다시 읽게 한다. 파이프라인은 이것을 판정하지 못한다.
 
-**실행 중인 프로세스**(`admin.listen`의 주소. 인증이 없으므로 로컬 주소나 신뢰하는 망에서만 연다).
+**실행 중인 프로세스**(`admin.listen`의 주소. 인증이 없으므로 로컬 주소나 신뢰하는 망에서만 연다. 로컬이 아닌 주소에는 `admin.allow_remote = 1`이 필요하다. 연결은 한 번에 32개, 하나에 10초까지 받는다).
 
 | 경로 | 내용 |
 |---|---|

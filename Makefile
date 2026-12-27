@@ -1,4 +1,4 @@
-.PHONY: check sim build up smoke live verify verifier-check ops snapshot snapshot-faults snapshot-bench faults kafka-sink kafka-faults kafka-cluster disk-full soak kafka-contract bench kafka-bench stages online-bench round-trips versions kafka-precheck snapshot-precheck ops-precheck down
+.PHONY: check sim build up smoke live verify verifier-check ops security quickstart takeover deny snapshot snapshot-faults snapshot-bench faults kafka-sink kafka-faults kafka-cluster disk-full soak kafka-contract bench kafka-bench stages online-bench round-trips versions kafka-precheck snapshot-precheck ops-precheck down
 
 BIG_ROWS ?= 1000000
 ROUNDS ?= 12
@@ -169,6 +169,23 @@ kafka-precheck:
 # ONLY="names status" runs some parts. Ports 55531-55536. About 10 minutes.
 ops:
 	sh scripts/ops.sh
+
+# What the security review relies on: no password in any output, names that hold SQL, the
+# roles' limits, the HTTP pages (notes/security-review.md).
+security:
+	sh scripts/security.sh
+
+# The commands of notes/quickstart.md, as they stand there.
+quickstart:
+	sh scripts/quickstart.sh
+
+# The sinks of an earlier version (its binary `cdc` in OLD, default target/v09-bin) taken over.
+takeover:
+	sh scripts/takeover.sh
+
+# Known vulnerabilities, licences and origin of the dependencies. Needs cargo-deny.
+deny:
+	cargo deny --locked check
 
 VERSIONS ?= 15 16 17 18 19
 # Whether the transactions of an ordinary snapshot are an exact boundary for a comparison

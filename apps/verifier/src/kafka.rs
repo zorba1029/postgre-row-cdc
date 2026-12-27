@@ -188,9 +188,10 @@ fn consumer(sink: &Sink, committed: bool) -> Result<BaseConsumer<Quiet>> {
     // (security.protocol, ssl.ca.location, sasl.username, ...).
     let settings = std::env::var("VERIFIER_KAFKA_CLIENT").unwrap_or_default();
     for setting in settings.split(',').filter(|setting| !setting.is_empty()) {
+        // Its text is not shown: it can be the rest of a password with a `,` in it.
         let (name, value) = setting
             .split_once('=')
-            .with_context(|| format!("VERIFIER_KAFKA_CLIENT: {setting:?} is not name=value"))?;
+            .context("VERIFIER_KAFKA_CLIENT: a part is not name=value")?;
         client.set(name, value);
     }
     client

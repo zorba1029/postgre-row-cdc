@@ -50,14 +50,20 @@ pub fn config(url: &str) -> Result<Config> {
         "CDC_KAFKA_PARTITIONS and CDC_KAFKA_REPLICATION are 1 or more"
     );
     // `name=value,name=value`: settings of the producing client.
-    for setting in var::<String>("CDC_KAFKA_CLIENT")?
-        .unwrap_or_default()
-        .split(',')
-        .filter(|setting| !setting.is_empty())
-    {
+    let client = var::<String>("CDC_KAFKA_CLIENT")?.unwrap_or_default();
+    for (n, setting) in client.split(',').enumerate() {
+        if setting.is_empty() {
+            continue;
+        }
         let (name, value) = setting
             .split_once('=')
-            .with_context(|| format!("CDC_KAFKA_CLIENT: {setting:?} is not name=value"))?;
+            // Its text is not shown: it can be the rest of a password with a `,` in it.
+            .with_context(|| {
+                let n = n + 1;
+                format!(
+                    "CDC_KAFKA_CLIENT: part {n} is not name=value (a value cannot hold a comma)"
+                )
+            })?;
         config.client.push((name.to_owned(), value.to_owned()));
     }
     config.keys = keys(&var::<String>("CDC_KAFKA_KEYS")?.unwrap_or_default())?;

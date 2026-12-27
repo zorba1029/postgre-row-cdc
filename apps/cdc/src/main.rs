@@ -68,7 +68,8 @@ the names a setting has in the file.
                         superseded (0: never)
   CDC_ADMIN_LISTEN      host:port on which the running pipeline answers GET /metrics
                         (Prometheus text), /status (JSON) and /health; unset: it does not
-                        listen. No authentication: a local address or a trusted network
+                        listen. No authentication: an address other hosts can reach is
+                        refused without CDC_ADMIN_ALLOW_REMOTE=1
   CDC_STATS_SECS        a line of statistics in the log this often (default 60; 0: none)
   CDC_STAGE_TIMES=1     sum the time of each stage of the pipeline (/metrics:
                         cdc_stage_seconds_total); it reads the clock several times a row
@@ -416,7 +417,8 @@ fn stream(once: bool, crash_at: Option<CrashAt>) -> Result<()> {
         false => cdc_core::Stages::default(),
     };
     if let Some(address) = config::get("CDC_ADMIN_LISTEN").filter(|a| !a.is_empty()) {
-        let listener = runtime.block_on(admin::listen(&address))?;
+        let remote = config::var::<u8>("CDC_ADMIN_ALLOW_REMOTE")? == Some(1);
+        let listener = runtime.block_on(admin::listen(&address, remote))?;
         runtime.spawn(admin::serve(listener, counters.clone()));
     }
     match config::var::<u64>("CDC_STATS_SECS")?.unwrap_or(60) {
