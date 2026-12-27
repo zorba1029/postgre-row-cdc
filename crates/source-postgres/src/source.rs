@@ -120,7 +120,9 @@ impl PgSource {
                     Some(self.decoder.commit(lsn.as_u64(), end_lsn.as_u64())?)
                 }
                 // A Relation message only fills the decoder's cache.
-                ReplicationEvent::XLogData { data, .. } => self.decoder.decode(&data)?,
+                ReplicationEvent::XLogData {
+                    wal_start, data, ..
+                } => self.decoder.decode(wal_start.as_u64(), &data)?,
                 // The replication client always asks for logical messages
                 // (`pg_logical_emit_message`). They are nobody's row change.
                 ReplicationEvent::Message { prefix, .. } => {

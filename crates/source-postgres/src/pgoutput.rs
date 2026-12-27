@@ -104,7 +104,7 @@ impl Decoder {
     /// Decodes one pgoutput message. Relation messages only update the cache and return `None`.
     /// A message that is refused leaves the decoder as it was: the whole message is read and
     /// checked before anything is changed.
-    pub fn decode(&mut self, data: &[u8]) -> Result<Option<Change>> {
+    pub fn decode(&mut self, lsn: Lsn, data: &[u8]) -> Result<Option<Change>> {
         let mut r = Reader(data);
         let parsed = match r.byte()? {
             b'B' => {
@@ -176,6 +176,7 @@ impl Decoder {
                     }
                 };
                 Parsed::Row(Change::Row {
+                    lsn,
                     relation,
                     op,
                     old,
@@ -196,6 +197,7 @@ impl Decoder {
                     .collect::<Result<Vec<_>>>()?;
                 ensure!(!relations.is_empty(), "truncate of no relation");
                 Parsed::Row(Change::Truncate {
+                    lsn,
                     relations,
                     cascade: options & 1 != 0,
                     restart_identity: options & 2 != 0,
@@ -466,15 +468,15 @@ mod tests {
 
     fn decoder_in_txn(identity: u8) -> Decoder {
         let mut d = Decoder::default();
-        d.decode(&begin(751)).unwrap();
-        assert_eq!(d.decode(&orders(identity)).unwrap(), None);
+        d.decode(7, &begin(751)).unwrap();
+        assert_eq!(d.decode(7, &orders(identity)).unwrap(), None);
         d
     }
 
     #[test]
     fn malformed_input() {
         for input in [&b""[..], b"R", b"B", b"C", b"I", b"Z"] {
-            assert!(Decoder::default().decode(input).is_err());
+            assert!(Decoder::default().decode(7, input).is_err());
         }
     }
 
@@ -482,7 +484,7 @@ mod tests {
     fn transaction_happy_path() {
         let mut d = Decoder::default();
         assert_eq!(
-            d.decode(&begin(751)).unwrap(),
+            d.decode(7, &begin(751)).unwrap(),
             Some(Change::Begin {
                 xid: 751,
                 final_lsn: FINAL_LSN,
@@ -490,15 +492,18 @@ mod tests {
             })
         );
         assert!(d.in_transaction());
-        assert_eq!(d.decode(&orders(b'f')).unwrap(), None);
+        assert_eq!(d.decode(7, &orders(b'f')).unwrap(), None);
 
         let new = [int(5), text("created")];
         let Some(Change::Row {
+            lsn: 7,
             relation,
             op,
             old,
             new: after,
-        }) = d.decode(&row(b'I', ORDERS, &[tuple(b'N', &new)])).unwrap()
+        }) = d
+            .decode(7, &row(b'I', ORDERS, &[tuple(b'N', &new)]))
+            .unwrap()
         else {
             panic!("expected a row")
         };
@@ -534,7 +539,7 @@ mod tests {
             old,
             new: after,
             ..
-        }) = d.decode(&update).unwrap()
+        }) = d.decode(7, &update).unwrap()
         else {
             panic!("expected a row")
         };
@@ -549,7 +554,7 @@ mod tests {
             old,
             new: after,
             ..
-        }) = d.decode(&delete).unwrap()
+        }) = d.decode(7, &delete).unwrap()
         else {
             panic!("expected a row")
         };
@@ -559,7 +564,7 @@ mod tests {
         );
 
         assert_eq!(
-            d.decode(&commit(0x19D_46C8, 0x19D_46F8)).unwrap(),
+            d.decode(7, &commit(0x19D_46C8, 0x19D_46F8)).unwrap(),
             Some(Change::Commit {
                 commit_lsn: 0x19D_46C8,
                 end_lsn: 0x19D_46F8
@@ -572,8 +577,9 @@ mod tests {
     fn update_without_old_tuple_and_with_key_tuple() {
         let mut d = decoder_in_txn(b'd');
         let new = [int(5), text("paid")];
-        let Some(Change::Row { old, .. }) =
-            d.decode(&row(b'U', ORDERS, &[tuple(b'N', &new)])).unwrap()
+        let Some(Change::Row { old, .. }) = d
+            .decode(7, &row(b'U', ORDERS, &[tuple(b'N', &new)]))
+            .unwrap()
         else {
             panic!("expected a row")
         };
@@ -581,13 +587,13 @@ mod tests {
 
         let key = [int(5), Value::Null];
         let update = row(b'U', ORDERS, &[tuple(b'K', &key), tuple(b'N', &new)]);
-        let Some(Change::Row { old, .. }) = d.decode(&update).unwrap() else {
+        let Some(Change::Row { old, .. }) = d.decode(7, &update).unwrap() else {
             panic!("expected a row")
         };
         assert_eq!(old, Old::Key(key.to_vec()));
 
         let delete = row(b'D', ORDERS, &[tuple(b'K', &key)]);
-        let Some(Change::Row { op, old, new, .. }) = d.decode(&delete).unwrap() else {
+        let Some(Change::Row { op, old, new, .. }) = d.decode(7, &delete).unwrap() else {
             panic!("expected a row")
         };
         assert_eq!(
@@ -602,11 +608,11 @@ mod tests {
         // An enum, a domain over bigint (the server names the base type, in pg_catalog),
         // and a type nobody named.
         assert_eq!(
-            d.decode(&type_message(16500, "public", "mood")).unwrap(),
+            d.decode(7, &type_message(16500, "public", "mood")).unwrap(),
             None
         );
-        assert_eq!(d.decode(&type_message(16501, "", "int8")).unwrap(), None);
-        d.decode(&begin(1)).unwrap();
+        assert_eq!(d.decode(7, &type_message(16501, "", "int8")).unwrap(), None);
+        d.decode(7, &begin(1)).unwrap();
         let wide = relation(
             ORDERS,
             "public",
@@ -620,10 +626,10 @@ mod tests {
                 ("x", 16502, false),
             ],
         );
-        d.decode(&wide).unwrap();
+        d.decode(7, &wide).unwrap();
         let cells = [int(1), text("ok"), int(5), text("{1,2}"), text("?")];
         let Some(Change::Row { relation, .. }) = d
-            .decode(&row(b'I', ORDERS, &[tuple(b'N', &cells)]))
+            .decode(7, &row(b'I', ORDERS, &[tuple(b'N', &cells)]))
             .unwrap()
         else {
             panic!("expected a row")
@@ -640,9 +646,9 @@ mod tests {
     fn values_are_carried_by_the_type_of_their_column() {
         let mut d = Decoder::default();
         // A domain over boolean, and an enum of the user's that is called `bool`.
-        d.decode(&type_message(16501, "", "bool")).unwrap();
-        d.decode(&type_message(16502, "public", "bool")).unwrap();
-        d.decode(&begin(1)).unwrap();
+        d.decode(7, &type_message(16501, "", "bool")).unwrap();
+        d.decode(7, &type_message(16502, "public", "bool")).unwrap();
+        d.decode(7, &begin(1)).unwrap();
         let typed = relation(
             ORDERS,
             "public",
@@ -659,22 +665,25 @@ mod tests {
                 ("mood", 16502, false),
             ],
         );
-        d.decode(&typed).unwrap();
+        d.decode(7, &typed).unwrap();
         let wire = |texts: [&str; 8]| {
             let cells: Vec<Value> = texts.iter().map(|s| text(s)).collect();
             row(b'I', ORDERS, &[tuple(b'N', &cells)])
         };
         let Some(Change::Row { new, .. }) = d
-            .decode(&wire([
-                "-9223372036854775808",
-                "t",
-                "5e-324",
-                "0.1",
-                "1.50",
-                "null",
-                "f",
-                "t",
-            ]))
+            .decode(
+                7,
+                &wire([
+                    "-9223372036854775808",
+                    "t",
+                    "5e-324",
+                    "0.1",
+                    "1.50",
+                    "null",
+                    "f",
+                    "t",
+                ]),
+            )
             .unwrap()
         else {
             panic!("expected a row")
@@ -693,7 +702,7 @@ mod tests {
             ]
         );
         let Some(Change::Row { new, .. }) = d
-            .decode(&wire(["1", "f", "NaN", "-0", "NaN", "{}", "t", "f"]))
+            .decode(7, &wire(["1", "f", "NaN", "-0", "NaN", "{}", "t", "f"]))
             .unwrap()
         else {
             panic!("expected a row")
@@ -712,7 +721,7 @@ mod tests {
             ["1", "t", "one", "1", "1", "1", "t", "t"],
             ["1", "t", "1", "1", "1", "1", "yes", "t"],
         ] {
-            assert!(d.decode(&wire(bad)).is_err());
+            assert!(d.decode(7, &wire(bad)).is_err());
             assert_eq!(d, before);
         }
     }
@@ -721,12 +730,13 @@ mod tests {
     fn truncate_names_its_relations_and_options() {
         let mut d = decoder_in_txn(b'd');
         let other = relation(ORDERS + 1, "public", "items", b'd', &[("id", 20, true)]);
-        d.decode(&other).unwrap();
+        d.decode(7, &other).unwrap();
         let Some(Change::Truncate {
+            lsn: 7,
             relations,
             cascade,
             restart_identity,
-        }) = d.decode(&truncate(3, &[ORDERS, ORDERS + 1])).unwrap()
+        }) = d.decode(7, &truncate(3, &[ORDERS, ORDERS + 1])).unwrap()
         else {
             panic!("expected a truncate")
         };
@@ -734,7 +744,7 @@ mod tests {
         assert_eq!(names, ["orders", "items"]);
         assert!(cascade && restart_identity);
         assert!(matches!(
-            d.decode(&truncate(0, &[ORDERS])).unwrap(),
+            d.decode(7, &truncate(0, &[ORDERS])).unwrap(),
             Some(Change::Truncate {
                 cascade: false,
                 restart_identity: false,
@@ -742,19 +752,21 @@ mod tests {
             })
         ));
         // an unknown relation, an unknown option, no relation, outside a transaction
-        assert!(d.decode(&truncate(0, &[ORDERS + 9])).is_err());
-        assert!(d.decode(&truncate(4, &[ORDERS])).is_err());
-        assert!(d.decode(&truncate(0, &[])).is_err());
-        assert!(Decoder::default().decode(&truncate(0, &[ORDERS])).is_err());
+        assert!(d.decode(7, &truncate(0, &[ORDERS + 9])).is_err());
+        assert!(d.decode(7, &truncate(4, &[ORDERS])).is_err());
+        assert!(d.decode(7, &truncate(0, &[])).is_err());
+        assert!(Decoder::default()
+            .decode(7, &truncate(0, &[ORDERS]))
+            .is_err());
     }
 
     #[test]
     fn origin_and_logical_messages_are_dropped() {
         let mut d = decoder_in_txn(b'f');
         let before = d.clone();
-        assert_eq!(d.decode(&origin(7, "other-server")).unwrap(), None);
+        assert_eq!(d.decode(7, &origin(7, "other-server")).unwrap(), None);
         assert_eq!(
-            d.decode(&logical_message("audit", b"anything")).unwrap(),
+            d.decode(7, &logical_message("audit", b"anything")).unwrap(),
             None
         );
         assert_eq!(d, before);
@@ -767,7 +779,7 @@ mod tests {
         message.extend(1_000_000i64.to_be_bytes());
         message.extend(9u32.to_be_bytes());
         assert_eq!(
-            Decoder::default().decode(&message).unwrap(),
+            Decoder::default().decode(7, &message).unwrap(),
             Some(Change::Begin {
                 xid: 9,
                 final_lsn: FINAL_LSN,
@@ -782,7 +794,7 @@ mod tests {
         let old = [int(7), text("값")];
         let new = [Value::Null, Value::Unchanged];
         let update = row(b'U', ORDERS, &[tuple(b'O', &old), tuple(b'N', &new)]);
-        let Some(Change::Row { new: after, .. }) = d.decode(&update).unwrap() else {
+        let Some(Change::Row { new: after, .. }) = d.decode(7, &update).unwrap() else {
             panic!("expected a row")
         };
         assert_eq!(after, Some(new.to_vec()));
@@ -794,28 +806,28 @@ mod tests {
         let insert = row(b'I', ORDERS, std::slice::from_ref(&new));
 
         // row before BEGIN, COMMIT before BEGIN, nested BEGIN
-        assert!(Decoder::default().decode(&insert).is_err());
-        assert!(Decoder::default().decode(&commit(1, 2)).is_err());
-        assert!(decoder_in_txn(b'f').decode(&begin(752)).is_err());
+        assert!(Decoder::default().decode(7, &insert).is_err());
+        assert!(Decoder::default().decode(7, &commit(1, 2)).is_err());
+        assert!(decoder_in_txn(b'f').decode(7, &begin(752)).is_err());
 
         // unknown relation, column count mismatch, binary cell, trailing bytes
         let mut d = decoder_in_txn(b'f');
         assert!(d
-            .decode(&row(b'I', ORDERS + 1, std::slice::from_ref(&new)))
+            .decode(7, &row(b'I', ORDERS + 1, std::slice::from_ref(&new)))
             .is_err());
         assert!(d
-            .decode(&row(b'I', ORDERS, &[tuple(b'N', &[int(5)])]))
+            .decode(7, &row(b'I', ORDERS, &[tuple(b'N', &[int(5)])]))
             .is_err());
         let mut binary = row(b'I', ORDERS, &[]);
         binary.extend([b'N', 0, 2, b'b', 0, 0, 0, 1, 7, b'n']);
-        assert!(d.decode(&binary).is_err());
+        assert!(d.decode(7, &binary).is_err());
         let mut trailing = insert.clone();
         trailing.push(0);
-        assert!(d.decode(&trailing).is_err());
+        assert!(d.decode(7, &trailing).is_err());
 
         // messages of a transaction streamed while in progress are not asked for
         for tag in *b"SEcA" {
-            assert!(d.decode(&[tag, 0, 0, 0, 0]).is_err());
+            assert!(d.decode(7, &[tag, 0, 0, 0, 0]).is_err());
         }
     }
 
@@ -829,10 +841,10 @@ mod tests {
             b'f',
             &[("id", 20, true), ("status", 25, false), ("note", 25, false)],
         );
-        d.decode(&wider).unwrap();
+        d.decode(7, &wider).unwrap();
         let three = tuple(b'N', &[int(5), text("created"), Value::Null]);
-        assert!(d.decode(&row(b'I', ORDERS, &[three])).is_ok());
+        assert!(d.decode(7, &row(b'I', ORDERS, &[three])).is_ok());
         let two = tuple(b'N', &[int(5), text("created")]);
-        assert!(d.decode(&row(b'I', ORDERS, &[two])).is_err());
+        assert!(d.decode(7, &row(b'I', ORDERS, &[two])).is_err());
     }
 }

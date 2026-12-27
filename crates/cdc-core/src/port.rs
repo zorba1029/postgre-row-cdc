@@ -25,6 +25,9 @@ pub struct RowEvent {
     /// of a snapshot: a serial number over all events of that snapshot, from
     /// [`crate::SNAPSHOT_INDEX`], in the order they were written.
     pub index: u64,
+    /// Where the change itself is in the source's WAL. Not part of the key. Of an event of
+    /// a snapshot: the position the snapshot was made at.
+    pub lsn: Lsn,
     /// The source transaction. Every event from the stream has one; `None` is for the
     /// events of a snapshot.
     pub tx: Option<TxInfo>,

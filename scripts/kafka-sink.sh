@@ -17,6 +17,8 @@
 #   tombstones  a record without a value after each DELETE, and a chosen key for a table with
 #             identity FULL (notes/v1.0-spec.md, step 3): crash points, the workload, what is
 #             refused, and what the verifier says of a tombstone that is missing or stray
+#   format    a sink keeps the format of its events (condition 5 of notes/v1.0-spec.md); the
+#             markers of a snapshot in the Debezium format
 #   damage    a Kafka sink damaged on purpose: the verifier must report each damage
 #   snapshot  the initial snapshot into Kafka (notes/v0.7-spec.md, condition 4): a first
 #             start without a slot while the workload runs, on topics of 3 partitions; then
@@ -42,7 +44,7 @@ K=$C-broker
 SOURCE_PORT=55439
 SINK_PORT=55449
 KAFKA_PORT=55497
-ONLY=${ONLY:-"contract new setup events crash batch one multi load tombstones damage snapshot"}
+ONLY=${ONLY:-"contract new setup events crash batch one multi load tombstones format damage snapshot"}
 SNAPSHOT_WAIT=${SNAPSHOT_WAIT:-300}
 SNAP_SESSIONS=${SNAP_SESSIONS:-4}
 SNAP_TRANSACTIONS=${SNAP_TRANSACTIONS:-200}
@@ -753,8 +755,52 @@ ctombstones() {
   unset CDC_KAFKA_TOMBSTONES CDC_KAFKA_KEYS VERIFIER_KAFKA_TOMBSTONES
 }
 
+cformat() { # notes/v1.0-spec.md, condition 5, and what the Debezium format does with a snapshot
+  q "INSERT INTO accounts(code,balance) VALUES ('f-0', 0) ON CONFLICT DO NOTHING"
+  sink fnative 3
+  before=$(position)
+  q "INSERT INTO accounts(code,balance) VALUES ('f-1', 1)"
+  for what in "--once" "setup sink" "snapshot public.accounts"; do
+    # shellcheck disable=SC2086
+    if CDC_KAFKA_FORMAT=debezium "$bin/cdc" $what >"$logs/fnative" 2>&1; then fail "format: 'cdc $what' took a sink of another format"; fi
+    grep -q "holds events of the format native" "$logs/fnative" || fail "format: 'cdc $what': $(tail -1 "$logs/fnative")"
+  done
+  [ "$(position)" = "$before" ] && [ "$(count accounts)" = 0 ] || fail "format: a refused start changed the sink"
+  case $before in *format*) fail "format: the position record of a native sink names a format" ;; esac
+
+  export CDC_KAFKA_FORMAT=debezium
+  sink fdeb 3
+  CDC_KAFKA_FORMAT=native once fdeb.native
+  [ "$rc" != 0 ] && grep -q "holds events of the format debezium" "$logs/fdeb.native" || fail "format: a native pipeline took a Debezium sink"
+  CDC_KAFKA_FORMAT=avro once fdeb.avro
+  [ "$rc" != 0 ] && grep -q "is neither native nor debezium" "$logs/fdeb.avro" || fail "format: an unknown format was taken"
+  CDC_KAFKA_INT8_AS_TEXT=1 once fdeb.int8
+  [ "$rc" != 0 ] || fail "format: int8_as_text was taken with the Debezium format"
+  q "INSERT INTO accounts(code,balance) VALUES ('f-2', 2); UPDATE accounts SET code = 'f-3' WHERE code = 'f-2'; DELETE FROM accounts WHERE code = 'f-3'"
+  once fdeb.first
+  [ "$rc" = 0 ] || fail "format: the first run failed: $(tail -1 "$logs/fdeb.first")"
+  ops=$(of accounts | awk -F"$TAB" '{ if ($5 == "-") print "-"; else { sub(/.*"transaction":null,"op":"/, "", $5); print substr($5, 1, 1) } }' | sort | uniq -c | tr -s ' \n' ' ')
+  # The slot stands before the two rows of above: they are delivered too.
+  [ "$ops" = " 2 - 4 c 2 d " ] || fail "format: the records of accounts are:$ops"
+  "$bin/cdc" status >"$logs/fdeb.status" 2>&1 || :
+  grep -q "^sink type=kafka .* format=debezium " "$logs/fdeb.status" || fail "format: \`cdc status\`: $(grep '^sink ' "$logs/fdeb.status")"
+  # Twice, so that the second request reads a record of snapshots that has markers in it.
+  for n in 1 2; do
+    "$bin/cdc" snapshot public.accounts >"$logs/fdeb.ask" 2>&1 || fail "format: the request $n failed: $(tail -1 "$logs/fdeb.ask")"
+    once "fdeb.snap$n"
+    [ "$rc" = 0 ] && grep -q "snapshot done" "$logs/fdeb.snap$n" || fail "format: the snapshot $n was not taken: $(tail -1 "$logs/fdeb.snap$n")"
+  done
+  rows=$(q "SELECT count(*) FROM accounts")
+  reads=$(of accounts | grep -c '"op":"r"' || :)
+  [ "$reads" = $((2 * rows)) ] || fail "format: $reads rows were read, expected twice $rows"
+  [ "$(of accounts | grep -c SNAPSHOT || :)" = 0 ] || fail "format: a marker is in the topic of the table"
+  markers=$(records | awk -F"$TAB" -v t="$PREFIX.snapshots" '$1 == t && $4 ~ "/" { print $4 }' | sort -u | wc -l | tr -d ' ')
+  [ "$markers" = 4 ] || fail "format: $markers markers with keys of their own, expected 4"
+  unset CDC_KAFKA_FORMAT
+  pass "format: a sink keeps its format: another one is refused by the pipeline, \`cdc setup sink\` and \`cdc snapshot\`, and the sink is unchanged; two snapshots in the Debezium format: $reads rows as r, no marker in the table's topic, $markers of them in $PREFIX.snapshots"
+}
+
 cdamage() { # condition 13: the verifier reports a Kafka sink that was damaged
-  cargo build --locked -q -p verifier --example kafka_put
   fresh damage 3
   q "INSERT INTO accounts(code,balance) SELECT 'd-' || n, n FROM generate_series(1,30) n;
      INSERT INTO order_items(order_id,line,sku) SELECT n, 1, 's' FROM generate_series(1,30) n;
@@ -1019,7 +1065,6 @@ csnapshot() { # notes/v0.7-spec.md, condition 4 on Kafka, and tables asked for a
   pass "snapshot: $(grep '^events ' "$logs/snap.events2")"
 
   # A marker that one partition holds and the others do not.
-  cargo build --locked -q -p verifier --example kafka_put
   awk -F"$TAB" '$5 ~ /"op":"SNAPSHOT_END"/' "$logs/snap.accounts" | tail -1 | as_records | renumbered 0 "FFFF/0" | put snap.public.accounts 1
   label="a marker in one partition"
   copy damage.kafka
@@ -1061,12 +1106,14 @@ cnew() {
 }
 
 cargo build --locked --workspace --bins
+# Puts records into a topic; the parts that damage a sink use it.
+cargo build --locked -q -p verifier --example kafka_put
 broker_start || fail "the broker did not start"
 # The sink of the first parts is set up by each of them; this one only keeps `cdc setup`
 # from creating the tables of a PostgreSQL sink where the verifier's copy goes.
 export CDC_SINK_URL=kafka://$KAFKA_BROKERS/init
 pair_start || fail "databases did not start"
-for part in contract new setup events crash batch one multi load tombstones damage; do
+for part in contract new setup events crash batch one multi load tombstones format damage; do
   if wants "$part"; then "c$part"; fi
 done
 # `snapshot` again, with a fresh source, when the source server itself ended.

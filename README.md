@@ -213,6 +213,7 @@ Cargo 워크스페이스다. 실행 파일은 `cdc`(v0.2까지의 이름은 `con
 | `crates/cdc-engine` | Receiver Actor, Sink Actor, Supervisor, 스냅샷 단계. DB 드라이버에 의존하지 않는다 |
 | `crates/source-postgres` | 복제 스트림(`PgSource`), pgoutput 디코더, 슬롯 상태 조회, 초기 스냅샷(`PgSnapshot`: 슬롯 생성, 내보낸 스냅샷으로 테이블 읽기) |
 | `crates/sink-postgres` | 결과 저장(`PgSink`): 이벤트, 스키마 버전, 체크포인트, 스냅샷의 진행 상태 |
+| `crates/cdc-debezium` | 이벤트를 Debezium 호환 레코드로 바꾼다(`sink.kafka.format = "debezium"`). `DebeziumEncoder` |
 | `crates/cdc-json` | 이벤트와 스키마 버전을 JSON으로 바꾼다(형식 2). 레코드를 저장하는 Sink에 주는 `JsonEncoder` |
 | `crates/sink-kafka` | Kafka Sink(`KafkaSink`): 커밋 하나가 Kafka 트랜잭션 하나, 테이블마다 토픽, 위치 토픽과 스키마 토픽과 스냅샷 토픽 |
 | `crates/cdc-telemetry` | 로그 초기화(텍스트, JSON), 지표의 집계와 Prometheus 텍스트 |

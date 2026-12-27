@@ -390,6 +390,7 @@ impl Encoder for JsonEncoder {
             (true, Op::Delete, Some(key)) => Some(Encoded {
                 key: Some(key.clone()),
                 value: None,
+                ..Encoded::default()
             }),
             _ => None,
         };
@@ -397,6 +398,7 @@ impl Encoder for JsonEncoder {
         records.push(Encoded {
             key,
             value: Some(value.to_string().into_bytes()),
+            ..Encoded::default()
         });
         records.extend(tombstone);
         Ok(records)
@@ -407,6 +409,7 @@ impl Encoder for JsonEncoder {
         Ok(Encoded {
             key: Some(key.to_string().into_bytes()),
             value: Some(schema_json(version).to_string().into_bytes()),
+            ..Encoded::default()
         })
     }
 
@@ -728,6 +731,7 @@ mod tests {
         RowEvent {
             position: (1 << 32) | 0x00AC_B110,
             index: 3,
+            lsn: 0,
             tx: Some(TxInfo {
                 xid: 2105,
                 commit_time: 1766207674975000,

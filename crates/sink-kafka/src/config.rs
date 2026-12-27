@@ -30,6 +30,8 @@ pub struct Config {
     /// the sink remembers it, because a table that is keyed differently from one day to the
     /// next has a row's changes in two partitions.
     pub keys: Keys,
+    /// The form of the events, for the position record: what the encoder makes.
+    pub format: String,
     /// One call of the client while the sink is opened. The pipeline gives the whole
     /// opening its own limit (10 s unless changed), and the client waits for as long as it
     /// is told when the broker cannot be reached: this must be shorter.
@@ -70,6 +72,7 @@ impl Config {
             queue_kbytes: 32 * 1024,
             client: vec![],
             keys: Keys::default(),
+            format: crate::position::NATIVE.to_owned(),
             open_step: Duration::from_secs(6),
             commit_limit: Duration::from_secs(20),
             abort_limit: Duration::from_secs(10),

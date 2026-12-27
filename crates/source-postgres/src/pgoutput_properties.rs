@@ -378,6 +378,7 @@ fn observed(model: &Model, answer: anyhow::Result<Option<Change>>) -> Expected {
             end_lsn,
         })) => Expected::Commit(commit_lsn, end_lsn),
         Ok(Some(Change::Row {
+            lsn: 7,
             relation,
             op,
             old,
@@ -405,6 +406,7 @@ fn observed(model: &Model, answer: anyhow::Result<Option<Change>>) -> Expected {
             Expected::Row(relation.oid, op, old, new)
         }
         Ok(Some(Change::Truncate {
+            lsn: 7,
             relations,
             cascade,
             restart_identity,
@@ -421,7 +423,7 @@ fn observed(model: &Model, answer: anyhow::Result<Option<Change>>) -> Expected {
 fn after(messages: &[Message]) -> (Decoder, Model) {
     let (mut decoder, mut model) = (Decoder::default(), Model::default());
     for message in messages {
-        let _ = decoder.decode(&message.encode());
+        let _ = decoder.decode(7, &message.encode());
         model.apply(message);
     }
     (decoder, model)
@@ -440,7 +442,7 @@ proptest! {
         let (mut decoder, _) = after(&history);
         let mut input = vec![tag];
         input.extend(rest);
-        let _ = decoder.decode(&input);
+        let _ = decoder.decode(7, &input);
     }
 
     /// Any stream of well-formed messages: the decoder answers each one as the protocol
@@ -450,7 +452,7 @@ proptest! {
         let (mut decoder, mut model) = (Decoder::default(), Model::default());
         for message in &messages {
             let expected = model.apply(message);
-            let answer = observed(&model, decoder.decode(&message.encode()));
+            let answer = observed(&model, decoder.decode(7, &message.encode()));
             prop_assert_eq!(answer, expected, "at {:?}", message);
             prop_assert_eq!(decoder.in_transaction(), model.in_txn);
         }
@@ -467,10 +469,10 @@ proptest! {
         let (decoder, _) = after(&history);
         let bytes = message.encode();
         let short = &bytes[..cut.index(bytes.len())];
-        prop_assert!(decoder.clone().decode(short).is_err(), "accepted {} of {} bytes", short.len(), bytes.len());
+        prop_assert!(decoder.clone().decode(7, short).is_err(), "accepted {} of {} bytes", short.len(), bytes.len());
         let mut long = bytes.clone();
         long.extend(extra);
-        prop_assert!(decoder.clone().decode(&long).is_err(), "accepted trailing bytes");
+        prop_assert!(decoder.clone().decode(7, &long).is_err(), "accepted trailing bytes");
     }
 
     /// A well-formed message with some bytes changed: no panic, and a refused message
@@ -490,7 +492,7 @@ proptest! {
         }
         bytes.extend(extra);
         let before = decoder.clone();
-        if decoder.decode(&bytes).is_err() {
+        if decoder.decode(7, &bytes).is_err() {
             prop_assert_eq!(decoder, before);
         }
     }

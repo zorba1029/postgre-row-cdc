@@ -22,7 +22,7 @@ use crate::{
     reader::{schema_records, snapshots, stored},
 };
 use cdc_core::{
-    lsn, slot, superseded, Advance, Claim, Encoder, Error, Lsn, Op, Point, Probe, Relation,
+    lsn, slot, superseded, Advance, Claim, Encoder, Error, Lsn, Op, Place, Point, Probe, Relation,
     RowEvent, Sink, SourceId, TableProgress, Versions,
 };
 use rdkafka::{
@@ -525,6 +525,7 @@ impl KafkaSink {
             return Err(Error::fatal("the sink is not initialised; run `cdc setup`"));
         };
         claim.check(&found.owner)?;
+        found.check_format(&config.format)?;
         if found.lsn != start {
             return Err(Error::transient(format!(
                 "the sink's position moved from {} to {} before this sink was opened",
@@ -848,16 +849,18 @@ impl KafkaSink {
         for (part, record) in records.iter().enumerate() {
             let (key, value) = (record.key.as_deref(), record.value.as_deref());
             let part = part.to_string();
-            let headers = [
-                ("lsn", position.as_str()),
-                ("index", index.as_str()),
-                // Which record of the event it is, when it is not the first.
-                ("part", part.as_str()),
-            ];
-            let headers = match part.as_str() {
-                "0" => &headers[..2],
-                _ => &headers[..],
-            };
+            let mut headers = vec![("lsn", position.as_str()), ("index", index.as_str())];
+            // Which record of the event it is, when it is not the first.
+            if part != "0" {
+                headers.push(("part", &part));
+            }
+            headers.extend(record.headers.iter().map(|(name, v)| (*name, v.as_str())));
+            let headers = &headers[..];
+            if record.place == Place::Snapshots {
+                let topic = self.config.snapshots_topic();
+                self.send(&topic, 0, key, value, headers).await?;
+                continue;
+            }
             // Every partition gets one: whichever a consumer reads, the table was emptied
             // between the changes before and the changes after, or what it holds of the
             // table is to be dropped (`SNAPSHOT_BEGIN`) and is complete (`SNAPSHOT_END`).
@@ -1069,7 +1072,7 @@ pub async fn initialise(
         return Ok(false);
     }
     let what = "writing the first position record";
-    let record = Position::first(source, timeline, position);
+    let record = Position::first(source, timeline, position, &config.format);
     writer.begin().map_err(|e| failed(what, e))?;
     writer
         .send(

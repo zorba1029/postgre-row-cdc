@@ -1,7 +1,7 @@
 //! The position record: the one value of `<prefix>.checkpoint` that says where the sink
 //! is, which source it belongs to and who holds it (notes/v0.6-spec.md 3.5).
 use anyhow::{Context, Result};
-use cdc_core::{lsn, parse_lsn, Keys, Lsn, SinkState, SourceId, TableProgress};
+use cdc_core::{lsn, parse_lsn, Error, Keys, Lsn, SinkState, SourceId, TableProgress};
 use serde_json::{json, Value};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,11 +18,17 @@ pub struct Position {
     /// The keys that were chosen for tables, as of the last opening. Left out of the record
     /// when there are none, as in every record before v1.0.
     pub keys: Keys,
+    /// The form of the events. Left out of the record when it is [`NATIVE`], as in every
+    /// record before v1.0.
+    pub format: String,
 }
+
+/// The form of the events that a position record without one speaks of.
+pub const NATIVE: &str = "native";
 
 impl Position {
     /// The record of a sink that was set up and never opened.
-    pub fn first(source: &SourceId, timeline: u32, lsn: Lsn) -> Self {
+    pub fn first(source: &SourceId, timeline: u32, lsn: Lsn, format: &str) -> Self {
         Self {
             lsn,
             source: source.to_string(),
@@ -30,6 +36,7 @@ impl Position {
             owner: String::new(),
             generation: 0,
             keys: Keys::default(),
+            format: format.to_owned(),
         }
     }
 
@@ -50,7 +57,23 @@ impl Position {
                 })
                 .collect();
         }
+        if self.format != NATIVE {
+            record["format"] = self.format.clone().into();
+        }
         record.to_string().into_bytes()
+    }
+
+    /// A sink holds events of one form: a consumer of its topics reads one, and the
+    /// changes of a row are not to begin in one and go on in another.
+    pub fn check_format(&self, format: &str) -> Result<(), Error> {
+        if self.format == format {
+            return Ok(());
+        }
+        Err(Error::fatal(format!(
+            "this sink holds events of the format {}, and the pipeline is to write {format}: a \
+             sink keeps its format; use another prefix (`cdc setup sink`)",
+            self.format
+        )))
     }
 
     pub fn from_bytes(value: &[u8]) -> Result<Self> {
@@ -73,6 +96,10 @@ impl Position {
             owner: text("owner")?.to_owned(),
             generation: record["generation"].as_u64().context("generation")?,
             keys,
+            format: match &record["format"] {
+                Value::Null => NATIVE.to_owned(),
+                _ => text("format")?.to_owned(),
+            },
         })
     }
 
@@ -100,7 +127,7 @@ mod tests {
     #[test]
     fn a_position_record_reads_back() {
         let source = SourceId::new("7720768170288029729", "row/lab");
-        let mut record = Position::first(&source, 3, 0x1_ACB110);
+        let mut record = Position::first(&source, 3, 0x1_ACB110, NATIVE);
         assert_eq!(
             String::from_utf8(record.to_bytes()).unwrap(),
             r#"{"generation":0,"lsn":"0/1ACB110","owner":"","source":"7720768170288029729/row/lab","timeline":3}"#
@@ -112,7 +139,11 @@ mod tests {
         keyed
             .keys
             .insert("public", "a.b", vec!["id".into(), "n".into()]);
+        keyed.format = "debezium".into();
         assert_eq!(Position::from_bytes(&keyed.to_bytes()).unwrap(), keyed);
+        assert!(keyed.check_format("debezium").is_ok());
+        assert!(!keyed.check_format(NATIVE).unwrap_err().is_transient());
+        assert!(record.check_format(NATIVE).is_ok());
         assert_eq!(
             record.state(vec![]).unwrap(),
             SinkState::Initialised {

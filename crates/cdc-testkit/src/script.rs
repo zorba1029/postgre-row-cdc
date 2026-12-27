@@ -24,6 +24,12 @@ impl Transaction {
         }
     }
 
+    /// Where step `index` is in the WAL: before the commit record, in the order of the steps.
+    pub fn step_lsn(&self, index: usize) -> Lsn {
+        self.commit_lsn
+            .saturating_sub((self.steps.len() - index) as Lsn)
+    }
+
     /// The events a correct pipeline stores of this transaction.
     pub fn events(&self) -> usize {
         self.steps.iter().map(Step::events).sum()
@@ -296,8 +302,10 @@ impl Script {
 
     /// The change that carries step `index` of `transaction`.
     pub fn change(transaction: &Transaction, index: usize) -> Change {
+        let lsn = transaction.step_lsn(index);
         match transaction.steps[index].clone() {
             Step::Row(row) => Change::Row {
+                lsn,
                 relation: row.relation,
                 op: row.op,
                 old: row.old,
@@ -308,6 +316,7 @@ impl Script {
                 cascade,
                 restart_identity,
             } => Change::Truncate {
+                lsn,
                 relations,
                 cascade,
                 restart_identity,
@@ -320,10 +329,11 @@ impl Script {
         let mut events = vec![];
         for t in &self.transactions {
             let mut index = 0;
-            let mut event = |relation: &Arc<Relation>, op, old: &Old, new: &Option<Tuple>| {
+            let mut event = |lsn, relation: &Arc<Relation>, op, old: &Old, new: &Option<Tuple>| {
                 events.push(RowEvent {
                     position: t.commit_lsn,
                     index,
+                    lsn,
                     tx: Some(t.tx()),
                     relation: relation.clone(),
                     op,
@@ -332,9 +342,10 @@ impl Script {
                 });
                 index += 1;
             };
-            for step in &t.steps {
+            for (n, step) in t.steps.iter().enumerate() {
+                let lsn = t.step_lsn(n);
                 match step {
-                    Step::Row(row) => event(&row.relation, row.op.into(), &row.old, &row.new),
+                    Step::Row(row) => event(lsn, &row.relation, row.op.into(), &row.old, &row.new),
                     Step::Truncate {
                         relations,
                         cascade,
@@ -345,7 +356,7 @@ impl Script {
                             restart_identity: *restart_identity,
                         };
                         for relation in relations {
-                            event(relation, op, &Old::None, &None);
+                            event(lsn, relation, op, &Old::None, &None);
                         }
                     }
                 }

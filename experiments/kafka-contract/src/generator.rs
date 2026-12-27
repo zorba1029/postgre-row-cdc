@@ -164,6 +164,7 @@ impl Source for GenSource {
                     Next::Row(row + 1)
                 };
                 Change::Row {
+                    lsn: Shape::commit_lsn(n),
                     relation: self.relation.clone(),
                     op: RowOp::Insert,
                     old: Old::None,

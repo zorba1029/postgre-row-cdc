@@ -90,6 +90,7 @@ impl<K: Sink> Writer<K> {
         let event = RowEvent {
             position: snapshot_position(at),
             index: *index,
+            lsn: at,
             tx: None,
             relation: relation.clone(),
             op,

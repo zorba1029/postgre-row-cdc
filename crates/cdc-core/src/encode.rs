@@ -3,7 +3,7 @@
 use crate::{Error, NewVersion, Relation, RowEvent};
 
 /// One record as a store of keyed records takes it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Encoded {
     /// Of an event: the identity of the row before the change, the same bytes for the same
     /// identity; `None` when neither the table's identity nor [`Keys`] names columns, and
@@ -12,6 +12,20 @@ pub struct Encoded {
     pub key: Option<Vec<u8>>,
     /// `None`: a tombstone. A store that keeps the newest record of a key forgets the key.
     pub value: Option<Vec<u8>>,
+    /// Headers of the encoder's own. The sink adds those that name the event.
+    pub headers: Vec<(&'static str, String)>,
+    pub place: Place,
+}
+
+/// Where a record of an event belongs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Place {
+    /// With the events of its table.
+    #[default]
+    Table,
+    /// With the record of snapshots, under a key of its own: a marker that the consumers of
+    /// the table's events would not understand.
+    Snapshots,
 }
 
 /// The columns that key the events of a table whose replica identity names none (FULL and
@@ -64,4 +78,19 @@ pub trait Encoder: Send + Sync + 'static {
     /// What [`Encoder::schema`] wrote, read back: the definition and its number. A sink
     /// reads the versions it stored when it opens, to go on numbering.
     fn schema_from(&self, value: &[u8]) -> Result<(Relation, i32), Error>;
+}
+
+/// One encoder for every sink a connector opens.
+impl<T: Encoder + ?Sized> Encoder for std::sync::Arc<T> {
+    fn encode(&self, event: &RowEvent, schema_version: i32) -> Result<Vec<Encoded>, Error> {
+        (**self).encode(event, schema_version)
+    }
+
+    fn schema(&self, version: &NewVersion) -> Result<Encoded, Error> {
+        (**self).schema(version)
+    }
+
+    fn schema_from(&self, value: &[u8]) -> Result<(Relation, i32), Error> {
+        (**self).schema_from(value)
+    }
 }

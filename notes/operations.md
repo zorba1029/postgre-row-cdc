@@ -80,7 +80,8 @@ listen = "127.0.0.1:9187"
 | `snapshot.mode`, `snapshot.chunk_blocks`, `snapshot.workers`, `snapshot.start_secs` | `CDC_SNAPSHOT`, `CDC_SNAPSHOT_CHUNK_BLOCKS`, `CDC_SNAPSHOT_WORKERS`, `CDC_SNAPSHOT_START_SECS` | `initial`, 512, 4, 300 | 스냅샷 |
 | `sink.postgres.insert_rows` | `CDC_SINK_INSERT_ROWS` | 2000 | PostgreSQL Sink가 한 번에 보내는 행 수. 이보다 큰 트랜잭션은 이만큼마다 왕복 한 번이 든다. Sink까지의 왕복이 길면(수십 ms) 5000 이상으로 올린다: 20 ms에서 50만 행 트랜잭션이 2,000일 때 초당 약 3.8만 행, 5,000일 때 약 5.7만 행이었다. 메모리에 그만큼의 행을 둔다(행이 수십 kB이면 낮춘다) |
 | `sink.kafka.*` | `CDC_KAFKA_PARTITIONS` 등 | `cdc config` 참조 | Kafka Sink |
-| `sink.kafka.tombstones` | `CDC_KAFKA_TOMBSTONES` | 0 | 1이면 키가 있는 DELETE 뒤에 같은 키의 삭제 표식(값이 null인 레코드)을 쓴다 |
+| `sink.kafka.format` | `CDC_KAFKA_FORMAT` | `native` | 레코드의 형식. `debezium`이면 Debezium 호환(10장). Sink를 처음 초기화할 때 정하며 바꿀 수 없다 |
+| `sink.kafka.tombstones` | `CDC_KAFKA_TOMBSTONES` | `native`에서 0, `debezium`에서 1 | 1이면 키가 있는 DELETE 뒤에 같은 키의 삭제 표식(값이 null인 레코드)을 쓴다 |
 | `sink.kafka.keys` | `CDC_KAFKA_KEYS=스키마.테이블=컬럼+컬럼,…` | 없음 | 식별자가 `FULL`, `NOTHING`인 테이블의 레코드 키. 파일에서는 `"public.orders" = ["id"]` |
 | `sink.kafka.client` | `CDC_KAFKA_CLIENT=이름=값,…` | 없음 | Kafka 클라이언트 설정 |
 | `admin.listen` | `CDC_ADMIN_LISTEN` | 없음(듣지 않음) | `/metrics`, `/status`, `/health`의 주소 |
@@ -207,3 +208,44 @@ verifier state --online --kafka
 - Kafka Sink에서 원본 트랜잭션 하나는 Kafka 트랜잭션 제한 시간(`sink.kafka.txn_timeout_ms`, 기본이자 브로커의 최대인 15분) 안에 다 써져야 한다. 측정한 처리량으로는 약 2,400만 행(넓은 행, 브로커까지 왕복 20 ms)에서 3억 행(좁은 행, 왕복 없음)이다. 넘는 트랜잭션은 통과하지 못하고 파이프라인이 같은 곳에서 되풀이한다.
 - 큰 트랜잭션은 커밋된 뒤에야 전달된다. 그동안 원본 서버가 `logical_decoding_work_mem`(기본 64 MB)을 넘는 변경을 디스크에 둔다(500만 행에 801 MB, 테이블 크기의 약 2.8배).
 - 알려진 결함 둘은 그대로다(`CLAUDE.md`): 강제 종료된 Kafka 브로커가 표식 없이 트랜잭션을 완료한 경우(브로커 한 대, 복제 없음에서 한 번 보았다. 이벤트가 두 번 들어간다. `verifier kafka`의 `duplicated`, `position_back`으로 드러난다. 세 대에서는 부하 중의 강제 종료 44회에 나타나지 않았으나, 일어나지 않는다고 말할 횟수는 아니다), 부하와 DDL 중에 만든 슬롯의 WAL을 원본 서버가 디코딩하지 못하는 경우.
+
+## 10. Debezium 호환 형식
+
+`sink.kafka.format = "debezium"`이면 테이블의 토픽에 Debezium 3.8.0.Final의 PostgreSQL 커넥터와 같은 모양의 JSON을 쓴다. 기준으로 삼은 Debezium의 설정은 하나다(`notes/v1.0-spec.md` 3.1: 스키마 없음, 소수와 `interval`은 문자열, `bytea`는 base64, 삭제 표식 있음). 다른 설정의 Debezium과는 값의 표현이 다르다.
+
+- **형식은 바뀌지 않는다.** `cdc setup sink`를 할 때의 형식이 위치 레코드에 남고, 다른 형식으로는 파이프라인, `cdc setup sink`, `cdc snapshot`이 모두 거부된다(`holds events of the format …`). 바꾸려면 새 접두사로 시작한다. `cdc status`의 `sink` 줄에 `format=`이 있다.
+- `sink.kafka.int8_as_text`는 이 형식과 함께 쓸 수 없다.
+- 식별자가 `FULL`, `NOTHING`인 테이블의 키를 Debezium은 기본 키로 정한다. 이 엔진에서는 `sink.kafka.keys`로 지정한다. 지정하지 않으면 키와 삭제 표식이 없다.
+- 키가 바뀐 `UPDATE`는 이전 키의 `d`, 삭제 표식, 새 키의 `c`로 나뉜다. 셋은 한 Kafka 트랜잭션에 있다.
+- 식별자가 `FULL`이 아니면 `before`의 키가 아닌 컬럼은 null이다. 원래 null인 것과 구분되지 않는다(Debezium과 같다).
+- 스냅샷의 시작과 끝은 테이블의 토픽이 아니라 `<접두사>.snapshots`에 `<OID>/<LSN>/<순번>`을 키로 하여 쓴다.
+- 헤더 `lsn`, `index`(중복의 식별), `part`(한 이벤트의 둘째 레코드부터), `oid`, `schema_version`은 이 엔진이 더한 것이다.
+
+**값의 표현**
+
+| 타입 | JSON |
+|---|---|
+| 정수, 실수, 불리언, `oid` | 수, 불리언. `NaN`과 무한대는 문자열 |
+| `numeric`, `money` | 문자열. `NaN`은 `"NAN"`, 무한대는 `"POSITIVE_INFINITY"`, `"NEGATIVE_INFINITY"` |
+| `date` | 1970-01-01부터의 일수 |
+| `timestamp`, `time` | 정밀도 0–3이면 밀리초, 그 밖에는 마이크로초 |
+| `timestamptz`, `timetz` | UTC의 문자열(`2026-12-27T01:11:12.123456Z`, `01:11:12.5Z`) |
+| `interval` | `P1Y2M3DT4H5M6.7S` |
+| `bytea` | base64 |
+| `bit(1)` | 불리언 |
+| `bit(n)`, `varbit` | 리틀 엔디언 바이트의 base64. 끝의 0 바이트는 없다 |
+| `point` | `{"x":…,"y":…,"wkb":…,"srid":null}` |
+| 1차원 배열 | JSON 배열. 원소는 위의 규칙 |
+| 그 밖의 타입 | 서버의 텍스트 |
+| 서버가 보내지 않은 TOAST 값 | `"__debezium_unavailable_value"`. `bytea`는 그 문자열의 base64, 배열은 그것을 원소로 하는 배열(정수 배열은 문자의 코드, `uuid` 배열은 `b68a35a7-17ad-35b3-af2a-ae46edb4545a`). `FULL`인 테이블에서는 이전 행의 값을 쓴다 |
+
+**Debezium과 다른 점.** `experiments/debezium-compare/records.sh`가 한 원본을 둘이 함께 읽게 하고 레코드를 하나씩 비교한다. 아래에 없는 차이는 실패다.
+
+- `source.version`, `source.name`, 레코드를 만든 시각 `ts_ms`, `ts_us`, `ts_ns`.
+- `source.sequence`의 첫 값. 스냅샷 레코드의 `source.ts_*`, `source.lsn`, `source.txId`, `source.sequence`, `source.snapshot`(언제나 `"true"`).
+- Debezium의 헤더 `__debezium.context.*`가 없고, 위의 헤더가 더 있다.
+- `TRUNCATE`는 파티션마다 하나다.
+- 식별자가 `FULL`이고 키가 없는 테이블의 `DELETE` 뒤에 Debezium은 키와 값이 모두 없는 레코드를 쓴다. 이 엔진은 쓰지 않는다.
+- Debezium이 컬럼을 빼는 타입은 서버의 텍스트나 배열로 싣는다: 복합 타입, `pg_lsn`, 다중 범위, `interval`·도메인·`point`·`varbit`·`money`·`xml`의 배열.
+- Debezium이 null로 쓰는 값을 싣는다: 다차원 배열(서버의 텍스트), `name`, `bit`의 배열, `NaN`이나 무한대가 든 `numeric` 배열, 오지 않은 TOAST 값 중 `varbit`와 `numeric`·`timestamp`의 배열(위의 문자열).
+- `box`는 서버의 텍스트다(Debezium은 도형 객체). 다른 도형 타입은 비교하지 않았다.

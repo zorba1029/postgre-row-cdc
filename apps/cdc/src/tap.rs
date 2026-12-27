@@ -53,8 +53,9 @@ pub fn run(db: &mut Client, once: bool) -> Result<()> {
                     }
                     ReplicationEvent::XLogData {
                         wal_start, data, ..
-                    } => match decoder.decode(&data)? {
+                    } => match decoder.decode(wal_start.as_u64(), &data)? {
                         Some(Change::Row {
+                            lsn: _,
                             relation,
                             op,
                             old,
@@ -72,6 +73,7 @@ pub fn run(db: &mut Client, once: bool) -> Result<()> {
                             );
                         }
                         Some(Change::Truncate {
+                            lsn: _,
                             relations,
                             cascade,
                             restart_identity,

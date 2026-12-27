@@ -78,6 +78,7 @@ fn event(relation: &Arc<Relation>, position: u64, index: u64, op: Op, id: i64) -
     RowEvent {
         position,
         index,
+        lsn: position,
         tx: Some(TxInfo {
             xid: 700 + (position >> 8) as u32,
             commit_time: 1_766_207_674_975_000,

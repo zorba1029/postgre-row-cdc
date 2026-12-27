@@ -104,3 +104,92 @@ PASS  snapshot: events from=0/2E82D90 upto=0/2E858A0 reference_transactions=4 re
 PASS  snapshot: a SNAPSHOT_END that is in one partition only is reported: snapshot_copies=1, and by `verifier snapshot` on the copy: snapshot tables=20 done=20 reads=99261 unpaired=1 mismatch=0 stray=1 repeated=0 early=0 gaps=0
 ALL PASS: new setup events crash batch one multi load damage snapshot
 ```
+
+## Step 4 (2026-12-27)
+
+`make check` 종료 코드 0. `make sim SEEDS=20000 START=20001`:
+
+```text
+simulation: seeds 20001..40001 run, 0 failed
+```
+
+`sh experiments/debezium-compare/records.sh`. 인코더를 고치기 전의 실행은 `RESULT records tables=9 compared=59 different=99`, `FAIL  the records differ`였다. 고친 뒤:
+
+```text
+RESULT records tables=9 compared=59 different=0
+PASS  the records are those of Debezium but for the differences that are listed
+```
+
+`make kafka-sink ONLY="format"`(`contract`는 같은 트리에서 앞서 PASS):
+
+```text
+PASS  format: a sink keeps its format: another one is refused by the pipeline, `cdc setup sink` and `cdc snapshot`, and the sink is unchanged; two snapshots in the Debezium format: 4 rows as r, no marker in the table's topic, 4 of them in fdeb.snapshots
+ALL PASS: format
+```
+
+`make kafka-sink ONLY="tombstones"`, 미리 빌드된 `kafka_put`을 지운 뒤:
+
+```text
+PASS  tombstones: kafka topics=5 partitions=9 records=45 events=45 tombstones=4 schemas=2 position=0/199B4C0 uncommitted=5 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 tombstone_missing=0 tombstone_stray=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  tombstones: another key for a table the sink has events of, and none, are refused; the position record is unchanged
+PASS  tombstones: a DELETE without a tombstone and a tombstone without its DELETE are reported
+PASS  tombstones: a chosen column the table does not have ends the pipeline at the table's first change, and nothing is stored
+PASS  load (3 partition(s)): load seed=1 run=1 sessions=6 transactions=1800 committed=1557 rolled_back=243 failed=17 unknown=0 reconnects=0 ddl=55 seconds=9.9
+PASS  load (3 partition(s)): kafka topics=19 partitions=51 records=186918 events=186824 tombstones=362 schemas=71 position=0/44F93A0 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 tombstone_missing=0 tombstone_stray=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  load (3 partition(s)): state tables=16 source_rows=184300 events=186824 rebuilt_rows=184300 missing=0 extra=0 different=0
+PASS  load (3 partition(s)): events from=0/19999D0 upto=0/44F93A0 reference_transactions=1431 reference_events=186824 sink_transactions=1431 sink_events=186824 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  load (3 partition(s)): journal transactions=1674 committed=1431 rolled_back=243 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  load (3 partition(s)): 14 not delivered, 69 changed keys, 47 TRUNCATE, 16 tables; schemas tables=16 versions=71 events=186824 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+ALL PASS: tombstones
+```
+
+### CI
+
+실행 52097459317(커밋 `ff55d53`, Step 3): `check`, `sim`, `verify`, `faults`, `snapshot`, `ops` 성공, **`kafka-sink` 실패**. 이 기록을 쓸 때 `kafka-faults`, `kafka-cluster`는 실행 중이었다.
+
+```text
+PASS  tombstones: another key for a table the sink has events of, and none, are refused; the position record is unchanged
+make: *** [Makefile:95: kafka-sink] Error 127
+```
+
+원인은 스크립트다. `tombstones`가 쓰는 `kafka_put`을 뒤의 부분만 빌드했다. 그 부분 뒤의 `damage`, `snapshot`은 이 실행에서 돌지 않았다.
+
+## Step 4 (2026-12-27, 맥미니)
+
+`sh experiments/debezium-compare/records.sh`
+
+```text
+RESULT records tables=9 compared=59 different=0
+PASS  the records are those of Debezium but for the differences that are listed
+```
+
+`make kafka-sink ONLY="contract format"`의 첫 실행은 부분 `format`에서 실패했다. 기대한 레코드 수가 틀렸다(슬롯이 먼저 있어 앞의 두 행도 전달된다). `contract`는 통과했다. 기대값을 고친 뒤 `ONLY="format"`:
+
+```text
+FAIL  format: the records of accounts are: 2 - 4 c 2 d
+PASS  format: a sink keeps its format: another one is refused by the pipeline, `cdc setup sink` and `cdc snapshot`, and the sink is unchanged; two snapshots in the Debezium format: 4 rows as r, no marker in the table's topic, 4 of them in fdeb.snapshots
+ALL PASS: format
+```
+
+`make check`: 종료 코드 0. `make sim SEEDS=20000 START=20001`:
+
+```text
+simulation: seeds 20001..40001 run, 0 failed
+```
+
+**Step 3의 커밋 `ff55d53`의 CI(실행 52097459317)에서 `kafka-sink`가 실패했다.** 부분 `tombstones`가 쓰는 프로그램 `kafka_put`을 그 뒤의 부분이 빌드한다. 새 장비에는 없으므로 종료 코드 127로 끝났다. 이 장비에는 앞의 실행이 남긴 것이 있어 드러나지 않았다. 스크립트의 시작에서 빌드하게 고치고, 파일을 지운 뒤 다시 돌렸다. `make kafka-sink ONLY="tombstones"`:
+
+```text
+make: *** [Makefile:95: kafka-sink] Error 127
+PASS  tombstones: kafka topics=5 partitions=9 records=45 events=45 tombstones=4 schemas=2 position=0/199B4C0 uncommitted=5 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 tombstone_missing=0 tombstone_stray=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  tombstones: another key for a table the sink has events of, and none, are refused; the position record is unchanged
+PASS  tombstones: a DELETE without a tombstone and a tombstone without its DELETE are reported
+PASS  tombstones: a chosen column the table does not have ends the pipeline at the table's first change, and nothing is stored
+PASS  load (3 partition(s)): load seed=1 run=1 sessions=6 transactions=1800 committed=1557 rolled_back=243 failed=17 unknown=0 reconnects=0 ddl=55 seconds=9.9
+PASS  load (3 partition(s)): kafka topics=19 partitions=51 records=186918 events=186824 tombstones=362 schemas=71 position=0/44F93A0 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 tombstone_missing=0 tombstone_stray=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
+PASS  load (3 partition(s)): state tables=16 source_rows=184300 events=186824 rebuilt_rows=184300 missing=0 extra=0 different=0
+PASS  load (3 partition(s)): events from=0/19999D0 upto=0/44F93A0 reference_transactions=1431 reference_events=186824 sink_transactions=1431 sink_events=186824 missing=0 extra=0 different=0 misordered=0 before_snapshot=0
+PASS  load (3 partition(s)): journal transactions=1674 committed=1431 rolled_back=243 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0 split=0
+PASS  load (3 partition(s)): 14 not delivered, 69 changed keys, 47 TRUNCATE, 16 tables; schemas tables=16 versions=71 events=186824 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
+ALL PASS: tombstones
+```

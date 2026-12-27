@@ -48,6 +48,8 @@ struct Home {
     position: u64,
     owner: String,
     generation: u64,
+    /// The form of the events, of a Kafka sink.
+    format: Option<String>,
 }
 
 fn postgres_sink(url: &str) -> Result<SinkSide> {
@@ -82,6 +84,7 @@ fn postgres_sink(url: &str) -> Result<SinkSide> {
         position: parse_lsn(home.get(2)).context("the sink's position")?,
         owner: home.get(3),
         generation: home.get::<_, i64>(4) as u64,
+        format: None,
     });
     for row in db.query(
         "SELECT relation_oid, state, snapshot_lsn::text, schema_name || '.' || table_name
@@ -148,6 +151,7 @@ fn kafka_sink(url: &str) -> Result<SinkSide> {
         position: position.lsn,
         owner: position.owner,
         generation: position.generation,
+        format: Some(position.format),
     });
     for record in recorded? {
         let table = record.table;
@@ -316,6 +320,9 @@ fn gather(source_url: &str, sink_url: &str, max_lag: Option<u64>) -> Result<Repo
                 ("source", home.source.clone()),
                 ("timeline", home.timeline.to_string()),
                 ("position", lsn(home.position).to_string()),
+            ]);
+            fields.extend(home.format.clone().map(|format| ("format", format)));
+            fields.extend([
                 (
                     "owner",
                     match home.owner.as_str() {

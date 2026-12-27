@@ -3,9 +3,10 @@
 use crate::connector::{asked, may_ask, publication, report_kept, say_publication};
 use anyhow::{anyhow, ensure, Context, Result};
 use cdc_core::{
-    Advance, Claim, Connector, Error, Keys, Lsn, Opened, Probe, Sink, SinkState, SourceId,
+    Advance, Claim, Connector, Encoder, Error, Keys, Lsn, Opened, Probe, Sink, SinkState, SourceId,
     StartState, TableId,
 };
+use cdc_debezium::DebeziumEncoder;
 use cdc_json::{JsonEncoder, Options};
 use sink_kafka::{Config, KafkaSink};
 use source_postgres::{PgSnapshot, PgSource};
@@ -60,6 +61,13 @@ pub fn config(url: &str) -> Result<Config> {
         config.client.push((name.to_owned(), value.to_owned()));
     }
     config.keys = keys(&var::<String>("CDC_KAFKA_KEYS")?.unwrap_or_default())?;
+    if let Some(format) = var::<String>("CDC_KAFKA_FORMAT")? {
+        ensure!(
+            [sink_kafka::NATIVE, DEBEZIUM].contains(&format.as_str()),
+            "CDC_KAFKA_FORMAT={format} is neither native nor debezium"
+        );
+        config.format = format;
+    }
     Ok(config)
 }
 
@@ -83,22 +91,43 @@ fn keys(text: &str) -> Result<Keys> {
     Ok(keys)
 }
 
-/// Events as a consumer of the topics gets them: with `source`.
-fn encoder(config: &Config) -> Result<JsonEncoder> {
-    Ok(JsonEncoder {
+/// The form the events of a sink have, by its name in the position record.
+const DEBEZIUM: &str = "debezium";
+
+/// Makes the records of the events, as `CDC_KAFKA_FORMAT` says.
+fn encoder(config: &Config, source_url: &str) -> Result<Arc<dyn Encoder>> {
+    let int8_as_text = var::<u8>("CDC_KAFKA_INT8_AS_TEXT")? == Some(1);
+    let tombstones = var::<u8>("CDC_KAFKA_TOMBSTONES")?.map(|on| on == 1);
+    // Events as a consumer of the topics gets them: with `source`.
+    let native = JsonEncoder {
         options: Options {
             source: true,
-            int8_as_text: var::<u8>("CDC_KAFKA_INT8_AS_TEXT")? == Some(1),
+            int8_as_text,
         },
-        tombstones: var::<u8>("CDC_KAFKA_TOMBSTONES")? == Some(1),
+        tombstones: tombstones.unwrap_or(false),
         keys: config.keys.clone(),
-    })
+    };
+    if config.format != DEBEZIUM {
+        return Ok(Arc::new(native));
+    }
+    ensure!(
+        !int8_as_text,
+        "CDC_KAFKA_INT8_AS_TEXT belongs to the native format: the Debezium format is that of \
+         one fixed set of settings"
+    );
+    Ok(Arc::new(DebeziumEncoder {
+        name: config.prefix.clone(),
+        database: source_postgres::database(source_url)?,
+        tombstones: tombstones.unwrap_or(true),
+        keys: config.keys.clone(),
+        own: native,
+    }))
 }
 
 pub struct KafkaConnector {
     source_url: String,
     config: Arc<Config>,
-    encoder: JsonEncoder,
+    encoder: Arc<dyn Encoder>,
     probe: Arc<dyn Probe>,
     /// SQL connection to the source for the start check. It only reads.
     source: Option<Client>,
@@ -128,8 +157,8 @@ impl KafkaConnector {
         owner: String,
     ) -> Result<Self> {
         Ok(Self {
+            encoder: encoder(&config, &source_url)?,
             source_url,
-            encoder: encoder(&config)?,
             config: Arc::new(config),
             probe,
             source: None,
@@ -262,6 +291,8 @@ impl Connector for KafkaConnector {
         // the newer pipeline's down.
         if let Some(record) = &found {
             self.claim.check(&record.owner)?;
+            // Before the sink is opened, which would take it from a pipeline that is running.
+            record.check_format(&self.config.format)?;
         }
         if self.source.as_ref().is_none_or(Client::is_closed) {
             self.source = Some(source_postgres::connect(&self.source_url).await?);
@@ -371,9 +402,11 @@ pub fn setup(
     let start = cdc_core::parse_lsn(position).with_context(|| format!("position {position}"))?;
     let source = SourceId::new(system, database);
     let (brokers, prefix) = (config.brokers.clone(), config.prefix.clone());
-    let initialised = runtime()?
+    let config = Arc::new(config);
+    let runtime = runtime()?;
+    let initialised = runtime
         .block_on(sink_kafka::initialise(
-            Arc::new(config),
+            config.clone(),
             &source,
             timeline,
             start,
@@ -382,6 +415,9 @@ pub fn setup(
     if initialised {
         info!(%source, %position, "sink initialised");
     } else {
+        if let Some(found) = runtime.block_on(sink_kafka::stored(config.clone()))? {
+            found.check_format(&config.format)?;
+        }
         info!("the sink was initialised before; left unchanged");
     }
     Ok(())
