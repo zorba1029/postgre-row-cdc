@@ -1,8 +1,8 @@
-# postgre-row-cdc
+# pg-row-cdc
 
 PostgreSQL의 변경 데이터 캡처(CDC) 엔진을 Rust로 만든다. 목표는 Debezium의 PostgreSQL 커넥터가 하는 일을
 JVM과 Kafka Connect 없이 실행 파일 하나로, 상용 수준의 신뢰성으로 하는 것이다.
-**아직 그 수준이 아니다.** 계획한 열 단계 가운데 일곱 번째(초기 스냅샷)까지 만들었으며, 무엇이 되고 무엇이 남았는지는 아래 표에 있다.
+**아직 그 수준이 아니다.** 계획한 열 단계 가운데 아홉 번째(성능과 장시간 검증)까지 마치고 v1.0 릴리스 후보를 만드는 중이며, 무엇이 되고 무엇이 남았는지는 아래 표에 있다.
 
 `cdc`는 WAL에서 커밋된 행 변경을 논리 복제(`pgoutput`)로 읽어 Kafka나 다른 PostgreSQL 서버에 이벤트로 전달한다.
 애플리케이션은 일반 SQL만 실행하면 되고, 이벤트 발행 코드나 트리거가 필요 없으며, 원본 DB에는 아무것도 쓰지 않는다.
@@ -42,7 +42,7 @@ Debezium은 도달하려는 수준의 기준이다. 출력 형식을 지금 맞�
 | 전달 보장 | 최소 한 번. 모든 이벤트에 키 `(commit_lsn, event_index)` | exactly-once (v1.0 이후) |
 | 장애 복구 | 저장이 확인된 위치에서 재시작, 일시 오류의 재시도, 시작할 때 원본과 Sink의 짝 검사, Sink마다 파이프라인 하나. 디스크가 찬 서버는 공간이 생기면 이어 간다 | 원본의 장애 조치 뒤 재개, 엔진의 고가용성. 조사했고 구현하지 않았다([notes/failover-report.md](notes/failover-report.md)) |
 | 운영 | 설정 파일(TOML)과 환경 변수, 슬롯과 Publication의 이름, 지표(Prometheus 형식)와 `/health`, JSON 로그, `cdc status`, 쓰기를 멈추지 않는 대조(`verifier state --online`), PostgreSQL과 Kafka 접속의 TLS, 파일의 비밀번호 ([notes/operations.md](notes/operations.md)) | 실행 중 설정 변경, 관리 주소의 인증, 클라이언트 인증서, 건수와 체크섬만의 가벼운 대조 |
-| 성능 | 구간별 시간의 측정([notes/measurement.md](notes/measurement.md): 느린 쪽은 Sink다), 6시간의 장시간 실행(부하, 고장, 대조의 되풀이), Debezium 3.8과의 비교 측정([notes/debezium-comparison.md](notes/debezium-comparison.md): 지연 p50 7 ms 대 65–480 ms, 1,000만 행 스냅샷 25초 대 38–83초, 메모리 16–93 MB 대 1.2–2.7 GB. 단일 행 트랜잭션의 처리량은 조정한 Debezium이 1.8배다) | 72시간 실행 (Phase 9), 단일 행 트랜잭션의 처리량 |
+| 성능 | 구간별 시간의 측정([notes/measurement.md](notes/measurement.md): 느린 쪽은 Sink다), 6시간의 장시간 실행(부하, 고장, 대조의 되풀이), Debezium 3.8과의 비교 측정([notes/debezium-comparison.md](notes/debezium-comparison.md): 지연 p50 7 ms 대 65–480 ms, 1,000만 행 스냅샷 25초 대 38–83초, 메모리 16–93 MB 대 1.2–2.7 GB. 단일 행 트랜잭션의 처리량은 조정한 Debezium이 1.8배다) | 72시간 실행 (Phase 10), 단일 행 트랜잭션의 처리량 |
 | 소스 | PostgreSQL 15–19 | MySQL (v1.0 이후) |
 | 변환과 생태계 | 없음 | Kafka Connect의 변환(SMT)에 해당하는 기능과 다른 도구와의 연동은 미정이다. 진행 결과를 보고 정한다 |
 
@@ -58,7 +58,7 @@ Debezium은 도달하려는 수준의 기준이다. 출력 형식을 지금 맞�
 | 7 | 초기 스냅샷 | 완료 |
 | 8 | 운영 기능: 설정, 지표, 상태 조회, 운영 중 대조, TLS | 완료 ([notes/v0.8-spec.md](notes/v0.8-spec.md), [notes/dev-log-v0.8.md](notes/dev-log-v0.8.md), [notes/operations.md](notes/operations.md)) |
 | 9 | 성능과 장시간 검증, Debezium과의 비교 측정 | 완료. 장시간 실행은 6시간까지 했고, 72시간 실행은 Phase 10의 마지막으로 옮겼다 ([notes/v0.9-spec.md](notes/v0.9-spec.md), [notes/dev-log-v0.9.md](notes/dev-log-v0.9.md), [notes/debezium-comparison.md](notes/debezium-comparison.md)) |
-| 10 | v1.0 릴리스 후보: Debezium 호환 인코더, 보안 점검, 운영 문서 | 계획 |
+| 10 | v1.0 릴리스 후보: Debezium 호환 인코더, 보안 점검, 운영 문서, 72시간 실행 | 진행 중 ([notes/v1.0-spec.md](notes/v1.0-spec.md), [notes/dev-log-v1.0.md](notes/dev-log-v1.0.md)) |
 
 v1.0 이후로 둔 것: MySQL 소스, exactly-once 전달, 증분 스냅샷, 파일과 S3 Sink, 웹 관리 콘솔.
 
@@ -291,3 +291,7 @@ smoke.sh는 직접 SQL 변경, 롤백, 결과 저장 직후 강제 종료 및 �
 - Kafka Sink의 알려진 결함: 커밋 도중에 강제 종료된 브로커가 다시 뜨면서 트랜잭션을 그 표식 없이 완료로 기록한 경우가 CI에서 한 번 있었다(Kafka 4.4.0, 브로커 한 대). 그 트랜잭션의 이벤트가 토픽에 두 번 쓰였다(잃은 것은 없다). `verifier kafka`가 `duplicated`로 보고한다. 고치지 않았다(`notes/dev-log-v0.7.md`, `notes/v0.6-spec.md` 6장).
 - 운영 기능(Phase 8, `notes/v0.8-spec.md`): 설정은 시작할 때만 읽는다. Sink 하나는 슬롯 하나의 것이며 다른 슬롯 이름으로는 거부된다. 관리 주소(`/metrics` 등)에는 인증이 없다. 운영 중 대조는 테이블 전체를 복사하고, 그동안 그 테이블의 `TRUNCATE`와 `ALTER TABLE`이 기다린다. TLS는 `disable`(기본), `require`, `verify-full`만 받는다. 원본이 대기 서버로 넘어가면 시작 검사가 거부하며, 이어 가는 방법은 조사만 했다(`notes/failover-report.md`).
 - 상용 수준과의 차이는 [notes/v0.8-spec.md](notes/v0.8-spec.md), [notes/v0.7-spec.md](notes/v0.7-spec.md), [notes/v0.6-spec.md](notes/v0.6-spec.md), [notes/v0.5-spec.md](notes/v0.5-spec.md), [notes/v0.4-spec.md](notes/v0.4-spec.md)의 6장에 단계별로 적혀 있다.
+
+## 사용 허락
+
+아직 라이선스를 정하지 않았다. 저장소는 공개되어 있으나, 이 코드를 사용, 수정, 배포할 허락은 주지 않은 상태다. 더 완성된 뒤에 정한다.
