@@ -904,3 +904,40 @@ ALL PASS: slot wal sink sinkdata sinkwal broker
 RESULT records tables=9 compared=59 different=0
 PASS  the records are those of Debezium but for the differences that are listed
 ```
+
+CI 실행 52126400780(커밋 `e54a5d9`, 문서만): 열 작업 모두 성공.
+
+### 6시간 실행 (2026-12-27 23:56 – 2026-12-28 06:16)
+
+`BIN=target/rc1-bin HOURS=6 make soak`:
+
+```text
+2026-12-27 23:56:33 START hours=6 epoch=6 hard=2 gap=60 load_tx=4000 passed=0 seconds=0
+2026-12-28 00:14:44 RESOURCE cycle=1 epoch=1 kind=hard a_rss_mb=16 a_fds=17 a_age_s=974 b_rss_mb=18 b_fds=39 b_age_s=969 slot_a_mb=1 slot_b_mb=1 source_mb=281 sink_mb=461 brokers_mb=501 events_a=236469 topics=31 a_restarts=9 b_restarts=5 a_rows=219172 b_rows=217995
+2026-12-28 00:18:12 CYCLE cycle=1 epoch=1 kind=hard seconds=1299 runs=2 online=4 unmade=0 events=a state_a=191080/236469 state_b=191080/236469 kafka_records=430653 duplicated=0 position_back=0 journal_committed=25215 journal_unknown=0 PASS
+2026-12-28 00:35:19 RESOURCE cycle=2 epoch=1 kind=hard a_rss_mb=16 a_fds=17 a_age_s=964 b_rss_mb=17 b_fds=38 b_age_s=959 slot_a_mb=0 slot_b_mb=0 source_mb=353 sink_mb=1414 brokers_mb=1300 events_a=659386 topics=47 a_restarts=10 b_restarts=5 a_rows=216371 b_rows=215781
+2026-12-28 00:41:58 CYCLE cycle=2 epoch=1 kind=hard seconds=1426 runs=2 online=4 unmade=0 events=b state_a=386824/659386 state_b=386824/659986 kafka_records=1046457 duplicated=0 position_back=0 journal_committed=25074 journal_unknown=0 PASS
+2026-12-28 00:59:32 RESOURCE cycle=3 epoch=1 kind=steady a_rss_mb=15 a_fds=17 a_age_s=1256 b_rss_mb=16 b_fds=38 b_age_s=1256 slot_a_mb=5 slot_b_mb=0 source_mb=441 sink_mb=2000 brokers_mb=2403 events_a=1266289 topics=63 a_restarts=9 b_restarts=5 a_rows=233566 b_rows=232766
+2026-12-28 01:04:19 CYCLE cycle=3 epoch=1 kind=steady seconds=1341 runs=2 online=4 unmade=0 events=a state_a=579635/1266289 state_b=579635/1267489 kafka_records=1273179 duplicated=0 position_back=0 journal_committed=25105 journal_unknown=0 PASS
+2026-12-28 01:30:05 RESOURCE cycle=4 epoch=1 kind=steady a_rss_mb=17 a_fds=17 a_age_s=3091 b_rss_mb=19 b_fds=38 b_age_s=3091 slot_a_mb=0 slot_b_mb=0 source_mb=642 sink_mb=2633 brokers_mb=3121 events_a=1611188 topics=87 a_restarts=17 b_restarts=10 a_rows=578465 b_rows=577665
+2026-12-28 01:36:36 CYCLE cycle=4 epoch=1 kind=steady seconds=1937 runs=3 online=4 unmade=0 events=b state_a=856653/1611188 state_b=856653/1612388 kafka_records=1621074 duplicated=0 position_back=0 journal_committed=37772 journal_unknown=0 PASS
+2026-12-28 02:02:35 RESOURCE cycle=5 epoch=1 kind=steady a_rss_mb=16 a_fds=17 a_age_s=5040 b_rss_mb=19 b_fds=38 b_age_s=5040 slot_a_mb=0 slot_b_mb=0 source_mb=745 sink_mb=2867 brokers_mb=3862 events_a=1947715 topics=111 a_restarts=26 b_restarts=16 a_rows=914992 b_rows=914192
+2026-12-28 02:10:49 CYCLE cycle=5 epoch=1 kind=steady seconds=2053 runs=3 online=4 unmade=0 events=a state_a=1125369/1947715 state_b=1125369/1948915 kafka_records=1960629 duplicated=0 position_back=0 journal_committed=37720 journal_unknown=0 PASS
+2026-12-28 02:45:13 RESOURCE cycle=6 epoch=1 kind=steady a_rss_mb=16 a_fds=17 a_age_s=7598 b_rss_mb=17 b_fds=38 b_age_s=7598 slot_a_mb=0 slot_b_mb=0 source_mb=979 sink_mb=4094 brokers_mb=4816 events_a=2402259 topics=143 a_restarts=35 b_restarts=21 a_rows=1369536 b_rows=1368736
+2026-12-28 02:56:13 CYCLE cycle=6 epoch=1 kind=steady seconds=2724 runs=4 online=4 unmade=0 events=b state_a=1488607/2402259 state_b=1488607/2403459 kafka_records=2419285 duplicated=0 position_back=0 journal_committed=50560 journal_unknown=0 PASS
+2026-12-28 03:14:31 RESOURCE cycle=7 epoch=2 kind=hard a_rss_mb=26 a_fds=17 a_age_s=981 b_rss_mb=29 b_fds=39 b_age_s=976 slot_a_mb=0 slot_b_mb=0 source_mb=262 sink_mb=452 brokers_mb=489 events_a=220539 topics=31 a_restarts=9 b_restarts=5 a_rows=203096 b_rows=202127
+2026-12-28 03:17:49 CYCLE cycle=7 epoch=2 kind=hard seconds=1296 runs=2 online=4 unmade=0 events=a state_a=175073/220539 state_b=175073/220539 kafka_records=396234 duplicated=0 position_back=0 journal_committed=25055 journal_unknown=0 PASS
+2026-12-28 03:35:08 RESOURCE cycle=8 epoch=2 kind=hard a_rss_mb=22 a_fds=17 a_age_s=976 b_rss_mb=26 b_fds=38 b_age_s=971 slot_a_mb=0 slot_b_mb=0 source_mb=352 sink_mb=1409 brokers_mb=1281 events_a=630383 topics=47 a_restarts=10 b_restarts=5 a_rows=221073 b_rows=219231
+2026-12-28 03:41:33 CYCLE cycle=8 epoch=2 kind=hard seconds=1424 runs=2 online=4 unmade=0 events=b state_a=372808/630383 state_b=372808/630983 kafka_records=1001830 duplicated=0 position_back=0 journal_committed=25231 journal_unknown=0 PASS
+2026-12-28 03:58:53 RESOURCE cycle=9 epoch=2 kind=steady a_rss_mb=16 a_fds=17 a_age_s=1235 b_rss_mb=19 b_fds=40 b_age_s=1235 slot_a_mb=0 slot_b_mb=0 source_mb=440 sink_mb=1944 brokers_mb=2379 events_a=1223665 topics=63 a_restarts=9 b_restarts=5 a_rows=235203 b_rows=234203
+2026-12-28 04:03:31 CYCLE cycle=9 epoch=2 kind=steady seconds=1318 runs=2 online=4 unmade=0 events=a state_a=565373/1223665 state_b=565373/1225065 kafka_records=1231179 duplicated=0 position_back=0 journal_committed=25202 journal_unknown=0 PASS
+2026-12-28 04:29:10 RESOURCE cycle=10 epoch=2 kind=steady a_rss_mb=17 a_fds=17 a_age_s=3052 b_rss_mb=20 b_fds=39 b_age_s=3052 slot_a_mb=0 slot_b_mb=0 source_mb=638 sink_mb=2642 brokers_mb=3088 events_a=1561198 topics=87 a_restarts=17 b_restarts=10 a_rows=572736 b_rows=571736
+2026-12-28 04:35:38 CYCLE cycle=10 epoch=2 kind=steady seconds=1927 runs=3 online=4 unmade=0 events=b state_a=834991/1561198 state_b=834991/1562598 kafka_records=1571782 duplicated=0 position_back=0 journal_committed=37821 journal_unknown=0 PASS
+2026-12-28 05:01:15 RESOURCE cycle=11 epoch=2 kind=steady a_rss_mb=17 a_fds=17 a_age_s=4977 b_rss_mb=20 b_fds=38 b_age_s=4977 slot_a_mb=0 slot_b_mb=0 source_mb=733 sink_mb=2871 brokers_mb=3832 events_a=1900303 topics=111 a_restarts=26 b_restarts=15 a_rows=911841 b_rows=910841
+2026-12-28 05:09:28 CYCLE cycle=11 epoch=2 kind=steady seconds=2029 runs=3 online=4 unmade=0 events=a state_a=1105579/1900303 state_b=1105579/1901703 kafka_records=1913729 duplicated=0 position_back=0 journal_committed=37862 journal_unknown=0 PASS
+2026-12-28 05:43:52 RESOURCE cycle=12 epoch=2 kind=steady a_rss_mb=15 a_fds=17 a_age_s=7534 b_rss_mb=17 b_fds=38 b_age_s=7534 slot_a_mb=0 slot_b_mb=0 source_mb=985 sink_mb=4084 brokers_mb=4789 events_a=2355338 topics=143 a_restarts=35 b_restarts=20 a_rows=1366876 b_rows=1365876
+2026-12-28 05:54:47 CYCLE cycle=12 epoch=2 kind=steady seconds=2719 runs=4 online=4 unmade=0 events=b state_a=1470526/2355338 state_b=1470526/2356738 kafka_records=2372502 duplicated=0 position_back=0 journal_committed=50306 journal_unknown=0 PASS
+2026-12-28 06:12:59 RESOURCE cycle=13 epoch=3 kind=hard a_rss_mb=24 a_fds=17 a_age_s=970 b_rss_mb=28 b_fds=39 b_age_s=965 slot_a_mb=0 slot_b_mb=0 source_mb=283 sink_mb=473 brokers_mb=516 events_a=234607 topics=31 a_restarts=10 b_restarts=5 a_rows=215153 b_rows=214452
+2026-12-28 06:16:27 CYCLE cycle=13 epoch=3 kind=hard seconds=1299 runs=2 online=4 unmade=0 events=a state_a=189214/234607 state_b=189214/234607 kafka_records=425828 duplicated=0 position_back=0 journal_committed=25182 journal_unknown=0 PASS
+2026-12-28 06:16:27 END passed=13 seconds=22792
+```
