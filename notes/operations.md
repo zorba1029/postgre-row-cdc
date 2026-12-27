@@ -5,7 +5,7 @@
 | 독자 | 파이프라인(`cdc`)을 실험실 밖의 원본과 Sink에 연결해 실행하는 운영자 |
 | 용도 | 원본과 Sink의 준비, 설정, 관찰, 대조, 자주 생기는 상황의 절차 |
 | 수준 | 절차와 설정값. 설계의 이유는 `v0.8-spec.md`와 그 앞의 스펙에 있다 |
-| 기준 | Phase 8(`v0.8-operations`). 여기 적힌 것은 `make ops`가 실행해 확인한 것이며, 확인하지 않은 것은 9장에 따로 적는다 |
+| 기준 | v1.0. 처음 시작하는 순서는 `quickstart.md`에 있다. 여기 적힌 것은 `make ops`, `make security`가 실행해 확인한 것이며, 확인하지 않은 것은 9장에 따로 적는다 |
 
 **요약.** 파이프라인 하나는 슬롯 하나, Publication 하나, Sink 하나를 맡는다. 운영자가 원본에 Publication과 역할을 만들고, `cdc setup sink`로 Sink를 초기화한 뒤 `cdc`를 실행한다. 실행 중에는 `/metrics`와 `cdc status`로 지연과 주의할 점을 보고, `verifier state --online`으로 쓰기를 멈추지 않고 대조한다. 프로세스는 스스로 다시 시작하지 않는 오류에서 끝나므로, 프로세스 관리자(systemd, 컨테이너 런타임)가 다시 시작하게 한다.
 
@@ -191,7 +191,20 @@ verifier state --online --kafka
 
 ## 8. 올릴 때
 
-- PostgreSQL 15–19에서 확인했다(원본과 Sink가 같은 버전). Kafka는 Apache Kafka 4.4.0의 브로커 하나와, 브로커 세 대(KRaft, 조정자 겸용, 토픽의 복제 3, `min.insync.replicas=2`)에서 확인했다(`make kafka-cluster`).
+**확인한 범위**
+
+| 대상 | 버전 |
+|---|---|
+| PostgreSQL | 15–19. 원본과 Sink가 다른 조합은 15와 19를 양쪽 방향으로(부하, 강제 종료, 스냅샷) |
+| Kafka 브로커 | 4.4.0(한 대와, 세 대: KRaft, 조정자 겸용, 복제 3, `min.insync.replicas=2`). 3.9.2와 4.0.2는 한 대로 |
+| 실행 환경 | macOS arm64, Linux x86_64. Linux arm64는 확인하지 않았다 |
+| Rust | 1.88 이상(1.88에서 빌드와 단위 테스트) |
+| 이전 버전의 Sink | v0.9가 채운 PostgreSQL Sink와 Kafka Sink를 그대로 이어받는다. 기본 형식으로 쓰는 동안은 v0.9로 되돌아갈 수도 있다 |
+
+**v0.9에서 올릴 때.** 파이프라인을 멈추고 실행 파일을 바꾼 뒤 시작한다. Sink의 변환은 없다. 바꿔야 하는 설정은 하나다: `admin.listen`이 로컬이 아닌 주소이면 `admin.allow_remote = 1`을 더한다.
+
+**v1.x 동안 바꾸지 않는 것.** 이벤트 형식 2의 필드와 뜻, Debezium 형식의 표현, Sink의 테이블과 토픽의 이름과 구조, 설정의 이름과 뜻, 종료 코드, 지표의 이름. 필드와 설정과 지표를 더할 수는 있으므로 소비자는 모르는 필드를 무시해야 한다. 로그의 문구, 크레이트의 Rust API, `verifier`와 `producer`의 출력은 약속하지 않는다.
+
 - `sink.kafka.keys`는 테이블의 첫 이벤트가 Sink에 들어가기 전에 정한다. 그 뒤에 더하거나 빼거나 바꾸면 시작이 거부된다(`cannot be changed`): 한 행의 변경이 두 파티션으로 갈라지기 때문이다. 지정한 컬럼이 테이블에 없으면 그 테이블의 첫 변경에서 파이프라인이 끝난다. 식별자가 키를 정하는 테이블(`DEFAULT`, `USING INDEX`)에서는 쓰이지 않는다. 지정한 컬럼이 행마다 유일한지는 확인하지 않는다.
 - 삭제 표식의 헤더는 `lsn`, `index`(그 DELETE와 같다)와 `part=1`이다. `sink.kafka.tombstones`는 언제든 바꿀 수 있다. 이 엔진이 만드는 토픽은 압축(compaction)하지 않으므로, 표식으로 옛 레코드를 지우려면 토픽의 `cleanup.policy`를 직접 바꾼다. 모든 DELETE에 표식이 있는지는 `VERIFIER_KAFKA_TOMBSTONES=1 verifier kafka`가 검사한다.
 - `sink.kafka.replication`은 `cdc setup sink`가 만드는 토픽과 파이프라인이 테이블마다 만드는 토픽에 같이 쓰인다. 초기화한 뒤에 클러스터의 브로커 수보다 큰 값으로 바꾸면 새 테이블의 토픽을 만들지 못하고 다시 시도만 한다.
@@ -200,7 +213,7 @@ verifier state --online --kafka
 
 ## 9. 확인하지 않은 것과 한계
 
-- 원본과 Sink의 버전이 다른 조합, 클라이언트 인증서(mTLS), 조정자와 브로커를 나눈 Kafka 클러스터, 여러 디스크(JBOD)를 쓰는 브로커.
+- 클라이언트 인증서(mTLS), 조정자와 브로커를 나눈 Kafka 클러스터, 여러 디스크(JBOD)를 쓰는 브로커.
 - 관리 주소에는 인증과 암호화가 없다.
 - 설정은 실행 중에 바뀌지 않는다.
 - 원본의 장애 조치 뒤 자동으로 이어 가지 않는다. 엔진의 대기 인스턴스가 없다(`notes/failover-report.md`).

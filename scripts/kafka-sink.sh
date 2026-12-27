@@ -280,7 +280,7 @@ cevents() {
   # The partition of a key is the one Kafka's own client chooses for the same bytes.
   kafka topics --create --topic scratch.keys --partitions 3 --replication-factor 1 >/dev/null 2>&1
   awk -F"$TAB" '{ print $1 "\tx" }' "$logs/ours" |
-    kafka console-producer --topic scratch.keys --reader-property parse.key=true >/dev/null 2>"$logs/java-producer"
+    kafka console-producer --topic scratch.keys "$READER" parse.key=true >/dev/null 2>"$logs/java-producer"
   kafka console-consumer --topic scratch.keys --from-beginning --timeout-ms 8000 \
     "$FORMATTER" print.partition=true "$FORMATTER" print.key=true \
     "$FORMATTER" print.value=false 2>"$logs/java-consumer" |
@@ -404,7 +404,7 @@ another() {
   step "position read"
   taken=$(($(echo "$now" | field generation) + 1))
   printf 'row_lab_slot\t%s\n' "$(echo "$now" | sed "s/\"generation\":[0-9]*/\"generation\":$taken/; s/\"owner\":\"[^\"]*\"/\"owner\":\"another-pipeline\"/")" |
-    kafka console-producer --topic "$PREFIX.checkpoint" --reader-property parse.key=true >/dev/null 2>>"$logs/another"
+    kafka console-producer --topic "$PREFIX.checkpoint" "$READER" parse.key=true >/dev/null 2>>"$logs/another"
   step "record written"
   [ "$(position | field owner)" = another-pipeline ] || fail "one: the record of another pipeline was not written"
   step "position read again"

@@ -158,6 +158,8 @@ jobs:
         run: make ops
       - name: Security
         run: make security
+      - name: The quick start as it is written
+        run: make quickstart
       - name: Keep the logs of a failed run
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -166,6 +168,7 @@ jobs:
           path: |
             target/ops-logs
             target/security-logs
+            target/quickstart-logs
           retention-days: 7
 
   # The Kafka sink against a real broker (Apache Kafka 4.4.0) and a real PostgreSQL 17: the
