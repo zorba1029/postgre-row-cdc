@@ -9,7 +9,7 @@ mod schema;
 mod snapshot;
 
 pub use claim::{superseded, Claim};
-pub use encode::{Encoded, Encoder};
+pub use encode::{Encoded, Encoder, Keys};
 pub use error::Error;
 pub use meter::{Measured, Meter, NoMeter, Phase, Stage, Stages};
 pub use names::{

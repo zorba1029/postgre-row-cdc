@@ -3,8 +3,8 @@
 use crate::connector::{asked, may_ask, publication, report_kept, say_publication};
 use anyhow::{anyhow, ensure, Context, Result};
 use cdc_core::{
-    Advance, Claim, Connector, Error, Lsn, Opened, Probe, Sink, SinkState, SourceId, StartState,
-    TableId,
+    Advance, Claim, Connector, Error, Keys, Lsn, Opened, Probe, Sink, SinkState, SourceId,
+    StartState, TableId,
 };
 use cdc_json::{JsonEncoder, Options};
 use sink_kafka::{Config, KafkaSink};
@@ -59,16 +59,39 @@ pub fn config(url: &str) -> Result<Config> {
             .with_context(|| format!("CDC_KAFKA_CLIENT: {setting:?} is not name=value"))?;
         config.client.push((name.to_owned(), value.to_owned()));
     }
+    config.keys = keys(&var::<String>("CDC_KAFKA_KEYS")?.unwrap_or_default())?;
     Ok(config)
 }
 
+/// `schema.table=column+column,...`
+fn keys(text: &str) -> Result<Keys> {
+    let mut keys = Keys::default();
+    for one in text.split(',').filter(|one| !one.is_empty()) {
+        let form = || format!("CDC_KAFKA_KEYS: {one:?} is not schema.table=column+column");
+        let (table, columns) = one.split_once('=').with_context(form)?;
+        let (schema, table) = table.split_once('.').with_context(form)?;
+        let columns: Vec<String> = columns.split('+').map(str::to_owned).collect();
+        ensure!(
+            !schema.is_empty() && !table.is_empty() && columns.iter().all(|c| !c.is_empty()),
+            form()
+        );
+        ensure!(
+            keys.insert(schema, table, columns),
+            "CDC_KAFKA_KEYS: {schema}.{table} is named twice"
+        );
+    }
+    Ok(keys)
+}
+
 /// Events as a consumer of the topics gets them: with `source`.
-fn encoder() -> Result<JsonEncoder> {
+fn encoder(config: &Config) -> Result<JsonEncoder> {
     Ok(JsonEncoder {
         options: Options {
             source: true,
             int8_as_text: var::<u8>("CDC_KAFKA_INT8_AS_TEXT")? == Some(1),
         },
+        tombstones: var::<u8>("CDC_KAFKA_TOMBSTONES")? == Some(1),
+        keys: config.keys.clone(),
     })
 }
 
@@ -106,8 +129,8 @@ impl KafkaConnector {
     ) -> Result<Self> {
         Ok(Self {
             source_url,
+            encoder: encoder(&config)?,
             config: Arc::new(config),
-            encoder: encoder()?,
             probe,
             source: None,
             claim: Claim::new(owner),
@@ -155,7 +178,7 @@ impl KafkaConnector {
         say_publication(self.publication.as_ref());
         let sink = KafkaSink::open(
             self.config.clone(),
-            Box::new(self.encoder),
+            Box::new(self.encoder.clone()),
             self.probe.clone(),
             &self.claim,
             start,
@@ -383,4 +406,27 @@ pub fn inspect(config: Config, last: usize) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_key_of_a_table_is_a_list_of_its_columns() {
+        let keys = keys("public.orders=id,shop.lines=order_id+line").unwrap();
+        assert_eq!(keys.of("public", "orders"), Some(&["id".to_owned()][..]));
+        assert_eq!(keys.of("shop", "lines").unwrap().len(), 2);
+        assert_eq!(keys.of("public", "lines"), None);
+        assert!(super::keys("").unwrap().is_empty());
+        for wrong in [
+            "orders=id",
+            "public.orders",
+            "public.orders=",
+            "a.b=c+",
+            "a.b=c,a.b=d",
+        ] {
+            assert!(super::keys(wrong).is_err(), "{wrong}");
+        }
+    }
 }

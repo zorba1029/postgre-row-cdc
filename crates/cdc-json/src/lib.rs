@@ -8,7 +8,7 @@
 //! which table and schema version it belongs to.
 use anyhow::{bail, ensure, Context, Result};
 use cdc_core::{
-    lsn, Column, Encoded, Encoder, Error, NewVersion, Old, Op, Relation, RowEvent, Tuple,
+    lsn, Column, Encoded, Encoder, Error, Keys, NewVersion, Old, Op, Relation, RowEvent, Tuple,
     Value as Cell,
 };
 use serde_json::{json, Map, Number, Value};
@@ -74,6 +74,17 @@ fn key(relation: &Relation, old: &Old, new: Option<&Tuple>, options: Options) ->
     if !matches!(relation.identity, b'd' | b'i') {
         return Ok(Value::Null);
     }
+    keyed_by(relation, old, new, options, |column| column.is_key)
+}
+
+/// The columns of a row that `named` names, in the order of their names.
+fn keyed_by(
+    relation: &Relation,
+    old: &Old,
+    new: Option<&Tuple>,
+    options: Options,
+    named: impl Fn(&Column) -> bool,
+) -> Result<Value> {
     // The row before the change if the server sent it; it did not if the identity was not
     // changed, and then the new row has the same key.
     let Some(tuple) = old.tuple().or(new) else {
@@ -81,7 +92,7 @@ fn key(relation: &Relation, old: &Old, new: Option<&Tuple>, options: Options) ->
     };
     let mut columns = vec![];
     for (column, cell) in relation.columns.iter().zip(tuple_of(relation, tuple)?) {
-        if column.is_key {
+        if named(column) {
             let value = value(cell, column, options)?
                 .with_context(|| format!("key column {} was not delivered", column.name))?;
             columns.push((column.name.clone(), value));
@@ -308,13 +319,46 @@ fn timestamp(micros: i64) -> String {
 }
 
 /// Events as JSON for a store of keyed records.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct JsonEncoder {
     pub options: Options,
+    /// A DELETE with a key is followed by a tombstone of that key.
+    pub tombstones: bool,
+    /// The record's key where the identity names none. The event's own `"key"` stays
+    /// `null`: it says what the identity is, and the values are in the row beside it.
+    pub keys: Keys,
+}
+
+impl JsonEncoder {
+    /// The key the operator chose for a table whose identity names no columns.
+    fn chosen(&self, row: &RowEvent) -> Result<Option<Value>> {
+        let relation = &row.relation;
+        if matches!(relation.identity, b'd' | b'i')
+            || !matches!(row.op, Op::Insert | Op::Update | Op::Delete | Op::Read)
+        {
+            return Ok(None);
+        }
+        let Some(names) = self.keys.of(&relation.schema, &relation.name) else {
+            return Ok(None);
+        };
+        for name in names {
+            ensure!(
+                relation.columns.iter().any(|column| column.name == *name),
+                "the key of {}.{} is to be {name}, which is not a column of the table",
+                relation.schema,
+                relation.name
+            );
+        }
+        let new = row.new.as_ref();
+        keyed_by(relation, &row.old, new, self.options, |column| {
+            names.contains(&column.name)
+        })
+        .map(Some)
+    }
 }
 
 impl Encoder for JsonEncoder {
-    fn encode(&self, row: &RowEvent, schema_version: i32) -> Result<Encoded, Error> {
+    fn encode(&self, row: &RowEvent, schema_version: i32) -> Result<Vec<Encoded>, Error> {
         let mut value = event(
             &row.relation,
             row.op,
@@ -324,7 +368,10 @@ impl Encoder for JsonEncoder {
         )
         .map_err(Error::fatal)?;
         let key = match &value["key"] {
-            Value::Null => None,
+            Value::Null => self
+                .chosen(row)
+                .map_err(Error::fatal)?
+                .map(|key| key.to_string().into_bytes()),
             key => Some(key.to_string().into_bytes()),
         };
         if self.options.source {
@@ -339,17 +386,27 @@ impl Encoder for JsonEncoder {
                 "schema_version": schema_version,
             });
         }
-        Ok(Encoded {
+        let tombstone = match (self.tombstones, row.op, &key) {
+            (true, Op::Delete, Some(key)) => Some(Encoded {
+                key: Some(key.clone()),
+                value: None,
+            }),
+            _ => None,
+        };
+        let mut records = Vec::with_capacity(1 + usize::from(tombstone.is_some()));
+        records.push(Encoded {
             key,
-            value: value.to_string().into_bytes(),
-        })
+            value: Some(value.to_string().into_bytes()),
+        });
+        records.extend(tombstone);
+        Ok(records)
     }
 
     fn schema(&self, version: &NewVersion) -> Result<Encoded, Error> {
         let key = json!({"oid": version.relation.oid, "version": version.number});
         Ok(Encoded {
             key: Some(key.to_string().into_bytes()),
-            value: schema_json(version).to_string().into_bytes(),
+            value: Some(schema_json(version).to_string().into_bytes()),
         })
     }
 
@@ -363,6 +420,13 @@ mod tests {
     use super::*;
     use cdc_core::{same_schema, Column, TxInfo};
     use std::sync::Arc;
+
+    /// The one record of an event.
+    fn one(encoder: &JsonEncoder, event: &RowEvent, version: i32) -> Encoded {
+        let mut records = encoder.encode(event, version).unwrap();
+        assert_eq!(records.len(), 1);
+        records.remove(0)
+    }
 
     fn text(s: &str) -> Cell {
         Cell::Text(s.into())
@@ -577,15 +641,16 @@ mod tests {
                 source: true,
                 int8_as_text: false,
             },
+            ..JsonEncoder::default()
         };
         let mut event = row(relation("items", b'd'), Op::Read, Old::None, None);
         event.new = Some(vec![Cell::Int(5), text("a"), Cell::Null]);
         event.tx = None;
         event.index = cdc_core::SNAPSHOT_INDEX + 7;
-        let record = encoder.encode(&event, 2).unwrap();
+        let record = one(&encoder, &event, 2);
         assert_eq!(record.key.as_deref(), Some(&br#"{"id":5}"#[..]));
         assert_eq!(
-            String::from_utf8(record.value).unwrap(),
+            String::from_utf8(record.value.unwrap()).unwrap(),
             r#"{"after":{"a":"a","b":null,"id":5},"before":null,"key":{"id":5},"op":"READ","source":{"commit_time":null,"index":4294967303,"lsn":"1/ACB110","oid":1,"schema":"public","schema_version":2,"table":"items","xid":null},"v":2}"#
         );
     }
@@ -681,6 +746,7 @@ mod tests {
                 source: true,
                 int8_as_text: false,
             },
+            ..JsonEncoder::default()
         };
         let new = vec![Cell::Int(5), text("a"), Cell::Null];
         let moved = vec![Cell::Int(4), Cell::Null, Cell::Null];
@@ -690,30 +756,30 @@ mod tests {
             Old::Key(moved),
             Some(new.clone()),
         );
-        let record = encoder.encode(&event, 7).unwrap();
+        let record = one(&encoder, &event, 7);
         // The key the row had, not the one it has now.
         assert_eq!(record.key.as_deref(), Some(&br#"{"id":4}"#[..]));
         assert_eq!(
-            String::from_utf8(record.value).unwrap(),
+            String::from_utf8(record.value.unwrap()).unwrap(),
             r#"{"after":{"a":"a","b":null,"id":5},"before":null,"key":{"id":4},"op":"UPDATE","source":{"commit_time":"2025-12-20T05:14:34.975000Z","index":3,"lsn":"1/ACB110","oid":1,"schema":"public","schema_version":7,"table":"items","xid":2105},"v":2}"#
         );
         // Without `source` the value is what the PostgreSQL sink stores.
-        let plain = JsonEncoder::default().encode(&event, 7).unwrap();
+        let plain = one(&JsonEncoder::default(), &event, 7);
         assert_eq!(
-            String::from_utf8(plain.value).unwrap(),
+            String::from_utf8(plain.value.unwrap()).unwrap(),
             to_json(&event.relation, event.op, &event.old, event.new.as_ref())
                 .unwrap()
                 .to_string()
         );
         // No columns to name a row by: no key.
         let full = row(relation("orders", b'f'), Op::Insert, Old::None, Some(new));
-        assert_eq!(encoder.encode(&full, 1).unwrap().key, None);
+        assert_eq!(one(&encoder, &full, 1).key, None);
         let truncate = Op::Truncate {
             cascade: false,
             restart_identity: false,
         };
         let emptied = row(relation("items", b'd'), truncate, Old::None, None);
-        assert_eq!(encoder.encode(&emptied, 1).unwrap().key, None);
+        assert_eq!(one(&encoder, &emptied, 1).key, None);
         // A row that was not read from the stream has no transaction.
         let mut copied = row(
             relation("items", b'd'),
@@ -723,7 +789,7 @@ mod tests {
         );
         copied.tx = None;
         let value: Value =
-            serde_json::from_slice(&encoder.encode(&copied, 1).unwrap().value).unwrap();
+            serde_json::from_slice(&one(&encoder, &copied, 1).value.unwrap()).unwrap();
         assert_eq!(value["source"]["xid"], Value::Null);
         assert_eq!(value["source"]["commit_time"], Value::Null);
     }
@@ -750,9 +816,8 @@ mod tests {
             ],
         };
         let new = vec![Cell::Int(1), Cell::Null, Cell::Int(5), Cell::Int(2)];
-        let record = JsonEncoder::default()
-            .encode(&row(table, Op::Insert, Old::None, Some(new)), 1)
-            .unwrap();
+        let event = row(table, Op::Insert, Old::None, Some(new));
+        let record = one(&JsonEncoder::default(), &event, 1);
         assert_eq!(
             record.key.as_deref(),
             Some(&br#"{"a":2,"line":1,"order_id":5}"#[..])
@@ -766,20 +831,20 @@ mod tests {
                 source: false,
                 int8_as_text: true,
             },
+            ..JsonEncoder::default()
         };
         let mut table = relation("items", b'd');
         // `a` becomes an int4: only int8 is written as text.
         table.columns[1].type_oid = 23;
         let new = vec![Cell::Int(i64::MAX), Cell::Int(7), Cell::Null];
-        let record = encoder
-            .encode(&row(table, Op::Insert, Old::None, Some(new)), 1)
-            .unwrap();
+        let event = row(table, Op::Insert, Old::None, Some(new));
+        let record = one(&encoder, &event, 1);
         assert_eq!(
             record.key.as_deref(),
             Some(&br#"{"id":"9223372036854775807"}"#[..])
         );
         assert_eq!(
-            String::from_utf8(record.value).unwrap(),
+            String::from_utf8(record.value.unwrap()).unwrap(),
             r#"{"after":{"a":7,"b":null,"id":"9223372036854775807"},"before":null,"key":{"id":"9223372036854775807"},"op":"INSERT","v":2}"#
         );
     }
@@ -798,13 +863,89 @@ mod tests {
             Some(&br#"{"oid":1,"version":3}"#[..])
         );
         assert_eq!(
-            String::from_utf8(record.value.clone()).unwrap(),
+            String::from_utf8(record.value.clone().unwrap()).unwrap(),
             r#"{"columns":[{"key":true,"name":"id","type":"int8","type_mod":-1,"type_oid":20},{"key":false,"name":"a","type":"text","type_mod":-1,"type_oid":25},{"key":false,"name":"b","type":"text","type_mod":-1,"type_oid":25}],"first_commit_lsn":"1/ACB110","oid":1,"replica_identity":"d","schema":"public","table":"items","version":3}"#
         );
-        let (relation, number) = encoder.schema_from(&record.value).unwrap();
+        let (relation, number) = encoder.schema_from(&record.value.unwrap()).unwrap();
         assert_eq!(number, 3);
         assert_eq!(relation, *version.relation);
         assert!(encoder.schema_from(b"{}").is_err());
         assert!(encoder.schema_from(b"not json").is_err());
+    }
+
+    #[test]
+    fn a_delete_with_a_key_is_followed_by_a_tombstone_if_asked_for() {
+        let old = || Old::Key(vec![Cell::Int(4), Cell::Null, Cell::Null]);
+        let delete = row(relation("items", b'd'), Op::Delete, old(), None);
+        let plain = one(&JsonEncoder::default(), &delete, 1);
+        let encoder = JsonEncoder {
+            tombstones: true,
+            ..JsonEncoder::default()
+        };
+        let records = encoder.encode(&delete, 1).unwrap();
+        // The event is the same with and without; what follows has its key and no value.
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0], plain);
+        assert_eq!(records[1].key, plain.key);
+        assert_eq!(records[1].value, None);
+        // Nothing to forget without a key, and no other operation ends a row.
+        let whole = vec![Cell::Int(4), text("a"), Cell::Null];
+        let full = Old::Full(whole.clone());
+        one(
+            &encoder,
+            &row(relation("orders", b'f'), Op::Delete, full, None),
+            1,
+        );
+        let update = row(relation("items", b'd'), Op::Update, old(), Some(whole));
+        one(&encoder, &update, 1);
+    }
+
+    #[test]
+    fn a_table_without_a_key_of_its_own_gets_the_one_that_was_chosen() {
+        let mut keys = Keys::default();
+        assert!(keys.insert("public", "orders", vec!["id".into()]));
+        assert!(!keys.insert("public", "orders", vec!["a".into()]));
+        assert!(keys.insert("public", "items", vec!["a".into()]));
+        assert!(keys.insert("public", "gone", vec!["no".into()]));
+        let encoder = JsonEncoder {
+            tombstones: true,
+            keys,
+            ..JsonEncoder::default()
+        };
+        let before = vec![Cell::Int(4), text("a"), Cell::Null];
+        let after = vec![Cell::Int(5), Cell::Unchanged, Cell::Null];
+        let full = |op, new| {
+            let old = Old::Full(before.clone());
+            row(relation("orders", b'f'), op, old, new)
+        };
+        let update = full(Op::Update, Some(after));
+        let record = one(&encoder, &update, 1);
+        // The key the row had; the event itself is as without the setting.
+        assert_eq!(record.key.as_deref(), Some(&br#"{"id":4}"#[..]));
+        assert_eq!(record.value, one(&JsonEncoder::default(), &update, 1).value);
+        let deleted = encoder.encode(&full(Op::Delete, None), 1).unwrap();
+        assert_eq!(deleted.len(), 2);
+        assert_eq!(deleted[1].key.as_deref(), Some(&br#"{"id":4}"#[..]));
+        // Where the identity names the key, it is that.
+        let keyed = row(
+            relation("items", b'd'),
+            Op::Insert,
+            Old::None,
+            Some(before.clone()),
+        );
+        assert_eq!(
+            one(&encoder, &keyed, 1).key.as_deref(),
+            Some(&br#"{"id":4}"#[..])
+        );
+        // Not for what carries no row, and a column that is not there is an error for good.
+        let begin = row(relation("orders", b'f'), Op::SnapshotBegin, Old::None, None);
+        assert_eq!(one(&encoder, &begin, 1).key, None);
+        let gone = row(
+            relation("gone", b'n'),
+            Op::Insert,
+            Old::None,
+            Some(before.clone()),
+        );
+        assert!(!encoder.encode(&gone, 1).unwrap_err().is_transient());
     }
 }

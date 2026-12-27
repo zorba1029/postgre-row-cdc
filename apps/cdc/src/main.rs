@@ -92,7 +92,8 @@ the names a setting has in the file.
   CDC_KAFKA_TXN_TIMEOUT_MS
                         a Kafka sink: the longest one source transaction may take to send
                         (default 900000, the broker's own limit unless that was changed)
-  CDC_KAFKA_QUEUE_KBYTES, CDC_KAFKA_INT8_AS_TEXT=1, CDC_KAFKA_CLIENT=name=value,...
+  CDC_KAFKA_QUEUE_KBYTES, CDC_KAFKA_INT8_AS_TEXT=1, CDC_KAFKA_TOMBSTONES=1,
+  CDC_KAFKA_KEYS=schema.table=column+column,..., CDC_KAFKA_CLIENT=name=value,...
                         a Kafka sink: memory of the client, int8 as text, client settings
   CDC_SOURCE_ADMIN_URL  used by `setup source` only: creates objects and roles on the source
   CDC_REPLICATOR_PASSWORD, CDC_VERIFIER_PASSWORD

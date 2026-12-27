@@ -1,7 +1,7 @@
 //! The position record: the one value of `<prefix>.checkpoint` that says where the sink
 //! is, which source it belongs to and who holds it (notes/v0.6-spec.md 3.5).
 use anyhow::{Context, Result};
-use cdc_core::{lsn, parse_lsn, Lsn, SinkState, SourceId, TableProgress};
+use cdc_core::{lsn, parse_lsn, Keys, Lsn, SinkState, SourceId, TableProgress};
 use serde_json::{json, Value};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,6 +15,9 @@ pub struct Position {
     pub owner: String,
     /// Counts the openings.
     pub generation: u64,
+    /// The keys that were chosen for tables, as of the last opening. Left out of the record
+    /// when there are none, as in every record before v1.0.
+    pub keys: Keys,
 }
 
 impl Position {
@@ -26,30 +29,50 @@ impl Position {
             timeline,
             owner: String::new(),
             generation: 0,
+            keys: Keys::default(),
         }
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        json!({
+        let mut record = json!({
             "lsn": lsn(self.lsn),
             "source": self.source,
             "timeline": self.timeline,
             "owner": self.owner,
             "generation": self.generation,
-        })
-        .to_string()
-        .into_bytes()
+        });
+        if !self.keys.is_empty() {
+            record["keys"] = self
+                .keys
+                .iter()
+                .map(|(schema, table, columns)| {
+                    json!({"schema": schema, "table": table, "columns": columns})
+                })
+                .collect();
+        }
+        record.to_string().into_bytes()
     }
 
     pub fn from_bytes(value: &[u8]) -> Result<Self> {
         let record: Value = serde_json::from_slice(value).context("not JSON")?;
         let text = |name: &str| record[name].as_str().with_context(|| name.to_owned());
+        let mut keys = Keys::default();
+        for key in record["keys"].as_array().into_iter().flatten() {
+            let name = |name: &str| key[name].as_str().with_context(|| format!("keys: {name}"));
+            let columns = key["columns"].as_array().context("keys: columns")?;
+            let columns = columns
+                .iter()
+                .map(|c| Ok(c.as_str().context("keys: columns")?.to_owned()))
+                .collect::<Result<_>>()?;
+            keys.insert(name("schema")?, name("table")?, columns);
+        }
         Ok(Self {
             lsn: parse_lsn(text("lsn")?).context("lsn")?,
             source: text("source")?.to_owned(),
             timeline: u32::try_from(record["timeline"].as_u64().context("timeline")?)?,
             owner: text("owner")?.to_owned(),
             generation: record["generation"].as_u64().context("generation")?,
+            keys,
         })
     }
 
@@ -85,6 +108,11 @@ mod tests {
         record.owner = "18f3a-411".into();
         record.generation = 8;
         assert_eq!(Position::from_bytes(&record.to_bytes()).unwrap(), record);
+        let mut keyed = record.clone();
+        keyed
+            .keys
+            .insert("public", "a.b", vec!["id".into(), "n".into()]);
+        assert_eq!(Position::from_bytes(&keyed.to_bytes()).unwrap(), keyed);
         assert_eq!(
             record.state(vec![]).unwrap(),
             SinkState::Initialised {

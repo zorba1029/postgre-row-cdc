@@ -24,6 +24,11 @@ const fn key(path: &'static str, env: &'static str, default: &'static str) -> Ke
 const CLIENT_TABLE: &str = "sink.kafka.client";
 const CLIENT_ENV: &str = "CDC_KAFKA_CLIENT";
 
+/// The columns that key the events of a table (`"schema.table" = ["column", ...]` in the
+/// file, `schema.table=column+column,...` in the environment).
+const KEYS_TABLE: &str = "sink.kafka.keys";
+const KEYS_ENV: &str = "CDC_KAFKA_KEYS";
+
 pub const KEYS: &[Key] = &[
     key("source.url", "CDC_SOURCE_URL", "(the lab)"),
     key("source.password_file", "CDC_SOURCE_PASSWORD_FILE", ""),
@@ -45,6 +50,7 @@ pub const KEYS: &[Key] = &[
     ),
     key("sink.kafka.queue_kbytes", "CDC_KAFKA_QUEUE_KBYTES", "32768"),
     key("sink.kafka.int8_as_text", "CDC_KAFKA_INT8_AS_TEXT", "0"),
+    key("sink.kafka.tombstones", "CDC_KAFKA_TOMBSTONES", "0"),
     key("sink.postgres.insert_rows", "CDC_SINK_INSERT_ROWS", "2000"),
     key("pipeline.batch_rows", "CDC_BATCH_ROWS", "1000"),
     key("pipeline.batch_age_ms", "CDC_BATCH_AGE_MS", "50"),
@@ -101,7 +107,9 @@ fn flatten(prefix: &str, table: &toml::Table, into: &mut Vec<(String, toml::Valu
         };
         match value {
             // The client's settings have dots in their names; they are one level.
-            toml::Value::Table(inner) if path != CLIENT_TABLE => flatten(&path, inner, into),
+            toml::Value::Table(inner) if path != CLIENT_TABLE && path != KEYS_TABLE => {
+                flatten(&path, inner, into)
+            }
             _ => into.push((path, value.clone())),
         }
     }
@@ -131,10 +139,33 @@ fn parse(name: &str, content: &str) -> Result<File> {
             values.insert(CLIENT_ENV, settings.join(","));
             continue;
         }
+        if path == KEYS_TABLE {
+            let toml::Value::Table(tables) = &value else {
+                bail!("{name}: [{KEYS_TABLE}] is a table of \"schema.table\" = [\"column\"]");
+            };
+            let mut keys = vec![];
+            for (table, columns) in tables {
+                let columns = columns.as_array().and_then(|columns| {
+                    let names = columns.iter().map(|column| column.as_str());
+                    names.collect::<Option<Vec<&str>>>()
+                });
+                let columns = columns.with_context(|| {
+                    format!("{name}: {KEYS_TABLE}.{table}: a list of columns is expected")
+                })?;
+                let plain = |text: &str| !text.contains([',', '=', '+']);
+                ensure!(
+                    plain(table) && columns.iter().all(|column| plain(column)),
+                    "{name}: {KEYS_TABLE}.{table}: names without , = and +"
+                );
+                keys.push(format!("{table}={}", columns.join("+")));
+            }
+            values.insert(KEYS_ENV, keys.join(","));
+            continue;
+        }
         let Some(key) = KEYS.iter().find(|key| key.path == path) else {
             let known: Vec<&str> = KEYS.iter().map(|key| key.path).collect();
             bail!(
-                "{name}: {path} is not a setting. The settings: {}, [{CLIENT_TABLE}]",
+                "{name}: {path} is not a setting. The settings: {}, [{CLIENT_TABLE}], [{KEYS_TABLE}]",
                 known.join(", ")
             );
         };
@@ -173,7 +204,9 @@ pub enum Origin {
 
 fn lookup(name: &str) -> Option<(String, Origin)> {
     debug_assert!(
-        name == CLIENT_ENV || ENV_ONLY.contains(&name) || KEYS.iter().any(|key| key.env == name),
+        [CLIENT_ENV, KEYS_ENV].contains(&name)
+            || ENV_ONLY.contains(&name)
+            || KEYS.iter().any(|key| key.env == name),
         "{name} is not in the list of settings"
     );
     if let Ok(value) = env::var(name) {
@@ -249,6 +282,7 @@ pub fn print() {
     for key in KEYS {
         show(key.path, key.env, key.default);
     }
+    show(KEYS_TABLE, KEYS_ENV, "");
     // The client's settings can hold passwords (sasl.password): names only.
     let client = get(CLIENT_ENV).unwrap_or_default();
     let names: Vec<&str> = client
@@ -282,6 +316,10 @@ batch_rows = 200
 [sink.kafka]
 int8_as_text = true
 
+[sink.kafka.keys]
+"public.orders" = ["id"]
+"public.lines" = ["order", "n"]
+
 [sink.kafka.client]
 "security.protocol" = "ssl"
 "#,
@@ -293,6 +331,10 @@ int8_as_text = true
         assert_eq!(value("CDC_BATCH_ROWS"), Some("200"));
         assert_eq!(value("CDC_KAFKA_INT8_AS_TEXT"), Some("1"));
         assert_eq!(value("CDC_KAFKA_CLIENT"), Some("security.protocol=ssl"));
+        assert_eq!(
+            value("CDC_KAFKA_KEYS"),
+            Some("public.lines=order+n,public.orders=id")
+        );
         assert_eq!(value("CDC_SINK_URL"), None);
     }
 
@@ -303,6 +345,8 @@ int8_as_text = true
             "[pipelines]\nbatch_rows = 1",
             "batch_rows = 1",
             "[source]\nurl = [1]",
+            "[sink.kafka.keys]\n\"public.a\" = \"id\"",
+            "[sink.kafka.keys]\n\"public.a\" = [1]",
             "[source\nurl = 1",
         ] {
             assert!(parse("f.toml", wrong).is_err(), "{wrong}");

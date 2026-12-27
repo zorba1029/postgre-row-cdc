@@ -259,12 +259,13 @@ impl Writer {
         topic: &str,
         partition: i32,
         key: Option<&[u8]>,
-        value: &[u8],
+        value: Option<&[u8]>,
         headers: &[(&str, &str)],
     ) -> Result<(), KafkaError> {
-        let mut record = BaseRecord::<[u8], [u8]>::to(topic)
-            .partition(partition)
-            .payload(value);
+        let mut record = BaseRecord::<[u8], [u8]>::to(topic).partition(partition);
+        if let Some(value) = value {
+            record = record.payload(value);
+        }
         if let Some(key) = key {
             record = record.key(key);
         }
@@ -433,6 +434,13 @@ struct Source {
     written: usize,
 }
 
+/// The columns of a key, for a message.
+fn said(columns: Option<&[String]>) -> String {
+    columns.map_or("no key".to_owned(), |columns| {
+        format!("({})", columns.join(", "))
+    })
+}
+
 fn op_name(op: Op) -> &'static str {
     match op {
         Op::Insert => "INSERT",
@@ -537,10 +545,24 @@ impl KafkaSink {
                 newest.insert(relation.oid, (relation, number));
             }
         }
+        // A table the sink knows keeps the key it has: with another one, or one more or less,
+        // the changes of a row would be in two partitions and in no order.
+        for (schema, name) in tables.values() {
+            let (was, is) = (found.keys.of(schema, name), config.keys.of(schema, name));
+            if was != is {
+                return Err(Error::fatal(format!(
+                    "the records of {schema}.{name} are in this sink with the key {}, and are \
+                     to have {} now: the key of a table a sink has events of cannot be changed",
+                    said(was),
+                    said(is)
+                )));
+            }
+        }
         let versions = Versions::new(newest.into_values());
         let record = Position {
             owner: claim.owner().to_owned(),
             generation: found.generation + 1,
+            keys: config.keys.clone(),
             ..found
         };
         // The position stays; the record says who holds the sink from now on.
@@ -551,7 +573,7 @@ impl KafkaSink {
                 &config.checkpoint_topic(),
                 0,
                 Some(slot().as_bytes()),
-                &record.to_bytes(),
+                Some(&record.to_bytes()),
                 &[],
             )
             .await
@@ -662,7 +684,7 @@ impl KafkaSink {
         topic: &str,
         partition: i32,
         key: Option<&[u8]>,
-        value: &[u8],
+        value: Option<&[u8]>,
         headers: &[(&str, &str)],
     ) -> Result<(), Error> {
         let began = self.stages.begin();
@@ -798,8 +820,14 @@ impl KafkaSink {
         for new in self.versions.take_unsent() {
             let record = self.encoder.schema(&new)?;
             let topic = self.config.schemas_topic();
-            self.send(&topic, 0, record.key.as_deref(), &record.value, &[])
-                .await?;
+            self.send(
+                &topic,
+                0,
+                record.key.as_deref(),
+                record.value.as_deref(),
+                &[],
+            )
+            .await?;
             let r = &new.relation;
             info!(
                 table = %format_args!("{}.{}", r.schema, r.name),
@@ -811,35 +839,42 @@ impl KafkaSink {
         }
         let (topic, partitions) = self.table(&row.relation).await?;
         let began = self.stages.begin();
-        let record = self.encoder.encode(&row, version)?;
+        let records = self.encoder.encode(&row, version)?;
         self.stages.end(cdc_core::Stage::Encode, began);
         // The key of the event, by which a consumer recognises one it has seen (S4), for
         // those that do not read the value.
         let (position, index) = (lsn(row.position), row.index.to_string());
-        let headers = [("lsn", position.as_str()), ("index", index.as_str())];
-        let partition = match (row.op, record.key.as_deref()) {
+        let mut partition = -1;
+        for (part, record) in records.iter().enumerate() {
+            let (key, value) = (record.key.as_deref(), record.value.as_deref());
+            let part = part.to_string();
+            let headers = [
+                ("lsn", position.as_str()),
+                ("index", index.as_str()),
+                // Which record of the event it is, when it is not the first.
+                ("part", part.as_str()),
+            ];
+            let headers = match part.as_str() {
+                "0" => &headers[..2],
+                _ => &headers[..],
+            };
             // Every partition gets one: whichever a consumer reads, the table was emptied
             // between the changes before and the changes after, or what it holds of the
             // table is to be dropped (`SNAPSHOT_BEGIN`) and is complete (`SNAPSHOT_END`).
-            (Op::Truncate { .. } | Op::SnapshotBegin | Op::SnapshotEnd, _) => {
+            if matches!(
+                row.op,
+                Op::Truncate { .. } | Op::SnapshotBegin | Op::SnapshotEnd
+            ) {
                 for partition in 0..partitions {
-                    self.send(&topic, partition, None, &record.value, &headers)
-                        .await?;
+                    self.send(&topic, partition, None, value, headers).await?;
                 }
-                -1
+                continue;
             }
-            (_, Some(key)) => {
-                let partition = partition_of(key, partitions);
-                self.send(&topic, partition, Some(key), &record.value, &headers)
-                    .await?;
-                partition
-            }
-            // Nothing names the row, so nothing keeps its changes together but one partition.
-            (_, None) => {
-                self.send(&topic, 0, None, &record.value, &headers).await?;
-                0
-            }
-        };
+            // Without a key nothing names the row, so nothing keeps its changes together
+            // but one partition.
+            partition = key.map_or(0, |key| partition_of(key, partitions));
+            self.send(&topic, partition, key, value, headers).await?;
+        }
         if let Some(source) = self.sources.last_mut() {
             source.written += 1;
         }
@@ -866,8 +901,14 @@ impl KafkaSink {
             ..self.record.clone()
         };
         let topic = self.config.checkpoint_topic();
-        self.send(&topic, 0, Some(slot().as_bytes()), &record.to_bytes(), &[])
-            .await?;
+        self.send(
+            &topic,
+            0,
+            Some(slot().as_bytes()),
+            Some(&record.to_bytes()),
+            &[],
+        )
+        .await?;
         let began = self.stages.begin();
         self.writer.delivered().await;
         self.stages.end(cdc_core::Stage::Exchange, began);
@@ -933,7 +974,7 @@ impl KafkaSink {
                 &topic,
                 0,
                 Some(&progress::key(oid)),
-                &record.to_bytes(),
+                Some(&record.to_bytes()),
                 &[],
             )
             .await?;
@@ -1035,7 +1076,7 @@ pub async fn initialise(
             &checkpoint,
             0,
             Some(slot().as_bytes()),
-            &record.to_bytes(),
+            Some(&record.to_bytes()),
             &[],
         )
         .await

@@ -73,6 +73,7 @@ async fn open(config: &Arc<Config>, again: bool) -> KafkaSink {
                 source: true,
                 int8_as_text: false,
             },
+            ..JsonEncoder::default()
         };
         let start = match stored(config.clone()).await {
             Ok(Some(position)) => position.lsn,

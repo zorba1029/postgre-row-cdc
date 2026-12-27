@@ -80,6 +80,8 @@ listen = "127.0.0.1:9187"
 | `snapshot.mode`, `snapshot.chunk_blocks`, `snapshot.workers`, `snapshot.start_secs` | `CDC_SNAPSHOT`, `CDC_SNAPSHOT_CHUNK_BLOCKS`, `CDC_SNAPSHOT_WORKERS`, `CDC_SNAPSHOT_START_SECS` | `initial`, 512, 4, 300 | 스냅샷 |
 | `sink.postgres.insert_rows` | `CDC_SINK_INSERT_ROWS` | 2000 | PostgreSQL Sink가 한 번에 보내는 행 수. 이보다 큰 트랜잭션은 이만큼마다 왕복 한 번이 든다. Sink까지의 왕복이 길면(수십 ms) 5000 이상으로 올린다: 20 ms에서 50만 행 트랜잭션이 2,000일 때 초당 약 3.8만 행, 5,000일 때 약 5.7만 행이었다. 메모리에 그만큼의 행을 둔다(행이 수십 kB이면 낮춘다) |
 | `sink.kafka.*` | `CDC_KAFKA_PARTITIONS` 등 | `cdc config` 참조 | Kafka Sink |
+| `sink.kafka.tombstones` | `CDC_KAFKA_TOMBSTONES` | 0 | 1이면 키가 있는 DELETE 뒤에 같은 키의 삭제 표식(값이 null인 레코드)을 쓴다 |
+| `sink.kafka.keys` | `CDC_KAFKA_KEYS=스키마.테이블=컬럼+컬럼,…` | 없음 | 식별자가 `FULL`, `NOTHING`인 테이블의 레코드 키. 파일에서는 `"public.orders" = ["id"]` |
 | `sink.kafka.client` | `CDC_KAFKA_CLIENT=이름=값,…` | 없음 | Kafka 클라이언트 설정 |
 | `admin.listen` | `CDC_ADMIN_LISTEN` | 없음(듣지 않음) | `/metrics`, `/status`, `/health`의 주소 |
 | `log.format` | `CDC_LOG_FORMAT` | `text` | `json`이면 한 줄에 JSON 객체 하나 |
@@ -188,6 +190,8 @@ verifier state --online --kafka
 ## 8. 올릴 때
 
 - PostgreSQL 15–19에서 확인했다(원본과 Sink가 같은 버전). Kafka는 Apache Kafka 4.4.0의 브로커 하나와, 브로커 세 대(KRaft, 조정자 겸용, 토픽의 복제 3, `min.insync.replicas=2`)에서 확인했다(`make kafka-cluster`).
+- `sink.kafka.keys`는 테이블의 첫 이벤트가 Sink에 들어가기 전에 정한다. 그 뒤에 더하거나 빼거나 바꾸면 시작이 거부된다(`cannot be changed`): 한 행의 변경이 두 파티션으로 갈라지기 때문이다. 지정한 컬럼이 테이블에 없으면 그 테이블의 첫 변경에서 파이프라인이 끝난다. 식별자가 키를 정하는 테이블(`DEFAULT`, `USING INDEX`)에서는 쓰이지 않는다. 지정한 컬럼이 행마다 유일한지는 확인하지 않는다.
+- 삭제 표식의 헤더는 `lsn`, `index`(그 DELETE와 같다)와 `part=1`이다. `sink.kafka.tombstones`는 언제든 바꿀 수 있다. 이 엔진이 만드는 토픽은 압축(compaction)하지 않으므로, 표식으로 옛 레코드를 지우려면 토픽의 `cleanup.policy`를 직접 바꾼다. 모든 DELETE에 표식이 있는지는 `VERIFIER_KAFKA_TOMBSTONES=1 verifier kafka`가 검사한다.
 - `sink.kafka.replication`은 `cdc setup sink`가 만드는 토픽과 파이프라인이 테이블마다 만드는 토픽에 같이 쓰인다. 초기화한 뒤에 클러스터의 브로커 수보다 큰 값으로 바꾸면 새 테이블의 토픽을 만들지 못하고 다시 시도만 한다.
 - 브로커의 힙은 파티션 수에 맞춘다. 검사에서 힙 512 MB의 브로커는 토픽 약 700개(파티션 약 2,100개, 복제 3)에서 `OutOfMemoryError`로 끝났다. 테이블마다 토픽이 하나다.
 - 빌드에는 perl이 필요하다(Kafka 클라이언트의 TLS를 위해 OpenSSL을 소스에서 빌드한다).

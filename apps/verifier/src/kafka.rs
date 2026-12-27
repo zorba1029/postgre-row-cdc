@@ -17,6 +17,9 @@
 //! - nothing of the stream is committed beyond the position the sink recorded (`ahead`),
 //!   and that position never moved back (`position_back`); the events of a snapshot are
 //!   at the position before the one it was made at, which the stream may not have reached;
+//! - a tombstone (a record without a value) comes right after the DELETE of its key, in the
+//!   same partition and with the same `lsn` and `index` (`tombstone_stray`); with
+//!   `VERIFIER_KAFKA_TOMBSTONES=1` every DELETE with a key has one (`tombstone_missing`);
 //! - a schema version is recorded once (`schema_twice`);
 //! - read without regard to transactions, an event that is in the log more than once has
 //!   the same bytes each time (`changed`).
@@ -224,9 +227,27 @@ struct Record {
     partition: i32,
     offset: i64,
     key: Option<Vec<u8>>,
-    value: Vec<u8>,
+    /// `None`: a tombstone.
+    value: Option<Vec<u8>>,
     /// The headers `lsn` and `index`, if they are there and are text.
     headers: (Option<String>, Option<String>),
+    /// The header `part`: which record of its event it is, if it is not the first.
+    part: Option<String>,
+}
+
+impl Record {
+    fn value(&self) -> &[u8] {
+        self.value.as_deref().unwrap_or_default()
+    }
+
+    /// The event the headers name.
+    fn named(&self) -> Option<(u64, u64)> {
+        let (lsn, index) = &self.headers;
+        Some((
+            parse_lsn(lsn.as_deref()?).ok()?,
+            index.as_deref()?.parse().ok()?,
+        ))
+    }
 }
 
 fn record(message: &BorrowedMessage<'_>) -> Record {
@@ -239,8 +260,9 @@ fn record(message: &BorrowedMessage<'_>) -> Record {
         partition: message.partition(),
         offset: message.offset(),
         key: message.key().map(<[u8]>::to_vec),
-        value: message.payload().unwrap_or_default().to_vec(),
+        value: message.payload().map(<[u8]>::to_vec),
         headers: (header("lsn"), header("index")),
+        part: header("part"),
     }
 }
 
@@ -323,6 +345,8 @@ pub struct Outcome {
     records: usize,
     /// and the events they are: a TRUNCATE is one event in every partition.
     events: usize,
+    /// Committed tombstones; they are not counted as records.
+    tombstones: usize,
     schemas: usize,
     position: String,
     /// Records in the log that no consumer of committed records is given.
@@ -335,7 +359,7 @@ pub struct Outcome {
     examples: Vec<String>,
 }
 
-const KINDS: [&str; 12] = [
+const KINDS: [&str; 14] = [
     "duplicated",
     "misordered",
     "misplaced",
@@ -343,6 +367,8 @@ const KINDS: [&str; 12] = [
     "truncate_copies",
     "snapshot_copies",
     "malformed",
+    "tombstone_missing",
+    "tombstone_stray",
     "ahead",
     "position_back",
     "schema_twice",
@@ -371,11 +397,12 @@ impl fmt::Display for Outcome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "kafka topics={} partitions={} records={} events={} schemas={} position={} uncommitted={}",
+            "kafka topics={} partitions={} records={} events={} tombstones={} schemas={} position={} uncommitted={}",
             self.topics,
             self.partitions,
             self.records,
             self.events,
+            self.tombstones,
             self.schemas,
             self.position,
             self.uncommitted
@@ -407,8 +434,31 @@ struct Event {
     row: String,
     /// The topic its table belongs in.
     topic: String,
-    /// The key the value names; `Null` for none.
+    /// The key its record is to have: the one the value names, or the columns that were
+    /// chosen for the table. `Null` for none.
     key: Value,
+    delete: bool,
+}
+
+/// The columns that were chosen to key tables whose identity names none, by schema and
+/// table, as the position record has them.
+type Keys = BTreeMap<(String, String), Vec<String>>;
+
+fn chosen(position: &Value) -> Result<Keys> {
+    let mut keys = Keys::new();
+    for one in position["keys"].as_array().into_iter().flatten() {
+        let text = |value: &Value| value.as_str().map(str::to_owned);
+        let columns = one["columns"].as_array().context("keys: columns")?;
+        let columns: Option<Vec<String>> = columns.iter().map(text).collect();
+        keys.insert(
+            (
+                text(&one["schema"]).context("keys: schema")?,
+                text(&one["table"]).context("keys: table")?,
+            ),
+            columns.context("keys: columns")?,
+        );
+    }
+    Ok(keys)
 }
 
 /// A field of COPY's text format.
@@ -426,7 +476,7 @@ fn field(text: &str) -> String {
     out
 }
 
-fn event(sink: &Sink, value: &[u8]) -> Result<Event> {
+fn event(sink: &Sink, keys: &Keys, value: &[u8]) -> Result<Event> {
     let mut value: Value = serde_json::from_slice(value).context("the value is not JSON")?;
     let source = value
         .as_object_mut()
@@ -452,6 +502,24 @@ fn event(sink: &Sink, value: &[u8]) -> Result<Event> {
         "SNAPSHOT_BEGIN" | "SNAPSHOT_END" => Some("snapshot_copies"),
         _ => None,
     };
+    let delete = op == "DELETE";
+    let table = (text("schema")?.to_owned(), text("table")?.to_owned());
+    let key = match (&value["key"], keys.get(&table)) {
+        (Value::Null, Some(columns)) if everywhere.is_none() => {
+            // The row as it was before the change, if there was one.
+            let row = match &value["before"] {
+                Value::Null => &value["after"],
+                before => before,
+            };
+            let mut key = serde_json::Map::new();
+            for column in columns {
+                let value = row.get(column).with_context(|| format!("key: {column}"))?;
+                key.insert(column.clone(), value.clone());
+            }
+            Value::Object(key)
+        }
+        (key, _) => key.clone(),
+    };
     let of_snapshot = matches!(op, "READ" | "SNAPSHOT_BEGIN" | "SNAPSHOT_END");
     let xid = match &source["xid"] {
         Value::Null => "\\N".to_owned(),
@@ -473,8 +541,9 @@ fn event(sink: &Sink, value: &[u8]) -> Result<Event> {
         everywhere,
         of_snapshot,
         row,
-        topic: sink.table(text("schema")?, text("table")?),
-        key: value["key"].clone(),
+        topic: sink.table(&table.0, &table.1),
+        key,
+        delete,
     })
 }
 
@@ -538,14 +607,14 @@ fn store(copy: &mut Client, table: &str, rows: &str) -> Result<()> {
 }
 
 /// The position records in order: the last one is the sink's position.
-fn position(sink: &Sink, records: &[Record], outcome: &mut Outcome) -> Result<(u64, String)> {
+fn position(sink: &Sink, records: &[Record], outcome: &mut Outcome) -> Result<(u64, String, Keys)> {
     let mut last: Option<(u64, i64, Value)> = None;
     for record in records {
         if record.key.as_deref() != Some(slot().as_bytes()) {
             continue;
         }
         let value: Value =
-            serde_json::from_slice(&record.value).context("a position record is not JSON")?;
+            serde_json::from_slice(record.value()).context("a position record is not JSON")?;
         let at = parse_lsn(value["lsn"].as_str().context("position: lsn")?)?;
         let generation = value["generation"]
             .as_i64()
@@ -587,7 +656,7 @@ fn position(sink: &Sink, records: &[Record], outcome: &mut Outcome) -> Result<(u
         lsn(at),
         field(text("owner")?)
     );
-    Ok((at, row))
+    Ok((at, row, chosen(&value)?))
 }
 
 /// The record of snapshots as rows of the copy: of each table the newest record.
@@ -595,7 +664,7 @@ fn snapshots(topic: &str, records: &[Record], outcome: &mut Outcome) -> String {
     let mut newest: BTreeMap<u64, String> = BTreeMap::new();
     for record in records {
         let row = || -> Result<(u64, String)> {
-            let value: Value = serde_json::from_slice(&record.value).context("not JSON")?;
+            let value: Value = serde_json::from_slice(record.value()).context("not JSON")?;
             let oid = value["relation_oid"].as_u64().context("relation_oid")?;
             ensure!(
                 record.key.as_deref() == Some(oid.to_string().as_bytes()),
@@ -646,7 +715,7 @@ fn schemas(records: &[Record], outcome: &mut Outcome) -> Result<String> {
     let mut rows = String::new();
     for record in records {
         let value: Value =
-            serde_json::from_slice(&record.value).context("a schema version is not JSON")?;
+            serde_json::from_slice(record.value()).context("a schema version is not JSON")?;
         let number = |name: &str| {
             value[name]
                 .as_i64()
@@ -711,6 +780,11 @@ struct Table<'a> {
     /// The sink is written to meanwhile: what committed after the position that was read
     /// is not damage, and is left out of the copy.
     online: bool,
+    keys: &'a Keys,
+    /// Every DELETE with a key has a tombstone.
+    tombstones: bool,
+    /// The DELETE a partition gave last, until its tombstone or another record comes.
+    deleted: HashMap<i32, ((u64, u64), Vec<u8>)>,
     /// Where each key was read,
     homes: HashMap<Vec<u8>, i32>,
     /// in which partitions each event that every partition gets, and what it is,
@@ -722,13 +796,23 @@ struct Table<'a> {
 }
 
 impl<'a> Table<'a> {
-    fn new(sink: &'a Sink, topic: &'a str, partitions: i32, position: u64, online: bool) -> Self {
+    fn new(
+        sink: &'a Sink,
+        topic: &'a str,
+        partitions: i32,
+        position: u64,
+        online: bool,
+        keys: &'a Keys,
+    ) -> Self {
         Self {
             sink,
             topic,
             partitions,
             position,
             online,
+            keys,
+            tombstones: std::env::var("VERIFIER_KAFKA_TOMBSTONES").is_ok_and(|v| v == "1"),
+            deleted: HashMap::new(),
             homes: HashMap::new(),
             everywhere: BTreeMap::new(),
             seen: HashSet::new(),
@@ -736,11 +820,59 @@ impl<'a> Table<'a> {
         }
     }
 
+    /// A DELETE whose tombstone did not come right after it.
+    fn left(&self, deleted: ((u64, u64), Vec<u8>), partition: i32, outcome: &mut Outcome) {
+        if self.tombstones {
+            let ((at, index), key) = deleted;
+            outcome.found("tombstone_missing", || {
+                format!(
+                    "{} [{partition}]: {}#{index}, the DELETE of {}",
+                    self.topic,
+                    lsn(at),
+                    String::from_utf8_lossy(&key)
+                )
+            });
+        }
+    }
+
+    /// Checks a record without a value.
+    fn tombstone(&mut self, record: &Record, outcome: &mut Outcome) {
+        let named = record.named();
+        if self.online && named.is_some_and(|(at, _)| at >= self.position) {
+            outcome.later += 1;
+            return;
+        }
+        outcome.tombstones += 1;
+        let before = self.deleted.remove(&record.partition);
+        let follows = record.part.as_deref() == Some("1")
+            && before
+                .as_ref()
+                .is_some_and(|(id, key)| Some(*id) == named && Some(key) == record.key.as_ref());
+        if !follows {
+            outcome.found("tombstone_stray", || {
+                format!(
+                    "{} [{}] offset {}: of the key {:?}, with the headers {:?}",
+                    self.topic,
+                    record.partition,
+                    record.offset,
+                    record.key.as_deref().map(String::from_utf8_lossy),
+                    record.headers
+                )
+            });
+            if let Some(deleted) = before {
+                self.left(deleted, record.partition, outcome);
+            }
+        }
+    }
+
     /// Checks one record and adds its event to the copy.
     fn record(&mut self, record: &Record, copied: &mut Copied, outcome: &mut Outcome) {
+        if record.value.is_none() {
+            return self.tombstone(record, outcome);
+        }
         let topic = self.topic;
         let place = format!("{topic} [{}] offset {}", record.partition, record.offset);
-        let event = match event(self.sink, &record.value) {
+        let event = match event(self.sink, self.keys, record.value()) {
             Ok(event) => event,
             Err(e) => {
                 outcome.found("malformed", || format!("{place}: {e:#}"));
@@ -756,6 +888,12 @@ impl<'a> Table<'a> {
             return;
         }
         outcome.records += 1;
+        if let Some(deleted) = self.deleted.remove(&record.partition) {
+            self.left(deleted, record.partition, outcome);
+        }
+        if let (true, Some(key)) = (event.delete, &record.key) {
+            self.deleted.insert(record.partition, (id, key.clone()));
+        }
 
         // The record is what its value says.
         let key: Option<Value> = record
@@ -772,9 +910,12 @@ impl<'a> Table<'a> {
                     record.key.as_deref().map(String::from_utf8_lossy)
                 )
             });
-        } else if record.headers != headers {
+        } else if record.headers != headers || record.part.is_some() {
             outcome.found("malformed", || {
-                format!("{place}: {name} has the headers {:?}", record.headers)
+                format!(
+                    "{place}: {name} has the headers {:?} part {:?}",
+                    record.headers, record.part
+                )
             });
         } else if event.topic != topic {
             outcome.found("malformed", || {
@@ -850,7 +991,10 @@ impl<'a> Table<'a> {
     }
 
     /// After the last record: a TRUNCATE and a marker of a snapshot are in every partition.
-    fn finish(self, outcome: &mut Outcome) {
+    fn finish(mut self, outcome: &mut Outcome) {
+        for (partition, deleted) in std::mem::take(&mut self.deleted) {
+            self.left(deleted, partition, outcome);
+        }
         let (topic, partitions) = (self.topic, self.partitions);
         let everywhere: Vec<i32> = (0..partitions).collect();
         for ((at, index), (kind, mut found)) in self.everywhere {
@@ -872,19 +1016,26 @@ impl<'a> Table<'a> {
 #[derive(Default)]
 struct Everything {
     /// The content of the first copy of each event of each partition.
-    first: HashMap<(i32, u64, u64), u64>,
+    first: HashMap<(i32, u64, u64, bool), u64>,
 }
 
 impl Everything {
     fn record(&mut self, sink: &Sink, topic: &str, record: &Record, outcome: &mut Outcome) {
-        let Ok(event) = event(sink, &record.value) else {
+        let tombstone = record.value.is_none();
+        let named = match tombstone {
+            true => record.named(),
+            false => event(sink, &Keys::new(), record.value())
+                .ok()
+                .map(|event| (event.lsn, event.index)),
+        };
+        let Some((at, index)) = named else {
             // A record nobody can read is reported where it is committed.
             return;
         };
         let content = content(record);
         let before = *self
             .first
-            .entry((record.partition, event.lsn, event.index))
+            .entry((record.partition, at, index, tombstone))
             .or_insert(content);
         if before != content {
             outcome.found("changed", || {
@@ -892,8 +1043,8 @@ impl Everything {
                     "{topic} [{}] offset {}: {}#{} differs from its first copy",
                     record.partition,
                     record.offset,
-                    lsn(event.lsn),
-                    event.index
+                    lsn(at),
+                    index
                 )
             });
         }
@@ -924,7 +1075,7 @@ pub fn position_line(url: &str) -> Result<String> {
     for from in [low.max(end - WINDOW), low] {
         read(&sink, true, &topic, &[(from, end)], |record| {
             if record.key.as_deref() == Some(slot().as_bytes()) {
-                newest = Some(record.value);
+                newest = record.value;
             }
             Ok(())
         })?;
@@ -966,7 +1117,7 @@ fn limits(sink: &Sink, topics: &BTreeMap<String, i32>) -> Result<(Limits, Vec<St
 }
 
 /// The position record that a consumer of committed records reads last now.
-fn position_now(sink: &Sink, outcome: &mut Outcome) -> Result<(u64, String)> {
+fn position_now(sink: &Sink, outcome: &mut Outcome) -> Result<(u64, String, Keys)> {
     let topic = sink.checkpoint();
     let ends = ends(&consumer(sink, true)?, &topic, 1)?;
     position(sink, &read_all(sink, &topic, &ends)?, outcome)
@@ -991,7 +1142,7 @@ pub fn run(url: &str, copy: &mut Client, online: Option<Duration>) -> Result<Out
     };
 
     let started = Instant::now();
-    let (limits, at, checkpoint_row) = match online {
+    let (limits, at, checkpoint_row, keys) = match online {
         // Where each partition ends for a consumer of committed records, and where its log
         // ends. They differ while a transaction is open: what follows it is not readable
         // yet, so a comparison now would report events as missing that are only late.
@@ -1006,8 +1157,8 @@ pub fn run(url: &str, copy: &mut Client, online: Option<Duration>) -> Result<Out
                 open.join(", ")
             );
             let records = read_all(&sink, &checkpoint, &limits[&checkpoint].0)?;
-            let (at, row) = position(&sink, &records, &mut outcome)?;
-            (limits, at, row)
+            let (at, row, keys) = position(&sink, &records, &mut outcome)?;
+            (limits, at, row, keys)
         }
         // A position record can be read before the markers of its transaction are written
         // to the partitions of the tables: the broker writes them one partition after the
@@ -1015,21 +1166,21 @@ pub fn run(url: &str, copy: &mut Client, online: Option<Duration>) -> Result<Out
         // (the broker does not let it begin before), or when no transaction is open at all.
         // So: a position, then a later one or a sink at rest, and only then the ends.
         Some(wait) => {
-            let (at, row) = position_now(&sink, &mut outcome)?;
+            let (at, row, keys) = position_now(&sink, &mut outcome)?;
             loop {
                 let (limits, open) = limits(&sink, &topics)?;
                 if open.is_empty() {
                     // The position may have moved before the ends were asked for; what is
                     // beyond the one that was read is left out either way.
                     outcome.online = Some(started.elapsed());
-                    break (limits, at, row);
+                    break (limits, at, row, keys);
                 }
                 if !reached(url, &lsn(at))?.1 {
                     bail!("the position went back from {}", lsn(at));
                 }
                 if reached(url, &lsn(at + 1))?.1 {
                     outcome.online = Some(started.elapsed());
-                    break (self::limits(&sink, &topics)?.0, at, row);
+                    break (self::limits(&sink, &topics)?.0, at, row, keys);
                 }
                 ensure!(
                     started.elapsed() < wait,
@@ -1071,7 +1222,7 @@ pub fn run(url: &str, copy: &mut Client, online: Option<Duration>) -> Result<Out
             continue;
         }
         let (readable, whole) = &limits[topic];
-        let mut table = Table::new(&sink, topic, *partitions, at, online.is_some());
+        let mut table = Table::new(&sink, topic, *partitions, at, online.is_some(), &keys);
         let mut writer = tx.copy_in("COPY public.row_events FROM STDIN")?;
         let committed = read(&sink, true, topic, readable, |record| {
             table.record(&record, &mut copied, &mut outcome);
@@ -1175,7 +1326,7 @@ mod tests {
         let value = br#"{"after":{"id":1,"note":"a\tb\\c"},"before":null,"key":{"id":1},"op":"INSERT",
             "source":{"commit_time":"2026-12-20T05:14:34.975000Z","index":3,"lsn":"0/1ACB110","oid":16412,
                       "schema":"public","schema_version":2,"table":"orders","xid":2105},"v":2}"#;
-        let event = event(&sink, value).unwrap();
+        let event = event(&sink, &Keys::new(), value).unwrap();
         assert_eq!(
             (event.lsn, event.index, event.everywhere, event.of_snapshot),
             (0x01AC_B110, 3, None, false)
@@ -1187,8 +1338,8 @@ mod tests {
             "0/1ACB110\t3\t2105\t16412\t2\t2026-12-20T05:14:34.975000Z\t\
              {\"after\":{\"id\":1,\"note\":\"a\\\\tb\\\\\\\\c\"},\"before\":null,\"key\":{\"id\":1},\"op\":\"INSERT\",\"v\":2}\n"
         );
-        assert!(super::event(&sink, br#"{"op":"INSERT"}"#).is_err());
-        assert!(super::event(&sink, b"not json").is_err());
+        assert!(super::event(&sink, &Keys::new(), br#"{"op":"INSERT"}"#).is_err());
+        assert!(super::event(&sink, &Keys::new(), b"not json").is_err());
     }
 
     #[test]
@@ -1200,7 +1351,7 @@ mod tests {
                     "index":{index},"lsn":"0/1ACB10F","oid":16412,"schema":"public","schema_version":1,
                     "table":"orders","xid":null}},"v":2}}"#
             );
-            let event = event(&sink, value.as_bytes()).unwrap();
+            let event = event(&sink, &Keys::new(), value.as_bytes()).unwrap();
             assert!(event
                 .row
                 .starts_with(&format!("0/1ACB10F\t{index}\t\\N\t16412\t1\t\\N\t")));
@@ -1224,8 +1375,9 @@ mod tests {
             partition: 0,
             offset,
             key: Some(key.as_bytes().to_vec()),
-            value: value.as_bytes().to_vec(),
+            value: Some(value.as_bytes().to_vec()),
             headers: (None, None),
+            part: None,
         };
         let records = [
             record(
@@ -1269,5 +1421,99 @@ mod tests {
             .iter()
             .find(|(kind, _)| *kind == "malformed");
         assert_eq!(malformed, Some(&("malformed", 2)));
+    }
+
+    fn outcome() -> Outcome {
+        Outcome {
+            problems: KINDS.iter().map(|kind| (*kind, 0)).collect(),
+            ..Outcome::default()
+        }
+    }
+
+    /// What is reported of these records of one partition of `lab.public.orders`, whose
+    /// events have the key `id` by choice.
+    fn reported(tombstones: bool, records: &[Record]) -> (usize, Vec<(&'static str, usize)>) {
+        let sink = Sink::parse("kafka://h:1/lab").unwrap();
+        let position = serde_json::json!({"keys": [
+            {"schema": "public", "table": "orders", "columns": ["id"]}]});
+        let keys = chosen(&position).unwrap();
+        let (mut outcome, mut copied) = (outcome(), Copied::default());
+        let mut table = Table::new(&sink, "lab.public.orders", 1, 100, false, &keys);
+        table.tombstones = tombstones;
+        for record in records {
+            table.record(record, &mut copied, &mut outcome);
+        }
+        table.finish(&mut outcome);
+        let found = outcome.problems.iter().filter(|(_, count)| *count > 0);
+        (outcome.tombstones, found.copied().collect())
+    }
+
+    fn change(op: &str, index: u64, key: Option<&str>) -> Record {
+        let row = r#"{"id":1,"note":"a"}"#;
+        let (before, after) = match op {
+            "DELETE" => (row, "null"),
+            _ => ("null", row),
+        };
+        let value = format!(
+            r#"{{"after":{after},"before":{before},"key":null,"op":"{op}","source":{{"commit_time":null,
+                "index":{index},"lsn":"0/10","oid":16412,"schema":"public","schema_version":1,
+                "table":"orders","xid":7}},"v":2}}"#
+        );
+        Record {
+            partition: 0,
+            offset: index as i64,
+            key: key.map(|key| key.as_bytes().to_vec()),
+            value: Some(value.into_bytes()),
+            headers: (Some("0/10".into()), Some(index.to_string())),
+            part: None,
+        }
+    }
+
+    fn tombstone(index: u64, key: &str) -> Record {
+        Record {
+            value: None,
+            part: Some("1".into()),
+            ..change("DELETE", index, Some(key))
+        }
+    }
+
+    #[test]
+    fn a_tombstone_comes_right_after_the_delete_of_its_key() {
+        const KEY: &str = r#"{"id":1}"#;
+        let insert = |n| change("INSERT", n, Some(KEY));
+        let delete = |n| change("DELETE", n, Some(KEY));
+        let good = [insert(0), delete(1), tombstone(1, KEY), insert(2)];
+        assert_eq!(reported(true, &good), (1, vec![]));
+        assert_eq!(reported(false, &good), (1, vec![]));
+        // Without one: damage only where every DELETE is to have one.
+        let missing = vec![("tombstone_missing", 1)];
+        assert_eq!(
+            reported(true, &[delete(1), insert(2)]),
+            (0, missing.clone())
+        );
+        assert_eq!(reported(true, &[delete(1)]), (0, missing));
+        assert_eq!(reported(false, &[delete(1), insert(2)]), (0, vec![]));
+        // One that nothing asked for, one twice, one of another event or key.
+        let stray = vec![("tombstone_stray", 1)];
+        assert_eq!(
+            reported(false, &[insert(1), tombstone(1, KEY)]),
+            (1, stray.clone())
+        );
+        let twice = [delete(1), tombstone(1, KEY), tombstone(1, KEY)];
+        assert_eq!(reported(true, &twice), (2, stray.clone()));
+        assert_eq!(
+            reported(false, &[delete(1), tombstone(2, KEY)]),
+            (1, stray.clone())
+        );
+        let other = [delete(1), tombstone(1, r#"{"id":2}"#)];
+        assert_eq!(reported(false, &other), (1, stray));
+    }
+
+    #[test]
+    fn a_table_with_a_chosen_key_has_it_in_every_record() {
+        let malformed = vec![("malformed", 1)];
+        assert_eq!(reported(false, &[change("INSERT", 1, None)]).1, malformed);
+        let other = change("DELETE", 1, Some(r#"{"id":2}"#));
+        assert_eq!(reported(false, &[other]).1, malformed);
     }
 }
