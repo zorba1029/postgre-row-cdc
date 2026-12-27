@@ -25,7 +25,7 @@ The spec describes the target and the dev-log what was built; where they differ,
 ## Commands
 
 ```sh
-make check           # fmt --check, clippy -D warnings, unit tests, scripts/check-deps.sh. No database needed
+make check           # fmt --check, clippy -D warnings, unit tests, scripts/check-deps.sh, scripts/check-experiments.sh (clippy on the experiments that are workspaces of their own). No database needed
 make sim             # deterministic simulation with faults: SEEDS=5000 START=1 (release build). No database needed
 make build           # cargo build --locked --workspace --bins  ->  target/debug/{cdc,producer,verifier}
 make up              # the lab: source on 127.0.0.1:55432, sink on 127.0.0.1:55436 (Docker Compose)
@@ -103,7 +103,9 @@ apps/cdc         CLI, the settings file (config.rs), signal handling, PgConnecto
 apps/producer    order generator; `load`: the seeded workload (plan.rs) and its journal (load.rs)
 apps/verifier    state, events, journal and schemas: the sink against the source; `kafka`: a Kafka sink read and
                  copied for them; shares no code with the pipeline
-experiments/kafka-contract   Sink and Connector on Kafka, its own workspace
+experiments/kafka-contract   Sink and Connector on Kafka, its own workspace; uses cdc-core, cdc-engine, cdc-json and
+                 cdc-telemetry by path, so a change of theirs can break it: `make check` builds it, only
+                 `make kafka-contract` runs it
 ```
 
 Dependency direction is a rule, not a habit (`scripts/check-deps.sh`, part of `make check`):

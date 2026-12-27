@@ -16,7 +16,7 @@ use crate::{
 };
 use cdc_core::{
     lsn, parse_lsn, Error, Lsn, Old, RowEvent, Sink, SinkState, SourceId, TxInfo, Value as Cell,
-    SLOT,
+    DEFAULT_SLOT,
 };
 use rdkafka::{
     consumer::{BaseConsumer, Consumer, ConsumerContext},
@@ -390,7 +390,7 @@ impl KafkaSink {
         })
         .to_string();
         let topic = self.config.checkpoint_topic();
-        self.send(&topic, 0, SLOT, &value, &[]).await
+        self.send(&topic, 0, DEFAULT_SLOT, &value, &[]).await
     }
 }
 
@@ -398,6 +398,12 @@ impl Sink for KafkaSink {
     async fn write(&mut self, event: RowEvent) -> Result<(), Error> {
         self.begin()?;
         let written = self.stats.events.load(Ordering::Relaxed);
+        if written == 0 {
+            // `run.sh` (i6) stops the broker at this line: the engine reads the start state
+            // once more between the opening of the sink and the stream, so "sink opened"
+            // is too early for a broker that is to be away while events are written.
+            info!("the first event is being written");
+        }
         if self.config.faults.crash_after_writes == Some(written) {
             warn!(written, "injected crash");
             std::process::exit(86);
@@ -610,7 +616,7 @@ pub async fn stored(config: Arc<Config>) -> Result<Stored, Error> {
         let mut last: Option<Vec<u8>> = None;
         let mut records = 0;
         read_all(&config, &config.checkpoint_topic(), true, |message| {
-            if message.key() == Some(SLOT.as_bytes()) {
+            if message.key() == Some(DEFAULT_SLOT.as_bytes()) {
                 last = message.payload().map(<[u8]>::to_vec);
                 records += 1;
             }
@@ -660,7 +666,7 @@ pub async fn initialise(config: Arc<Config>) -> Result<(), Error> {
 pub fn event(shape: &Shape, transaction: u64, row: u64) -> RowEvent {
     RowEvent {
         position: Shape::commit_lsn(transaction),
-        index: row as u64,
+        index: row,
         tx: Some(TxInfo {
             xid: 1000 + transaction as u32,
             commit_time: Shape::commit_time(transaction),

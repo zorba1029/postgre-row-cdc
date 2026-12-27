@@ -1611,6 +1611,44 @@ PASS  snapshot: a SNAPSHOT_END that is in one partition only is reported: snapsh
 ALL PASS: contract new setup events crash batch one multi load damage snapshot
 ```
 
+## 병합 뒤: `make kafka-contract` (2026-12-27, 브랜치 `fix-experiments-build`)
+
+빌드만 고친 상태. 종료 코드 2, PASS 18줄 뒤에:
+
+```
+FAIL  i6: write never had to wait; the limit was not reached
+```
+
+`i6`이 브로커를 멈추는 시점을 고친 뒤. 종료 코드 0:
+
+```
+PASS  S1 (1 partition(s)): 198 commits were confirmed up to 1/31D000, then the broker was killed; after its restart the checkpoint is 1/31D000 and nothing up to 1/31D000 is missing; the rest arrived on the next run
+PASS  S2 pipeline killed (1 partition(s)): of 150000 events written, 147358 were in the topic; none visible as committed; in each partition they are the first events, without holes; first events of the whole batch: true; after the restart every event is committed once
+PASS  S2 broker killed (1 partition(s)): 1200000 events, broker killed after 2 s and started 3 s later; pipeline restarts: 3; every event committed once, 0 left over from interrupted batches
+PASS  S3/S5 (1 partition(s)): no topic and an empty topic read as uninitialised and the run is refused; after setup and a run the last committed record of the checkpoint topic is the position
+PASS  S6 (1 partition(s)): a second pipeline opened the sink; the first ended with 'superseded' and did not open the sink again (restarts it began before it knew: 1); every event committed once
+PASS  S6 start position (1 partition(s)): without comparing the position after opening, 3845 events were committed twice; with the comparison the second pipeline noticed, started again, and every event is committed once
+PASS  S4 (1 partition(s)): 6062 events are in the topic twice (one copy aborted); every copy equals the first; keeping the first of each key gives all 300000 events in order; a consumer that reads committed messages only sees each once
+PASS  discard (1 partition(s)): 1000 events written and discarded stay in the topic as aborted; committed readers never see them; the same events sent again are committed once
+PASS  abandoned commit (1 partition(s)): 3 commits were given up while the call went on; pipeline restarts: 3; position moved before opening: 0 time(s); every event committed once
+PASS  S1 (3 partition(s)): 222 commits were confirmed up to 1/353000, then the broker was killed; after its restart the checkpoint is 1/353000 and nothing up to 1/353000 is missing; the rest arrived on the next run
+PASS  S2 pipeline killed (3 partition(s)): of 150000 events written, 148117 were in the topic; none visible as committed; in each partition they are the first events, without holes; first events of the whole batch: false; after the restart every event is committed once
+PASS  S2 broker killed (3 partition(s)): 1200000 events, broker killed after 2 s and started 3 s later; pipeline restarts: 0; every event committed once, 0 left over from interrupted batches
+PASS  S3/S5 (3 partition(s)): no topic and an empty topic read as uninitialised and the run is refused; after setup and a run the last committed record of the checkpoint topic is the position
+PASS  S6 (3 partition(s)): a second pipeline opened the sink; the first ended with 'superseded' and did not open the sink again (restarts it began before it knew: 1); every event committed once
+PASS  S6 start position (3 partition(s)): without comparing the position after opening, 4540 events were committed twice; with the comparison the second pipeline noticed, started again, and every event is committed once
+PASS  S4 (3 partition(s)): 6546 events are in the topic twice (one copy aborted); every copy equals the first; keeping the first of each key gives all 300000 events in order; a consumer that reads committed messages only sees each once
+PASS  discard (3 partition(s)): 1000 events written and discarded stay in the topic as aborted; committed readers never see them; the same events sent again are committed once
+PASS  abandoned commit (3 partition(s)): 3 commits were given up while the call went on; pipeline restarts: 3; position moved before opening: 0 time(s); every event committed once
+PASS  I6: one transaction of 3000000 rows (about 1.1 GB of messages), broker paused for 10 s right after the start, client queue limited to 32 MB: peak RSS 102 MB, write waited 4012 times, every event committed once
+PASS  errors, broker down: transient; 1 restart(s), then every event committed once
+PASS  errors, event topic missing: fatal after 13 s, no restart
+PASS  errors, event larger than the client's message.max.bytes: fatal, no restart
+PASS  errors, event larger than the topic's max.message.bytes: fatal, no restart
+PASS  errors, transaction timed out by the broker: transient; 1 restart(s), then every event committed once
+DONE: s1 s2 s3 s4 i6 cost discard errors (partitions: 1 3)
+```
+
 ## CI
 
 | 커밋 | 실행 | 결과 |
