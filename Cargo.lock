@@ -145,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "cdc"
-version = "1.0.0-rc.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "cdc-core",
@@ -171,11 +171,11 @@ dependencies = [
 
 [[package]]
 name = "cdc-core"
-version = "1.0.0-rc.1"
+version = "1.0.0"
 
 [[package]]
 name = "cdc-debezium"
-version = "1.0.0-rc.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "cdc-core",
@@ -184,7 +184,7 @@ dependencies = [
 
 [[package]]
 name = "cdc-engine"
-version = "1.0.0-rc.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "cdc-core",
@@ -194,7 +194,7 @@ dependencies = [
 
 [[package]]
 name = "cdc-json"
-version = "1.0.0-rc.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "cdc-core",
@@ -203,7 +203,7 @@ dependencies = [
 
 [[package]]
 name = "cdc-telemetry"
-version = "1.0.0-rc.1"
+version = "1.0.0"
 dependencies = [
  "tracing",
  "tracing-subscriber",
@@ -211,7 +211,7 @@ dependencies = [
 
 [[package]]
 name = "cdc-testkit"
-version = "1.0.0-rc.1"
+version = "1.0.0"
 dependencies = [
  "cdc-core",
  "cdc-engine",
@@ -876,7 +876,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pg-connect"
-version = "1.0.0-rc.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "postgres",
@@ -1012,7 +1012,7 @@ dependencies = [
 
 [[package]]
 name = "producer"
-version = "1.0.0-rc.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "cdc-telemetry",
@@ -1335,7 +1335,7 @@ dependencies = [
 
 [[package]]
 name = "sink-kafka"
-version = "1.0.0-rc.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "cdc-core",
@@ -1349,7 +1349,7 @@ dependencies = [
 
 [[package]]
 name = "sink-postgres"
-version = "1.0.0-rc.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "cdc-core",
@@ -1391,7 +1391,7 @@ dependencies = [
 
 [[package]]
 name = "source-postgres"
-version = "1.0.0-rc.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "cdc-core",
@@ -1784,7 +1784,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "verifier"
-version = "1.0.0-rc.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "cdc-telemetry",

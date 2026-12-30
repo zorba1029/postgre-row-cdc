@@ -2,7 +2,7 @@
 
 PostgreSQL의 변경 데이터 캡처(CDC) 엔진을 Rust로 만든다. 목표는 Debezium의 PostgreSQL 커넥터가 하는 일을
 JVM과 Kafka Connect 없이 실행 파일 하나로, 상용 수준의 신뢰성으로 하는 것이다.
-**아직 그 수준이 아니다.** 계획한 열 단계 가운데 마지막(v1.0 릴리스 후보)을 진행하는 중이며, 무엇이 되고 무엇이 남았는지는 아래 표에 있다.
+계획한 열 단계를 마쳤고 지금 버전은 1.0.0이다. 부하와 고장은 모두 생성한 것이며 **실제 서비스에서 운영한 적은 없다.** 무엇이 되고 무엇이 남았는지는 아래 표에 있다.
 
 자신의 PostgreSQL에 연결하는 방법은 [notes/quickstart.md](notes/quickstart.md), 운영은 [notes/operations.md](notes/operations.md), 보안은 [SECURITY.md](SECURITY.md)에 있다.
 
@@ -44,7 +44,7 @@ Debezium은 도달하려는 수준의 기준이다. Kafka에는 Debezium과 같�
 | 전달 보장 | 최소 한 번. 모든 이벤트에 키 `(commit_lsn, event_index)` | exactly-once (v1.0 이후) |
 | 장애 복구 | 저장이 확인된 위치에서 재시작, 일시 오류의 재시도, 시작할 때 원본과 Sink의 짝 검사, Sink마다 파이프라인 하나. 디스크가 찬 서버는 공간이 생기면 이어 간다 | 원본의 장애 조치 뒤 재개, 엔진의 고가용성. 조사했고 구현하지 않았다([notes/failover-report.md](notes/failover-report.md)) |
 | 운영 | 설정 파일(TOML)과 환경 변수, 슬롯과 Publication의 이름, 지표(Prometheus 형식)와 `/health`, JSON 로그, `cdc status`, 쓰기를 멈추지 않는 대조(`verifier state --online`), PostgreSQL과 Kafka 접속의 TLS, 파일의 비밀번호 ([notes/operations.md](notes/operations.md)) | 실행 중 설정 변경, 관리 주소의 인증, 클라이언트 인증서, 건수와 체크섬만의 가벼운 대조 |
-| 성능 | 구간별 시간의 측정([notes/measurement.md](notes/measurement.md): 느린 쪽은 Sink다), 6시간의 장시간 실행(부하, 고장, 대조의 되풀이), Debezium 3.8과의 비교 측정([notes/debezium-comparison.md](notes/debezium-comparison.md): 지연 p50 7 ms 대 65–480 ms, 1,000만 행 스냅샷 25초 대 38–83초, 메모리 16–93 MB 대 1.2–2.7 GB. 단일 행 트랜잭션의 처리량은 조정한 Debezium이 1.8배다) | 72시간 실행 (Phase 10), 단일 행 트랜잭션의 처리량 |
+| 성능 | 구간별 시간의 측정([notes/measurement.md](notes/measurement.md): 느린 쪽은 Sink다), 합계 72시간의 장시간 실행(부하, 고장, 대조의 되풀이. 145주기, 누락과 중복 0), Debezium 3.8과의 비교 측정([notes/debezium-comparison.md](notes/debezium-comparison.md): 지연 p50 7 ms 대 65–480 ms, 1,000만 행 스냅샷 25초 대 38–83초, 메모리 16–93 MB 대 1.2–2.7 GB. 단일 행 트랜잭션의 처리량은 조정한 Debezium이 1.8배다) | 한 프로세스를 며칠 동안 두는 실행(지금까지 최대 2시간 17분), 단일 행 트랜잭션의 처리량 |
 | 소스 | PostgreSQL 15–19 | MySQL (v1.0 이후) |
 | 변환과 생태계 | 없음 | Kafka Connect의 변환(SMT)에 해당하는 기능과 다른 도구와의 연동은 미정이다. 진행 결과를 보고 정한다 |
 
@@ -60,7 +60,7 @@ Debezium은 도달하려는 수준의 기준이다. Kafka에는 Debezium과 같�
 | 7 | 초기 스냅샷 | 완료 |
 | 8 | 운영 기능: 설정, 지표, 상태 조회, 운영 중 대조, TLS | 완료 ([notes/v0.8-spec.md](notes/v0.8-spec.md), [notes/dev-log-v0.8.md](notes/dev-log-v0.8.md), [notes/operations.md](notes/operations.md)) |
 | 9 | 성능과 장시간 검증, Debezium과의 비교 측정 | 완료. 장시간 실행은 6시간까지 했고, 72시간 실행은 Phase 10의 마지막으로 옮겼다 ([notes/v0.9-spec.md](notes/v0.9-spec.md), [notes/dev-log-v0.9.md](notes/dev-log-v0.9.md), [notes/debezium-comparison.md](notes/debezium-comparison.md)) |
-| 10 | v1.0 릴리스 후보: Debezium 호환 인코더, 보안 점검, 운영 문서, 72시간 실행 | 진행 중 ([notes/v1.0-spec.md](notes/v1.0-spec.md), [notes/dev-log-v1.0.md](notes/dev-log-v1.0.md)) |
+| 10 | v1.0: Debezium 호환 인코더, 보안 점검, 운영 문서, 72시간 실행 | 완료 ([notes/v1.0-spec.md](notes/v1.0-spec.md), [notes/dev-log-v1.0.md](notes/dev-log-v1.0.md)) |
 
 v1.0 이후로 둔 것: MySQL 소스, exactly-once 전달, 증분 스냅샷, 파일과 S3 Sink, 웹 관리 콘솔.
 
