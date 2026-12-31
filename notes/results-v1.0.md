@@ -1226,3 +1226,5 @@ CI 실행 52172764645(6시간 실행의 기록): 열 작업 모두 성공.
 ### `1.0.0` (번호만 바꿈)
 
 `make check`: 종료 코드 0. `make deny`: `advisories ok, bans ok, licenses ok, sources ok`. `cdc --version`: `cdc 1.0.0`.
+
+CI 실행 52776244782, 52776299865(PR #13): 열 작업 모두 성공. 52875075917(`main`의 병합 커밋 `8382a8c`, 태그 `v1.0.0`): 열 작업 모두 성공.
