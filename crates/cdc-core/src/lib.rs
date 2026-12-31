@@ -9,7 +9,7 @@ mod schema;
 mod snapshot;
 
 pub use claim::{superseded, Claim};
-pub use encode::{Encoded, Encoder};
+pub use encode::{Encoded, Encoder, Keys, Place};
 pub use error::Error;
 pub use meter::{Measured, Meter, NoMeter, Phase, Stage, Stages};
 pub use names::{
@@ -162,6 +162,8 @@ pub enum Change {
         commit_time: i64,
     },
     Row {
+        /// Where the change itself is in the WAL, before its transaction's commit record.
+        lsn: Lsn,
         relation: Arc<Relation>,
         op: RowOp,
         old: Old,
@@ -169,6 +171,7 @@ pub enum Change {
     },
     /// One statement emptied these tables.
     Truncate {
+        lsn: Lsn,
         relations: Vec<Arc<Relation>>,
         cascade: bool,
         restart_identity: bool,

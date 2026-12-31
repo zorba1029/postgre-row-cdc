@@ -667,6 +667,7 @@ pub fn event(shape: &Shape, transaction: u64, row: u64) -> RowEvent {
     RowEvent {
         position: Shape::commit_lsn(transaction),
         index: row,
+        lsn: Shape::commit_lsn(transaction),
         tx: Some(TxInfo {
             xid: 1000 + transaction as u32,
             commit_time: Shape::commit_time(transaction),

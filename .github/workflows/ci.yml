@@ -2,9 +2,10 @@ name: ci
 
 on:
   push:
-    branches: [main, "v0.*"]
+    branches: [main, "v0.*", "v1.*"]
   pull_request:
 
+# Actions are named by commit: a tag can be moved.
 permissions:
   contents: read
 
@@ -17,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Toolchain
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt,clippy
@@ -25,12 +26,35 @@ jobs:
       - name: Format, lint, unit tests
         run: make check
 
+  # Known vulnerabilities, licences and origin of the dependencies (deny.toml). The tool is the
+  # released binary, by its checksum.
+  deny:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VERSION: 0.22.3
+      SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: cargo-deny
+        run: |
+          name=cargo-deny-$VERSION-x86_64-unknown-linux-musl
+          curl -fsSLo deny.tar.gz "https://github.com/EmbarkStudios/cargo-deny/releases/download/$VERSION/$name.tar.gz"
+          echo "$SHA256  deny.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/.cargo/bin"
+          tar -xzf deny.tar.gz -C "$HOME/.cargo/bin" --strip-components=1 "$name/cargo-deny"
+      - name: Dependencies
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          make deny
+
   # Simulation with faults, on seeds that differ from run to run. A failure prints its seed.
   sim:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Toolchain
         run: |
           rustup toolchain install stable --profile minimal
@@ -43,7 +67,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # The scripts' host ports (554xx-556xx) are in Linux's range of local ports: a client
       # connection that was given one of them made a container's start fail ("address
       # already in use"), and a broker that is started again after that comes up without
@@ -64,7 +88,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # The scripts' host ports (554xx-556xx) are in Linux's range of local ports: a client
       # connection that was given one of them made a container's start fail ("address
       # already in use"), and a broker that is started again after that comes up without
@@ -80,7 +104,7 @@ jobs:
       # The logs of the pipeline, the load and the comparisons; nothing but generated data.
       - name: Keep the logs of a failed run
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: faults-logs
           path: target/faults-logs
@@ -92,7 +116,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # The scripts' host ports (554xx-556xx) are in Linux's range of local ports: a client
       # connection that was given one of them made a container's start fail ("address
       # already in use"), and a broker that is started again after that comes up without
@@ -107,7 +131,7 @@ jobs:
         run: make snapshot
       - name: Keep the logs of a failed run
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: snapshot-logs
           path: target/snapshot-logs
@@ -119,7 +143,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # The scripts' host ports (554xx-556xx) are in Linux's range of local ports: a client
       # connection that was given one of them made a container's start fail ("address
       # already in use"), and a broker that is started again after that comes up without
@@ -132,12 +156,19 @@ jobs:
           rustup default stable
       - name: Operations
         run: make ops
+      - name: Security
+        run: make security
+      - name: The quick start as it is written
+        run: make quickstart
       - name: Keep the logs of a failed run
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ops-logs
-          path: target/ops-logs
+          path: |
+            target/ops-logs
+            target/security-logs
+            target/quickstart-logs
           retention-days: 7
 
   # The Kafka sink against a real broker (Apache Kafka 4.4.0) and a real PostgreSQL 17: the
@@ -147,7 +178,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # The scripts' host ports (554xx-556xx) are in Linux's range of local ports: a client
       # connection that was given one of them made a container's start fail ("address
       # already in use"), and a broker that is started again after that comes up without
@@ -162,7 +193,7 @@ jobs:
         run: make kafka-sink
       - name: Keep the logs of a failed run
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: kafka-sink-logs
           path: target/kafka-sink-logs
@@ -172,9 +203,13 @@ jobs:
   # then every table asked for again with the pipeline killed and the broker restarted.
   kafka-faults:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        format: [native, debezium]
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # The scripts' host ports (554xx-556xx) are in Linux's range of local ports: a client
       # connection that was given one of them made a container's start fail ("address
       # already in use"), and a broker that is started again after that comes up without
@@ -186,12 +221,12 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
       - name: Faults on the Kafka path
-        run: make kafka-faults BIG_ROWS=100000
+        run: make kafka-faults BIG_ROWS=100000 FORMAT=${{ matrix.format }}
       - name: Keep the logs of a failed run
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: kafka-faults-logs
+          name: kafka-faults-logs-${{ matrix.format }}
           path: target/kafka-faults-logs
           retention-days: 7
 
@@ -200,7 +235,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # The scripts' host ports (554xx-556xx) are in Linux's range of local ports: a client
       # connection that was given one of them made a container's start fail ("address
       # already in use"), and a broker that is started again after that comes up without
@@ -215,7 +250,7 @@ jobs:
         run: make kafka-cluster KILLS=1 ROLLS=1
       - name: Keep the logs of a failed run
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: kafka-cluster-logs
           path: target/kafka-cluster-logs

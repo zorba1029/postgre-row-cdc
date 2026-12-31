@@ -3,9 +3,11 @@
 //!
 //!   kafka_put BROKERS TOPIC PARTITION [--abort | --hang]
 //!
-//! Each line of the input is one record: `KEY<tab>VALUE[<tab>LSN<tab>INDEX]`. `-` as the key
-//! is no key; the last two become the headers `lsn` and `index`. PARTITION -1 lets the key
-//! choose, as Kafka's Java client would. With `--abort` the records are written in a
+//! Each line of the input is one record:
+//! `KEY<tab>VALUE[<tab>LSN<tab>INDEX[<tab>PART[<tab>NAME=VALUE]...]]`. `-` as the key is no key,
+//! as the value none (a tombstone), as PART no such header; LSN, INDEX and PART become the
+//! headers `lsn`, `index` and `part`, and each NAME one more. PARTITION -1 lets the key choose,
+//! as Kafka's Java client would. With `--abort` the records are written in a
 //! transaction that is aborted; with `--hang` in one that is left open for the broker to end
 //! after 10 s.
 use rdkafka::{
@@ -49,15 +51,18 @@ fn main() {
         let line = line.expect("input");
         let fields: Vec<&str> = line.split('\t').collect();
         let (key, value) = (fields[0], fields[1]);
-        let mut record = BaseRecord::<str, str>::to(topic).payload(value);
+        let mut record = BaseRecord::<str, str>::to(topic);
+        if value != "-" {
+            record = record.payload(value);
+        }
         if key != "-" {
             record = record.key(key);
         }
         if partition >= 0 {
             record = record.partition(partition);
         }
-        if let [_, _, lsn, index] = fields.as_slice() {
-            let headers = OwnedHeaders::new()
+        if let [_, _, lsn, index, part @ ..] = fields.as_slice() {
+            let mut headers = OwnedHeaders::new()
                 .insert(Header {
                     key: "lsn",
                     value: Some(*lsn),
@@ -66,6 +71,17 @@ fn main() {
                     key: "index",
                     value: Some(*index),
                 });
+            for (n, text) in part.iter().enumerate() {
+                let (key, value) = match n {
+                    0 if *text == "-" => continue,
+                    0 => ("part", *text),
+                    _ => text.split_once('=').expect("NAME=VALUE"),
+                };
+                headers = headers.insert(Header {
+                    key,
+                    value: Some(value),
+                });
+            }
             record = record.headers(headers);
         }
         producer.send(record).map_err(|(e, _)| e).expect("send");

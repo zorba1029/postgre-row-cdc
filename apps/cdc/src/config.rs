@@ -24,6 +24,11 @@ const fn key(path: &'static str, env: &'static str, default: &'static str) -> Ke
 const CLIENT_TABLE: &str = "sink.kafka.client";
 const CLIENT_ENV: &str = "CDC_KAFKA_CLIENT";
 
+/// The columns that key the events of a table (`"schema.table" = ["column", ...]` in the
+/// file, `schema.table=column+column,...` in the environment).
+const KEYS_TABLE: &str = "sink.kafka.keys";
+const KEYS_ENV: &str = "CDC_KAFKA_KEYS";
+
 pub const KEYS: &[Key] = &[
     key("source.url", "CDC_SOURCE_URL", "(the lab)"),
     key("source.password_file", "CDC_SOURCE_PASSWORD_FILE", ""),
@@ -45,6 +50,8 @@ pub const KEYS: &[Key] = &[
     ),
     key("sink.kafka.queue_kbytes", "CDC_KAFKA_QUEUE_KBYTES", "32768"),
     key("sink.kafka.int8_as_text", "CDC_KAFKA_INT8_AS_TEXT", "0"),
+    key("sink.kafka.format", "CDC_KAFKA_FORMAT", "native"),
+    key("sink.kafka.tombstones", "CDC_KAFKA_TOMBSTONES", "by format"),
     key("sink.postgres.insert_rows", "CDC_SINK_INSERT_ROWS", "2000"),
     key("pipeline.batch_rows", "CDC_BATCH_ROWS", "1000"),
     key("pipeline.batch_age_ms", "CDC_BATCH_AGE_MS", "50"),
@@ -61,6 +68,7 @@ pub const KEYS: &[Key] = &[
     key("snapshot.workers", "CDC_SNAPSHOT_WORKERS", "4"),
     key("snapshot.start_secs", "CDC_SNAPSHOT_START_SECS", "300"),
     key("admin.listen", "CDC_ADMIN_LISTEN", ""),
+    key("admin.allow_remote", "CDC_ADMIN_ALLOW_REMOTE", "0"),
     key("log.format", "CDC_LOG_FORMAT", "text"),
 ];
 
@@ -101,7 +109,9 @@ fn flatten(prefix: &str, table: &toml::Table, into: &mut Vec<(String, toml::Valu
         };
         match value {
             // The client's settings have dots in their names; they are one level.
-            toml::Value::Table(inner) if path != CLIENT_TABLE => flatten(&path, inner, into),
+            toml::Value::Table(inner) if path != CLIENT_TABLE && path != KEYS_TABLE => {
+                flatten(&path, inner, into)
+            }
             _ => into.push((path, value.clone())),
         }
     }
@@ -110,7 +120,12 @@ fn flatten(prefix: &str, table: &toml::Table, into: &mut Vec<(String, toml::Valu
 fn parse(name: &str, content: &str) -> Result<File> {
     let table: toml::Table = content
         .parse()
-        .map_err(|e| anyhow!("{name} cannot be read: {e}"))?;
+        // Not the error as it is: it shows the line, and the line can hold a password.
+        .map_err(|e: toml::de::Error| {
+            let before = e.span().and_then(|at| content.get(..at.start));
+            let line = before.map_or(0, |text| text.matches('\n').count() + 1);
+            anyhow!("{name} cannot be read: line {line}: {}", e.message())
+        })?;
     let mut found = vec![];
     flatten("", &table, &mut found);
     let mut values = BTreeMap::new();
@@ -131,10 +146,33 @@ fn parse(name: &str, content: &str) -> Result<File> {
             values.insert(CLIENT_ENV, settings.join(","));
             continue;
         }
+        if path == KEYS_TABLE {
+            let toml::Value::Table(tables) = &value else {
+                bail!("{name}: [{KEYS_TABLE}] is a table of \"schema.table\" = [\"column\"]");
+            };
+            let mut keys = vec![];
+            for (table, columns) in tables {
+                let columns = columns.as_array().and_then(|columns| {
+                    let names = columns.iter().map(|column| column.as_str());
+                    names.collect::<Option<Vec<&str>>>()
+                });
+                let columns = columns.with_context(|| {
+                    format!("{name}: {KEYS_TABLE}.{table}: a list of columns is expected")
+                })?;
+                let plain = |text: &str| !text.contains([',', '=', '+']);
+                ensure!(
+                    plain(table) && columns.iter().all(|column| plain(column)),
+                    "{name}: {KEYS_TABLE}.{table}: names without , = and +"
+                );
+                keys.push(format!("{table}={}", columns.join("+")));
+            }
+            values.insert(KEYS_ENV, keys.join(","));
+            continue;
+        }
         let Some(key) = KEYS.iter().find(|key| key.path == path) else {
             let known: Vec<&str> = KEYS.iter().map(|key| key.path).collect();
             bail!(
-                "{name}: {path} is not a setting. The settings: {}, [{CLIENT_TABLE}]",
+                "{name}: {path} is not a setting. The settings: {}, [{CLIENT_TABLE}], [{KEYS_TABLE}]",
                 known.join(", ")
             );
         };
@@ -173,7 +211,9 @@ pub enum Origin {
 
 fn lookup(name: &str) -> Option<(String, Origin)> {
     debug_assert!(
-        name == CLIENT_ENV || ENV_ONLY.contains(&name) || KEYS.iter().any(|key| key.env == name),
+        [CLIENT_ENV, KEYS_ENV].contains(&name)
+            || ENV_ONLY.contains(&name)
+            || KEYS.iter().any(|key| key.env == name),
         "{name} is not in the list of settings"
     );
     if let Ok(value) = env::var(name) {
@@ -210,22 +250,35 @@ pub fn var<T: FromStr>(name: &str) -> Result<Option<T>> {
     }
 }
 
-/// A connection URL without its password.
+/// A connection URL without its password, in whichever of the driver's forms it is given.
+/// A URL that is not well formed loses more than the password rather than less.
 pub fn masked(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
-        return url.to_owned();
+        // `host=... password=...`: the value can be quoted, so nothing after it is shown.
+        return match url.to_ascii_lowercase().find("password") {
+            Some(at) => format!("{}password=***", &url[..at]),
+            None if url.contains('=') => url.to_owned(),
+            // Not a connection string: whatever was put here by mistake.
+            None => "***".to_owned(),
+        };
     };
-    let (authority, path) = match rest.find(['/', '?']) {
-        Some(at) => rest.split_at(at),
-        None => (rest, ""),
-    };
-    match authority.rsplit_once('@') {
-        Some((user, host)) => match user.split_once(':') {
-            Some((user, _)) => format!("{scheme}://{user}:***@{host}{path}"),
-            None => url.to_owned(),
+    // From the `:` after the user to the last `@`: the driver takes a password with `/`.
+    let rest = match rest.find([':', '@']) {
+        Some(at) if rest[at..].starts_with(':') => match rest.rfind('@') {
+            Some(end) => format!("{}:***{}", &rest[..at], &rest[end..]),
+            None => rest.to_owned(),
         },
-        None => url.to_owned(),
-    }
+        _ => rest.to_owned(),
+    };
+    let Some((head, parameters)) = rest.split_once('?') else {
+        return format!("{scheme}://{rest}");
+    };
+    let parameters = parameters.split('&').map(|one| match one.split_once('=') {
+        Some((name, _)) if name.eq_ignore_ascii_case("password") => "password=***",
+        _ => one,
+    });
+    let parameters: Vec<&str> = parameters.collect();
+    format!("{scheme}://{head}?{}", parameters.join("&"))
 }
 
 /// `cdc config`: every setting with its value and where the value comes from, one a line,
@@ -240,7 +293,7 @@ pub fn print() {
             Some((value, _)) => (value, "file".to_owned()),
             None => (default.to_owned(), "default".to_owned()),
         };
-        let value = match path.ends_with("url") {
+        let value = match path.ends_with("url") && origin != "default" {
             true => masked(&value),
             false => value,
         };
@@ -249,6 +302,7 @@ pub fn print() {
     for key in KEYS {
         show(key.path, key.env, key.default);
     }
+    show(KEYS_TABLE, KEYS_ENV, "");
     // The client's settings can hold passwords (sasl.password): names only.
     let client = get(CLIENT_ENV).unwrap_or_default();
     let names: Vec<&str> = client
@@ -282,6 +336,10 @@ batch_rows = 200
 [sink.kafka]
 int8_as_text = true
 
+[sink.kafka.keys]
+"public.orders" = ["id"]
+"public.lines" = ["order", "n"]
+
 [sink.kafka.client]
 "security.protocol" = "ssl"
 "#,
@@ -293,6 +351,10 @@ int8_as_text = true
         assert_eq!(value("CDC_BATCH_ROWS"), Some("200"));
         assert_eq!(value("CDC_KAFKA_INT8_AS_TEXT"), Some("1"));
         assert_eq!(value("CDC_KAFKA_CLIENT"), Some("security.protocol=ssl"));
+        assert_eq!(
+            value("CDC_KAFKA_KEYS"),
+            Some("public.lines=order+n,public.orders=id")
+        );
         assert_eq!(value("CDC_SINK_URL"), None);
     }
 
@@ -303,6 +365,8 @@ int8_as_text = true
             "[pipelines]\nbatch_rows = 1",
             "batch_rows = 1",
             "[source]\nurl = [1]",
+            "[sink.kafka.keys]\n\"public.a\" = \"id\"",
+            "[sink.kafka.keys]\n\"public.a\" = [1]",
             "[source\nurl = 1",
         ] {
             assert!(parse("f.toml", wrong).is_err(), "{wrong}");
@@ -339,5 +403,24 @@ int8_as_text = true
             "kafka://k1:9092,k2:9092/shop"
         );
         assert_eq!(masked("postgres://u:p@ss@h/d"), "postgres://u:***@h/d");
+        assert_eq!(masked("postgres://u:p/s?s@h/d"), "postgres://u:***@h/d");
+        assert_eq!(
+            masked("postgresql://u@h:1/d?password=secret&sslmode=require"),
+            "postgresql://u@h:1/d?password=***&sslmode=require"
+        );
+        assert_eq!(
+            masked("host=h user=u password='a secret' dbname=d"),
+            "host=h user=u password=***"
+        );
+        assert_eq!(masked("host=h user=u"), "host=h user=u");
+        assert_eq!(masked("secret"), "***");
+    }
+
+    #[test]
+    fn an_error_of_the_file_does_not_show_the_line() {
+        let content = "[sink.kafka.client]\n\"sasl.password\" = \"secret\nx = 1\n";
+        let error = format!("{:#}", parse("cdc.toml", content).unwrap_err());
+        assert!(error.contains("cdc.toml cannot be read: line 2"), "{error}");
+        assert!(!error.contains("secret"), "{error}");
     }
 }

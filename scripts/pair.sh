@@ -2,14 +2,16 @@
 #   C            name of the source container; the sink container is $C-sink
 #   SOURCE_PORT  SINK_PORT   host ports
 #   bin          directory of the binaries
-# From the environment: PG_VERSION (default 17), the major version of both servers.
+# From the environment: PG_VERSION (default 17), the major version of both servers, or
+# PG_SOURCE_VERSION and PG_SINK_VERSION, that of one.
 # Provides q (SQL on the source), qs (SQL on the sink), pair_start, pair_stop, pg_wait, and
 # exports the connection settings of every program.
 # For a script that puts a proxy between the pipeline and the servers (set as well:
 # PROXY_SOURCE_PORT, PROXY_SINK_PORT, API_PORT): proxy_start, proxy_stop, api, toxic, heal, and
 # PROXY_SOURCE_URL and PROXY_SINK_URL for the pipeline. Everything else connects directly.
 S=$C-sink
-PG_IMAGE=postgres:${PG_VERSION:-17}-alpine
+PG_IMAGE=postgres:${PG_SOURCE_VERSION:-${PG_VERSION:-17}}-alpine
+PG_SINK_IMAGE=postgres:${PG_SINK_VERSION:-${PG_VERSION:-17}}-alpine
 # The pipeline and the verifier use the roles `cdc setup source` creates; only setup and the
 # producer use the administrator's connection.
 export CDC_SOURCE_URL=postgresql://cdc_replicator:local_only@127.0.0.1:$SOURCE_PORT/row_lab
@@ -65,7 +67,7 @@ pair_start() {
     -e POSTGRES_DB=row_lab "$PG_IMAGE" postgres -c wal_level=logical "$@"
   # shellcheck disable=SC2086
   pg_run "$S" -p "127.0.0.1:$SINK_PORT:5432" -e POSTGRES_PASSWORD=local_only \
-    -e POSTGRES_DB=row_sink "$PG_IMAGE" postgres ${SINK_SETTINGS:-}
+    -e POSTGRES_DB=row_sink "$PG_SINK_IMAGE" postgres ${SINK_SETTINGS:-}
   pg_wait "$C" row_lab
   pg_wait "$S" row_sink
   docker exec -i "$S" psql -Xq -v ON_ERROR_STOP=1 -U postgres -d row_sink <sql/sink-instance.sql

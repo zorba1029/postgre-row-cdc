@@ -105,6 +105,7 @@ impl<K: Sink> SinkActor<K> {
     /// Gives the event its key and hands it to the sink.
     async fn write(
         &mut self,
+        at: Lsn,
         relation: Arc<Relation>,
         op: Op,
         old: Old,
@@ -141,6 +142,7 @@ impl<K: Sink> SinkActor<K> {
         let event = RowEvent {
             position: current.commit_lsn,
             index,
+            lsn: at,
             tx: Some(current.tx),
             relation,
             op,
@@ -170,13 +172,15 @@ impl<K: Sink> SinkActor<K> {
                 });
             }
             Change::Row {
+                lsn: at,
                 relation,
                 op,
                 old,
                 new,
-            } => self.write(relation, op.into(), old, new).await?,
+            } => self.write(at, relation, op.into(), old, new).await?,
             // One event per table, in the order the server named them.
             Change::Truncate {
+                lsn: at,
                 relations,
                 cascade,
                 restart_identity,
@@ -186,7 +190,7 @@ impl<K: Sink> SinkActor<K> {
                     restart_identity,
                 };
                 for relation in relations {
-                    self.write(relation, op, Old::None, None).await?;
+                    self.write(at, relation, op, Old::None, None).await?;
                 }
             }
             Change::Commit {

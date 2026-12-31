@@ -314,6 +314,12 @@ pub async fn snapshots(config: Arc<Config>) -> Result<Vec<Recorded>, Error> {
                 let Some(value) = message.payload() else {
                     return Ok(());
                 };
+                // The markers of snapshots are here too, with the Debezium format; their
+                // keys are not a number.
+                let of_table = |key: &[u8]| key.iter().all(u8::is_ascii_digit);
+                if !message.key().is_some_and(of_table) {
+                    return Ok(());
+                }
                 let record = Recorded::from_bytes(value).map_err(|e| {
                     Error::fatal(format!(
                         "a record of {topic} cannot be read (offset {}): {e:#}",

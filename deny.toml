@@ -1,0 +1,34 @@
+# What `make deny` checks of the dependencies (notes/security-review.md): known
+# vulnerabilities, licences, and where the crates come from. OpenSSL and librdkafka are built
+# from the sources their crates carry and are not covered: see the review.
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = []
+
+[licenses]
+version = 2
+allow = [
+  "Apache-2.0",
+  "BSD-3-Clause",
+  "BSL-1.0",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "MIT",
+  "Unicode-3.0",
+  "Zlib",
+]
+# The crates of this repository have no licence yet, by decision.
+private = { ignore = true }
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

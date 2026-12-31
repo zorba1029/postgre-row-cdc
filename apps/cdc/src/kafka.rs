@@ -3,9 +3,10 @@
 use crate::connector::{asked, may_ask, publication, report_kept, say_publication};
 use anyhow::{anyhow, ensure, Context, Result};
 use cdc_core::{
-    Advance, Claim, Connector, Error, Lsn, Opened, Probe, Sink, SinkState, SourceId, StartState,
-    TableId,
+    Advance, Claim, Connector, Encoder, Error, Keys, Lsn, Opened, Probe, Sink, SinkState, SourceId,
+    StartState, TableId,
 };
+use cdc_debezium::DebeziumEncoder;
 use cdc_json::{JsonEncoder, Options};
 use sink_kafka::{Config, KafkaSink};
 use source_postgres::{PgSnapshot, PgSource};
@@ -49,33 +50,90 @@ pub fn config(url: &str) -> Result<Config> {
         "CDC_KAFKA_PARTITIONS and CDC_KAFKA_REPLICATION are 1 or more"
     );
     // `name=value,name=value`: settings of the producing client.
-    for setting in var::<String>("CDC_KAFKA_CLIENT")?
-        .unwrap_or_default()
-        .split(',')
-        .filter(|setting| !setting.is_empty())
-    {
+    let client = var::<String>("CDC_KAFKA_CLIENT")?.unwrap_or_default();
+    for (n, setting) in client.split(',').enumerate() {
+        if setting.is_empty() {
+            continue;
+        }
         let (name, value) = setting
             .split_once('=')
-            .with_context(|| format!("CDC_KAFKA_CLIENT: {setting:?} is not name=value"))?;
+            // Its text is not shown: it can be the rest of a password with a `,` in it.
+            .with_context(|| {
+                let n = n + 1;
+                format!(
+                    "CDC_KAFKA_CLIENT: part {n} is not name=value (a value cannot hold a comma)"
+                )
+            })?;
         config.client.push((name.to_owned(), value.to_owned()));
+    }
+    config.keys = keys(&var::<String>("CDC_KAFKA_KEYS")?.unwrap_or_default())?;
+    if let Some(format) = var::<String>("CDC_KAFKA_FORMAT")? {
+        ensure!(
+            [sink_kafka::NATIVE, DEBEZIUM].contains(&format.as_str()),
+            "CDC_KAFKA_FORMAT={format} is neither native nor debezium"
+        );
+        config.format = format;
     }
     Ok(config)
 }
 
-/// Events as a consumer of the topics gets them: with `source`.
-fn encoder() -> Result<JsonEncoder> {
-    Ok(JsonEncoder {
+/// `schema.table=column+column,...`
+fn keys(text: &str) -> Result<Keys> {
+    let mut keys = Keys::default();
+    for one in text.split(',').filter(|one| !one.is_empty()) {
+        let form = || format!("CDC_KAFKA_KEYS: {one:?} is not schema.table=column+column");
+        let (table, columns) = one.split_once('=').with_context(form)?;
+        let (schema, table) = table.split_once('.').with_context(form)?;
+        let columns: Vec<String> = columns.split('+').map(str::to_owned).collect();
+        ensure!(
+            !schema.is_empty() && !table.is_empty() && columns.iter().all(|c| !c.is_empty()),
+            form()
+        );
+        ensure!(
+            keys.insert(schema, table, columns),
+            "CDC_KAFKA_KEYS: {schema}.{table} is named twice"
+        );
+    }
+    Ok(keys)
+}
+
+/// The form the events of a sink have, by its name in the position record.
+const DEBEZIUM: &str = "debezium";
+
+/// Makes the records of the events, as `CDC_KAFKA_FORMAT` says.
+fn encoder(config: &Config, source_url: &str) -> Result<Arc<dyn Encoder>> {
+    let int8_as_text = var::<u8>("CDC_KAFKA_INT8_AS_TEXT")? == Some(1);
+    let tombstones = var::<u8>("CDC_KAFKA_TOMBSTONES")?.map(|on| on == 1);
+    // Events as a consumer of the topics gets them: with `source`.
+    let native = JsonEncoder {
         options: Options {
             source: true,
-            int8_as_text: var::<u8>("CDC_KAFKA_INT8_AS_TEXT")? == Some(1),
+            int8_as_text,
         },
-    })
+        tombstones: tombstones.unwrap_or(false),
+        keys: config.keys.clone(),
+    };
+    if config.format != DEBEZIUM {
+        return Ok(Arc::new(native));
+    }
+    ensure!(
+        !int8_as_text,
+        "CDC_KAFKA_INT8_AS_TEXT belongs to the native format: the Debezium format is that of \
+         one fixed set of settings"
+    );
+    Ok(Arc::new(DebeziumEncoder {
+        name: config.prefix.clone(),
+        database: source_postgres::database(source_url)?,
+        tombstones: tombstones.unwrap_or(true),
+        keys: config.keys.clone(),
+        own: native,
+    }))
 }
 
 pub struct KafkaConnector {
     source_url: String,
     config: Arc<Config>,
-    encoder: JsonEncoder,
+    encoder: Arc<dyn Encoder>,
     probe: Arc<dyn Probe>,
     /// SQL connection to the source for the start check. It only reads.
     source: Option<Client>,
@@ -105,9 +163,9 @@ impl KafkaConnector {
         owner: String,
     ) -> Result<Self> {
         Ok(Self {
+            encoder: encoder(&config, &source_url)?,
             source_url,
             config: Arc::new(config),
-            encoder: encoder()?,
             probe,
             source: None,
             claim: Claim::new(owner),
@@ -155,7 +213,7 @@ impl KafkaConnector {
         say_publication(self.publication.as_ref());
         let sink = KafkaSink::open(
             self.config.clone(),
-            Box::new(self.encoder),
+            Box::new(self.encoder.clone()),
             self.probe.clone(),
             &self.claim,
             start,
@@ -239,6 +297,8 @@ impl Connector for KafkaConnector {
         // the newer pipeline's down.
         if let Some(record) = &found {
             self.claim.check(&record.owner)?;
+            // Before the sink is opened, which would take it from a pipeline that is running.
+            record.check_format(&self.config.format)?;
         }
         if self.source.as_ref().is_none_or(Client::is_closed) {
             self.source = Some(source_postgres::connect(&self.source_url).await?);
@@ -348,9 +408,11 @@ pub fn setup(
     let start = cdc_core::parse_lsn(position).with_context(|| format!("position {position}"))?;
     let source = SourceId::new(system, database);
     let (brokers, prefix) = (config.brokers.clone(), config.prefix.clone());
-    let initialised = runtime()?
+    let config = Arc::new(config);
+    let runtime = runtime()?;
+    let initialised = runtime
         .block_on(sink_kafka::initialise(
-            Arc::new(config),
+            config.clone(),
             &source,
             timeline,
             start,
@@ -359,6 +421,9 @@ pub fn setup(
     if initialised {
         info!(%source, %position, "sink initialised");
     } else {
+        if let Some(found) = runtime.block_on(sink_kafka::stored(config.clone()))? {
+            found.check_format(&config.format)?;
+        }
         info!("the sink was initialised before; left unchanged");
     }
     Ok(())
@@ -383,4 +448,27 @@ pub fn inspect(config: Config, last: usize) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_key_of_a_table_is_a_list_of_its_columns() {
+        let keys = keys("public.orders=id,shop.lines=order_id+line").unwrap();
+        assert_eq!(keys.of("public", "orders"), Some(&["id".to_owned()][..]));
+        assert_eq!(keys.of("shop", "lines").unwrap().len(), 2);
+        assert_eq!(keys.of("public", "lines"), None);
+        assert!(super::keys("").unwrap().is_empty());
+        for wrong in [
+            "orders=id",
+            "public.orders",
+            "public.orders=",
+            "a.b=c+",
+            "a.b=c,a.b=d",
+        ] {
+            assert!(super::keys(wrong).is_err(), "{wrong}");
+        }
+    }
 }

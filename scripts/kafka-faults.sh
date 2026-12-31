@@ -25,6 +25,8 @@
 #   SNAP_ROWS=100000   SNAP_RATE=100   `snapshot`: rows added before the tables are asked for, and
 #                      the kB/s the broker is sent while the faults are made, so that the
 #                      tables are still being read then on any machine
+#   FORMAT=debezium    the events in the Debezium format, with tombstones and with a chosen key for
+#                      `orders` (condition 4 of notes/v1.0-spec.md)
 # A failed run leaves its logs in target/kafka-faults-logs.
 set -eu
 C=pg-row-cdc-kfaults
@@ -54,6 +56,11 @@ export RUST_LOG=${RUST_LOG:-info,cdc_engine=debug,source_postgres=debug,cdc=debu
 export CDC_SINK_URL=kafka://$KAFKA_BROKERS/faults CDC_KAFKA_PARTITIONS=$PARTITIONS
 export VERIFIER_KAFKA_URL=$CDC_SINK_URL
 PIPE_SINK_URL=kafka://127.0.0.1:$KAFKA_PROXIED/faults
+
+FORMAT=${FORMAT:-native}
+if [ "$FORMAT" = debezium ]; then
+  export CDC_KAFKA_FORMAT=debezium CDC_KAFKA_KEYS=public.orders=id VERIFIER_KAFKA_TOMBSTONES=1
+fi
 
 pass() { echo "PASS  $*"; }
 fail() {
@@ -440,4 +447,4 @@ if wants snapshot; then
   pass "$(grep '^snapshot ' "$logs/snapshot")"
   pass "$(grep '^state ' "$logs/state2")"
 fi
-echo "ALL PASS: $ONLY"
+echo "ALL PASS: $ONLY (format $FORMAT)"

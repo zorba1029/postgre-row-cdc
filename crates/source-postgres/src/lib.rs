@@ -75,6 +75,16 @@ pub async fn connect(url: &str) -> Result<Client, Error> {
     opened.await.map_err(classify)
 }
 
+/// The name of the database `url` connects to; without one it is the user's name.
+pub fn database(url: &str) -> Result<String, Error> {
+    let named = || {
+        let (config, _) = pg_connect::open(url)?;
+        let name = config.get_dbname().or(config.get_user());
+        Ok(name.context("the URL names no database")?.to_owned())
+    };
+    named().map_err(classify)
+}
+
 /// The timeline the server writes its WAL on, as an SQL expression. Not
 /// `pg_control_checkpoint()`: that is the timeline of the last checkpoint, and a server that
 /// was promoted names the old one there until the checkpoint that ends its recovery is

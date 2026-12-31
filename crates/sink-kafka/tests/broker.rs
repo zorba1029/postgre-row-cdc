@@ -78,6 +78,7 @@ fn event(relation: &Arc<Relation>, position: u64, index: u64, op: Op, id: i64) -
     RowEvent {
         position,
         index,
+        lsn: position,
         tx: Some(TxInfo {
             xid: 700 + (position >> 8) as u32,
             commit_time: 1_766_207_674_975_000,
@@ -108,6 +109,7 @@ async fn open(
             source: true,
             int8_as_text: false,
         },
+        ..JsonEncoder::default()
     };
     // As a connector leaves its claim: before the first opening, after an attempt whose
     // answer may have been lost, and after an opening it knows of.
@@ -582,6 +584,71 @@ async fn a_key_has_one_partition_and_truncate_reaches_all() {
     let full = topic(&config, "public.orders").await;
     assert_eq!(full.len(), 3 * 40);
     assert!(full.iter().all(|r| r.partition == 0 && r.key.is_none()));
+}
+
+/// A DELETE and its tombstone are read together and in this order, a table with identity
+/// FULL is keyed by the columns that were chosen, and that choice stays.
+#[tokio::test]
+async fn a_delete_brings_its_tombstone_and_a_chosen_key_stays() {
+    let Some(mut config) = config("tombstones") else {
+        return;
+    };
+    config.partitions = 3;
+    config.keys.insert("public", "orders", vec!["id".into()]);
+    let config = set_up(&config).await;
+    let full = table(16600, "orders", b'f', &["note"]);
+    let encoder = JsonEncoder {
+        options: Options {
+            source: true,
+            int8_as_text: false,
+        },
+        tombstones: true,
+        keys: config.keys.clone(),
+    };
+    let claim = Claim::new("a");
+    let probe = Arc::new(NoProbe);
+    let mut sink = KafkaSink::open(config.clone(), Box::new(encoder), probe, &claim, START)
+        .await
+        .unwrap();
+    for id in 0..6 {
+        let position = 0x200 + id as u64 * 0x100;
+        sink.write(event(&full, position, 0, Op::Insert, id))
+            .await
+            .unwrap();
+        let mut delete = event(&full, position, 1, Op::Delete, id);
+        delete.old = Old::Full(row(&full, id, "n"));
+        sink.write(delete).await.unwrap();
+        sink.commit(position + 0x80).await.unwrap();
+    }
+    sink.close().await.unwrap();
+
+    let records = topic(&config, "public.orders").await;
+    assert_eq!(records.len(), 3 * 6);
+    for id in 0..6 {
+        let key = format!("{{\"id\":{id}}}");
+        let of: Vec<_> = records
+            .iter()
+            .filter(|r| r.key.as_deref() == Some(key.as_bytes()))
+            .collect();
+        assert_eq!(of.len(), 3);
+        assert!(of
+            .iter()
+            .all(|r| r.partition == partition_of(key.as_bytes(), 3)));
+        assert_eq!(json(of[1])["op"], "DELETE");
+        assert_eq!(of[2].value, None);
+        // The tombstone names the event it belongs to and says that it is its second record.
+        assert_eq!(of[1].headers[..], of[2].headers[..2]);
+        assert_eq!(of[2].headers[2], ("part".to_string(), b"1".to_vec()));
+    }
+
+    // Opened again with no key for the table: refused for good, and the position stays.
+    let mut without = (*config).clone();
+    without.keys = Default::default();
+    let at = position(&config).await;
+    let refused = open(&Arc::new(without), "b", None, at).await.err().unwrap();
+    assert!(!refused.is_transient(), "{refused}");
+    assert!(refused.to_string().contains("cannot be changed"));
+    assert_eq!(position(&config).await, at);
 }
 
 /// The record of snapshots (notes/v0.7-spec.md 3.7): stored with the events it speaks of

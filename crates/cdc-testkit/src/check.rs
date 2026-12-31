@@ -656,6 +656,7 @@ mod tests {
                 events.push(RowEvent {
                     position: snapshot_position(at),
                     index: SNAPSHOT_INDEX + events.len() as u64,
+                    lsn: at,
                     tx: None,
                     relation: relation.clone(),
                     op,

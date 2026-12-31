@@ -5,7 +5,7 @@
 | 독자 | 파이프라인(`cdc`)을 실험실 밖의 원본과 Sink에 연결해 실행하는 운영자 |
 | 용도 | 원본과 Sink의 준비, 설정, 관찰, 대조, 자주 생기는 상황의 절차 |
 | 수준 | 절차와 설정값. 설계의 이유는 `v0.8-spec.md`와 그 앞의 스펙에 있다 |
-| 기준 | Phase 8(`v0.8-operations`). 여기 적힌 것은 `make ops`가 실행해 확인한 것이며, 확인하지 않은 것은 9장에 따로 적는다 |
+| 기준 | v1.0. 처음 시작하는 순서는 `quickstart.md`에 있다. 여기 적힌 것은 `make ops`, `make security`가 실행해 확인한 것이며, 확인하지 않은 것은 9장에 따로 적는다 |
 
 **요약.** 파이프라인 하나는 슬롯 하나, Publication 하나, Sink 하나를 맡는다. 운영자가 원본에 Publication과 역할을 만들고, `cdc setup sink`로 Sink를 초기화한 뒤 `cdc`를 실행한다. 실행 중에는 `/metrics`와 `cdc status`로 지연과 주의할 점을 보고, `verifier state --online`으로 쓰기를 멈추지 않고 대조한다. 프로세스는 스스로 다시 시작하지 않는 오류에서 끝나므로, 프로세스 관리자(systemd, 컨테이너 런타임)가 다시 시작하게 한다.
 
@@ -80,8 +80,12 @@ listen = "127.0.0.1:9187"
 | `snapshot.mode`, `snapshot.chunk_blocks`, `snapshot.workers`, `snapshot.start_secs` | `CDC_SNAPSHOT`, `CDC_SNAPSHOT_CHUNK_BLOCKS`, `CDC_SNAPSHOT_WORKERS`, `CDC_SNAPSHOT_START_SECS` | `initial`, 512, 4, 300 | 스냅샷 |
 | `sink.postgres.insert_rows` | `CDC_SINK_INSERT_ROWS` | 2000 | PostgreSQL Sink가 한 번에 보내는 행 수. 이보다 큰 트랜잭션은 이만큼마다 왕복 한 번이 든다. Sink까지의 왕복이 길면(수십 ms) 5000 이상으로 올린다: 20 ms에서 50만 행 트랜잭션이 2,000일 때 초당 약 3.8만 행, 5,000일 때 약 5.7만 행이었다. 메모리에 그만큼의 행을 둔다(행이 수십 kB이면 낮춘다) |
 | `sink.kafka.*` | `CDC_KAFKA_PARTITIONS` 등 | `cdc config` 참조 | Kafka Sink |
+| `sink.kafka.format` | `CDC_KAFKA_FORMAT` | `native` | 레코드의 형식. `debezium`이면 Debezium 호환(10장). Sink를 처음 초기화할 때 정하며 바꿀 수 없다 |
+| `sink.kafka.tombstones` | `CDC_KAFKA_TOMBSTONES` | `native`에서 0, `debezium`에서 1 | 1이면 키가 있는 DELETE 뒤에 같은 키의 삭제 표식(값이 null인 레코드)을 쓴다 |
+| `sink.kafka.keys` | `CDC_KAFKA_KEYS=스키마.테이블=컬럼+컬럼,…` | 없음 | 식별자가 `FULL`, `NOTHING`인 테이블의 레코드 키. 파일에서는 `"public.orders" = ["id"]` |
 | `sink.kafka.client` | `CDC_KAFKA_CLIENT=이름=값,…` | 없음 | Kafka 클라이언트 설정 |
 | `admin.listen` | `CDC_ADMIN_LISTEN` | 없음(듣지 않음) | `/metrics`, `/status`, `/health`의 주소 |
+| `admin.allow_remote` | `CDC_ADMIN_ALLOW_REMOTE` | 0 | 1이면 다른 호스트가 닿을 수 있는 주소도 연다. 아니면 시작을 거부한다 |
 | `log.format` | `CDC_LOG_FORMAT` | `text` | `json`이면 한 줄에 JSON 객체 하나 |
 
 설정은 시작할 때만 읽는다. **Sink 하나는 슬롯 하나의 것이다.** 사용 중인 Sink에 다른 슬롯 이름으로 실행하면 `a sink belongs to one slot`으로 거부되고 Sink는 바뀌지 않는다.
@@ -117,7 +121,7 @@ status result=ok
 
 `versions_since_snapshot`이 0이 아닌 테이블은 마지막 스냅샷 뒤에 스키마가 바뀐 테이블이다. 기존 행을 바꾸는 DDL(기본값이 있는 컬럼 추가, 컬럼 이름 변경)이었다면 이벤트만으로는 테이블을 복원할 수 없으므로 `cdc snapshot`으로 다시 읽게 한다. 파이프라인은 이것을 판정하지 못한다.
 
-**실행 중인 프로세스**(`admin.listen`의 주소. 인증이 없으므로 로컬 주소나 신뢰하는 망에서만 연다).
+**실행 중인 프로세스**(`admin.listen`의 주소. 인증이 없으므로 로컬 주소나 신뢰하는 망에서만 연다. 로컬이 아닌 주소에는 `admin.allow_remote = 1`이 필요하다. 연결은 한 번에 32개, 하나에 10초까지 받는다).
 
 | 경로 | 내용 |
 |---|---|
@@ -187,14 +191,29 @@ verifier state --online --kafka
 
 ## 8. 올릴 때
 
-- PostgreSQL 15–19에서 확인했다(원본과 Sink가 같은 버전). Kafka는 Apache Kafka 4.4.0의 브로커 하나와, 브로커 세 대(KRaft, 조정자 겸용, 토픽의 복제 3, `min.insync.replicas=2`)에서 확인했다(`make kafka-cluster`).
+**확인한 범위**
+
+| 대상 | 버전 |
+|---|---|
+| PostgreSQL | 15–19. 원본과 Sink가 다른 조합은 15와 19를 양쪽 방향으로(부하, 강제 종료, 스냅샷) |
+| Kafka 브로커 | 4.4.0(한 대와, 세 대: KRaft, 조정자 겸용, 복제 3, `min.insync.replicas=2`). 3.9.2와 4.0.2는 한 대로 |
+| 실행 환경 | macOS arm64, Linux x86_64. Linux arm64는 확인하지 않았다 |
+| Rust | 1.88 이상(1.88에서 빌드와 단위 테스트) |
+| 이전 버전의 Sink | v0.9가 채운 PostgreSQL Sink와 Kafka Sink를 그대로 이어받는다. 기본 형식으로 쓰는 동안은 v0.9로 되돌아갈 수도 있다 |
+
+**v0.9에서 올릴 때.** 파이프라인을 멈추고 실행 파일을 바꾼 뒤 시작한다. Sink의 변환은 없다. 바꿔야 하는 설정은 하나다: `admin.listen`이 로컬이 아닌 주소이면 `admin.allow_remote = 1`을 더한다.
+
+**v1.x 동안 바꾸지 않는 것.** 이벤트 형식 2의 필드와 뜻, Debezium 형식의 표현, Sink의 테이블과 토픽의 이름과 구조, 설정의 이름과 뜻, 종료 코드, 지표의 이름. 필드와 설정과 지표를 더할 수는 있으므로 소비자는 모르는 필드를 무시해야 한다. 로그의 문구, 크레이트의 Rust API, `verifier`와 `producer`의 출력은 약속하지 않는다.
+
+- `sink.kafka.keys`는 테이블의 첫 이벤트가 Sink에 들어가기 전에 정한다. 그 뒤에 더하거나 빼거나 바꾸면 시작이 거부된다(`cannot be changed`): 한 행의 변경이 두 파티션으로 갈라지기 때문이다. 지정한 컬럼이 테이블에 없으면 그 테이블의 첫 변경에서 파이프라인이 끝난다. 식별자가 키를 정하는 테이블(`DEFAULT`, `USING INDEX`)에서는 쓰이지 않는다. 지정한 컬럼이 행마다 유일한지는 확인하지 않는다.
+- 삭제 표식의 헤더는 `lsn`, `index`(그 DELETE와 같다)와 `part=1`이다. `sink.kafka.tombstones`는 언제든 바꿀 수 있다. 이 엔진이 만드는 토픽은 압축(compaction)하지 않으므로, 표식으로 옛 레코드를 지우려면 토픽의 `cleanup.policy`를 직접 바꾼다. 모든 DELETE에 표식이 있는지는 `VERIFIER_KAFKA_TOMBSTONES=1 verifier kafka`가 검사한다.
 - `sink.kafka.replication`은 `cdc setup sink`가 만드는 토픽과 파이프라인이 테이블마다 만드는 토픽에 같이 쓰인다. 초기화한 뒤에 클러스터의 브로커 수보다 큰 값으로 바꾸면 새 테이블의 토픽을 만들지 못하고 다시 시도만 한다.
 - 브로커의 힙은 파티션 수에 맞춘다. 검사에서 힙 512 MB의 브로커는 토픽 약 700개(파티션 약 2,100개, 복제 3)에서 `OutOfMemoryError`로 끝났다. 테이블마다 토픽이 하나다.
 - 빌드에는 perl이 필요하다(Kafka 클라이언트의 TLS를 위해 OpenSSL을 소스에서 빌드한다).
 
 ## 9. 확인하지 않은 것과 한계
 
-- 원본과 Sink의 버전이 다른 조합, 클라이언트 인증서(mTLS), 조정자와 브로커를 나눈 Kafka 클러스터, 여러 디스크(JBOD)를 쓰는 브로커.
+- 클라이언트 인증서(mTLS), 조정자와 브로커를 나눈 Kafka 클러스터, 여러 디스크(JBOD)를 쓰는 브로커.
 - 관리 주소에는 인증과 암호화가 없다.
 - 설정은 실행 중에 바뀌지 않는다.
 - 원본의 장애 조치 뒤 자동으로 이어 가지 않는다. 엔진의 대기 인스턴스가 없다(`notes/failover-report.md`).
@@ -202,4 +221,47 @@ verifier state --online --kafka
 - 스냅샷이 끝나야 스트림이 시작한다. 그동안 원본이 쓴 WAL은 슬롯이 붙잡는다: 양은 스냅샷의 시간 × 원본이 WAL을 쓰는 속도다(1,000만 행을 PostgreSQL Sink로 읽는 110–120초 동안, 초당 2,000건을 쓰는 원본에서 48 MB였고 따라잡는 데 5초였다). 큰 테이블의 스냅샷 앞에는 원본의 디스크와 `max_slot_wal_keep_size`를 그 양에 맞춘다: 넘으면 슬롯이 무효가 되고 처음부터 다시 해야 한다.
 - Kafka Sink에서 원본 트랜잭션 하나는 Kafka 트랜잭션 제한 시간(`sink.kafka.txn_timeout_ms`, 기본이자 브로커의 최대인 15분) 안에 다 써져야 한다. 측정한 처리량으로는 약 2,400만 행(넓은 행, 브로커까지 왕복 20 ms)에서 3억 행(좁은 행, 왕복 없음)이다. 넘는 트랜잭션은 통과하지 못하고 파이프라인이 같은 곳에서 되풀이한다.
 - 큰 트랜잭션은 커밋된 뒤에야 전달된다. 그동안 원본 서버가 `logical_decoding_work_mem`(기본 64 MB)을 넘는 변경을 디스크에 둔다(500만 행에 801 MB, 테이블 크기의 약 2.8배).
-- 알려진 결함 둘은 그대로다(`CLAUDE.md`): 강제 종료된 Kafka 브로커가 표식 없이 트랜잭션을 완료한 경우(브로커 한 대, 복제 없음에서 한 번 보았다. 이벤트가 두 번 들어간다. `verifier kafka`의 `duplicated`, `position_back`으로 드러난다. 세 대에서는 부하 중의 강제 종료 44회에 나타나지 않았으나, 일어나지 않는다고 말할 횟수는 아니다), 부하와 DDL 중에 만든 슬롯의 WAL을 원본 서버가 디코딩하지 못하는 경우.
+- 알려진 결함 둘은 그대로다(`CLAUDE.md`): 강제 종료된 Kafka 브로커가 표식 없이 트랜잭션을 완료한 경우(브로커 한 대, 복제 없음에서 한 번 보았다. 이벤트가 두 번 들어간다. `verifier kafka`의 `duplicated`, `position_back`으로 드러난다. 세 대에서는 부하 중의 강제 종료 189회에 나타나지 않았으나, 일어나지 않는다고 말할 횟수는 아니다), 부하와 DDL 중에 만든 슬롯의 WAL을 원본 서버가 디코딩하지 못하는 경우.
+
+## 10. Debezium 호환 형식
+
+`sink.kafka.format = "debezium"`이면 테이블의 토픽에 Debezium 3.8.0.Final의 PostgreSQL 커넥터와 같은 모양의 JSON을 쓴다. 기준으로 삼은 Debezium의 설정은 하나다(`notes/v1.0-spec.md` 3.1: 스키마 없음, 소수와 `interval`은 문자열, `bytea`는 base64, 삭제 표식 있음). 다른 설정의 Debezium과는 값의 표현이 다르다.
+
+- **형식은 바뀌지 않는다.** `cdc setup sink`를 할 때의 형식이 위치 레코드에 남고, 다른 형식으로는 파이프라인, `cdc setup sink`, `cdc snapshot`이 모두 거부된다(`holds events of the format …`). 바꾸려면 새 접두사로 시작한다. `cdc status`의 `sink` 줄에 `format=`이 있다.
+- `sink.kafka.int8_as_text`는 이 형식과 함께 쓸 수 없다.
+- 식별자가 `FULL`, `NOTHING`인 테이블의 키를 Debezium은 기본 키로 정한다. 이 엔진에서는 `sink.kafka.keys`로 지정한다. 지정하지 않으면 키와 삭제 표식이 없다.
+- 키가 바뀐 `UPDATE`는 이전 키의 `d`, 삭제 표식, 새 키의 `c`로 나뉜다. 셋은 한 Kafka 트랜잭션에 있다.
+- 식별자가 `FULL`이 아니면 `before`의 키가 아닌 컬럼은 null이다. 원래 null인 것과 구분되지 않는다(Debezium과 같다).
+- 스냅샷의 시작과 끝은 테이블의 토픽이 아니라 `<접두사>.snapshots`에 `<OID>/<LSN>/<순번>`을 키로 하여 쓴다. LSN과 순번은 헤더 `lsn`, `index`와 같다.
+- 헤더 `lsn`, `index`(중복의 식별), `part`(한 이벤트의 둘째 레코드부터), `oid`, `schema_version`은 이 엔진이 더한 것이다.
+
+**값의 표현**
+
+| 타입 | JSON |
+|---|---|
+| 정수, 실수, 불리언, `oid` | 수, 불리언. `NaN`과 무한대는 문자열 |
+| `numeric`, `money` | 문자열. `NaN`은 `"NAN"`, 무한대는 `"POSITIVE_INFINITY"`, `"NEGATIVE_INFINITY"` |
+| `date` | 1970-01-01부터의 일수 |
+| `timestamp`, `time` | 정밀도 0–3이면 밀리초, 그 밖에는 마이크로초 |
+| `timestamptz`, `timetz` | UTC의 문자열(`2026-12-27T01:11:12.123456Z`, `01:11:12.5Z`) |
+| `interval` | `P1Y2M3DT4H5M6.7S` |
+| `bytea` | base64 |
+| `bit(1)` | 불리언 |
+| `bit(n)`, `varbit` | 리틀 엔디언 바이트의 base64. 끝의 0 바이트는 없다 |
+| `point` | `{"x":…,"y":…,"wkb":…,"srid":null}` |
+| 1차원 배열 | JSON 배열. 원소는 위의 규칙 |
+| 그 밖의 타입 | 서버의 텍스트 |
+| 서버가 보내지 않은 TOAST 값 | `"__debezium_unavailable_value"`. `bytea`는 그 문자열의 base64, 배열은 그것을 원소로 하는 배열(정수 배열은 문자의 코드, `uuid` 배열은 `b68a35a7-17ad-35b3-af2a-ae46edb4545a`). `FULL`인 테이블에서는 이전 행의 값을 쓴다 |
+
+**대조.** `verifier kafka`는 위치 레코드에서 형식을 알아보고, 나머지 명령(`state`, `events`, `snapshot`, `journal`, `schemas`, `state --online --kafka`)은 그대로 쓴다. 이 형식이 원본의 값을 그대로 담지 못하는 타입의 컬럼이 있으면 대조하지 않고 종료 코드 2로 끝난다: `timetz`(시간대), `varbit`(길이), `money`(로캘의 표기), `real`·`double precision`의 배열, 그리고 되돌리는 규칙을 만들지 않은 `bit`와 `point`. `TRUNCATE`의 옵션은 비교하지 않는다. 하한이 1이 아닌 배열은 다르다고 나온다.
+
+**Debezium과 다른 점.** `experiments/debezium-compare/records.sh`가 한 원본을 둘이 함께 읽게 하고 레코드를 하나씩 비교한다. 아래에 없는 차이는 실패다.
+
+- `source.version`, `source.name`, 레코드를 만든 시각 `ts_ms`, `ts_us`, `ts_ns`.
+- `source.sequence`의 첫 값. 스냅샷 레코드의 `source.ts_*`, `source.lsn`, `source.txId`, `source.sequence`, `source.snapshot`(언제나 `"true"`).
+- Debezium의 헤더 `__debezium.context.*`가 없고, 위의 헤더가 더 있다.
+- `TRUNCATE`는 파티션마다 하나다.
+- 식별자가 `FULL`이고 키가 없는 테이블의 `DELETE` 뒤에 Debezium은 키와 값이 모두 없는 레코드를 쓴다. 이 엔진은 쓰지 않는다.
+- Debezium이 컬럼을 빼는 타입은 서버의 텍스트나 배열로 싣는다: 복합 타입, `pg_lsn`, 다중 범위, `interval`·도메인·`point`·`varbit`·`money`·`xml`의 배열.
+- Debezium이 null로 쓰는 값을 싣는다: 다차원 배열(서버의 텍스트), `name`, `bit`의 배열, `NaN`이나 무한대가 든 `numeric` 배열, 오지 않은 TOAST 값 중 `varbit`와 `numeric`·`timestamp`의 배열(위의 문자열).
+- `box`는 서버의 텍스트다(Debezium은 도형 객체). 다른 도형 타입은 비교하지 않았다.

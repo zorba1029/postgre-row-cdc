@@ -5,6 +5,11 @@ the same way, from outside: a consumer of committed records on the host, and the
 process or the container. It is not part of the workspace and not in CI. The report is
 `notes/debezium-comparison.md`; this directory only holds what makes the numbers.
 
+`records.sh` is another comparison (Phase 10, `notes/v1.0-spec.md` 3.5): Debezium and `cdc` with
+`CDC_KAFKA_FORMAT=debezium` read one source, and `records.py` compares their records one by one.
+The differences that are allowed are listed there; any other fails the run. About a minute, after
+`make build`; ports 55671-55673, records in `target/debezium-records`.
+
 ## Running
 
 ```sh

@@ -1,5 +1,6 @@
 //! Where the Kafka sink writes, and the settings of its client.
 use anyhow::{ensure, Context, Result};
+use cdc_core::Keys;
 use std::time::Duration;
 
 /// What the address of a Kafka sink begins with.
@@ -25,6 +26,12 @@ pub struct Config {
     /// Further settings of the producing client. Those that say how a broker is reached
     /// ([`Config::connection`]) are given to every client of the sink.
     pub client: Vec<(String, String)>,
+    /// What keys the records of tables whose identity names no columns. The encoder does it;
+    /// the sink remembers it, because a table that is keyed differently from one day to the
+    /// next has a row's changes in two partitions.
+    pub keys: Keys,
+    /// The form of the events, for the position record: what the encoder makes.
+    pub format: String,
     /// One call of the client while the sink is opened. The pipeline gives the whole
     /// opening its own limit (10 s unless changed), and the client waits for as long as it
     /// is told when the broker cannot be reached: this must be shorter.
@@ -64,6 +71,8 @@ impl Config {
             transaction_timeout_ms: 900_000,
             queue_kbytes: 32 * 1024,
             client: vec![],
+            keys: Keys::default(),
+            format: crate::position::NATIVE.to_owned(),
             open_step: Duration::from_secs(6),
             commit_limit: Duration::from_secs(20),
             abort_limit: Duration::from_secs(10),

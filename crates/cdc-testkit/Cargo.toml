@@ -12,3 +12,6 @@ tokio.workspace = true
 [dev-dependencies]
 cdc-engine.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

@@ -1,7 +1,7 @@
 //! What a running pipeline shows of itself (notes/v0.8-spec.md 3.2, 3.4): the sums of its
 //! work, a line of them in the log now and then, and, where an address is given, three
 //! pages over HTTP. Nothing here changes the pipeline: a request is answered from the sums.
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use cdc_core::{lsn, Measured, Meter};
 use cdc_telemetry::metrics::{Counters, Phase, Totals, STAGES};
 use http_body_util::Full;
@@ -13,8 +13,17 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::Semaphore};
 use tracing::{debug, info, warn};
+
+/// Requests answered at once; a client beyond them is turned away. The pages have no
+/// authentication, so whoever reaches the address must not be able to hold the pipeline's
+/// memory or its file descriptors.
+const CONNECTIONS: usize = 32;
+/// How long one connection may take from its first byte to the last of the answer.
+const PATIENCE: Duration = Duration::from_secs(10);
+/// The longest head of a request.
+const HEAD_BYTES: usize = 16 * 1024;
 
 /// The pipeline's meter: every measurement goes into the sums.
 pub struct Counting {
@@ -182,11 +191,18 @@ fn answer(counters: &Counters, method: &Method, path: &str) -> (u16, &'static st
 }
 
 /// Opens the address. Before the pipeline starts: an address that cannot be opened is a
-/// wrong setting, and ends the start.
-pub async fn listen(address: &str) -> Result<TcpListener> {
+/// wrong setting, and ends the start. So is one that others can reach, unless that is what
+/// was asked for (`admin.allow_remote`): the pages are neither encrypted nor protected.
+pub async fn listen(address: &str, allow_remote: bool) -> Result<TcpListener> {
     let address: SocketAddr = address
         .parse()
         .with_context(|| format!("the address to listen on ({address}): host:port"))?;
+    ensure!(
+        allow_remote || address.ip().is_loopback(),
+        "{address} can be reached from other hosts, and the pages have no authentication and \
+         no encryption: use 127.0.0.1, or set admin.allow_remote = 1 \
+         (CDC_ADMIN_ALLOW_REMOTE) in a network that is trusted"
+    );
     let listener = TcpListener::bind(address)
         .await
         .with_context(|| format!("listening on {address}"))?;
@@ -196,6 +212,7 @@ pub async fn listen(address: &str) -> Result<TcpListener> {
 
 /// Answers requests until the process ends. A connection that fails is that client's.
 pub async fn serve(listener: TcpListener, counters: Arc<Counters>) {
+    let room = Arc::new(Semaphore::new(CONNECTIONS));
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -205,8 +222,13 @@ pub async fn serve(listener: TcpListener, counters: Arc<Counters>) {
                 continue;
             }
         };
+        let Ok(place) = room.clone().try_acquire_owned() else {
+            debug!(%peer, "too many requests to the status address; this one is turned away");
+            continue;
+        };
         let counters = counters.clone();
         tokio::spawn(async move {
+            let _place = place;
             let service = service_fn(move |request: Request<hyper::body::Incoming>| {
                 let (code, kind, body) = answer(&counters, request.method(), request.uri().path());
                 let response = Response::builder()
@@ -218,11 +240,15 @@ pub async fn serve(listener: TcpListener, counters: Arc<Counters>) {
             });
             let served = hyper::server::conn::http1::Builder::new()
                 .keep_alive(false)
-                .header_read_timeout(Duration::from_secs(10))
+                .header_read_timeout(PATIENCE)
+                .max_buf_size(HEAD_BYTES)
                 .timer(hyper_util::rt::TokioTimer::new())
                 .serve_connection(TokioIo::new(stream), service);
-            if let Err(e) = served.await {
-                debug!(%peer, error = %e, "a request to the status address failed");
+            // Also a client that does not read its answer is given up.
+            match tokio::time::timeout(PATIENCE, served).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => debug!(%peer, error = %e, "a request to the status address failed"),
+                Err(_) => debug!(%peer, "a request to the status address took too long"),
             }
         });
     }
@@ -249,6 +275,17 @@ mod tests {
         let page = counters.render("0");
         assert!(page.contains("cdc_stage_seconds_total{stage=\"encode\"} 0.000002"));
         assert!(page.contains("cdc_stage_measurements_total{stage=\"encode\"} 1"));
+    }
+
+    #[tokio::test]
+    async fn an_address_others_can_reach_has_to_be_asked_for() {
+        for address in ["0.0.0.0:0", "[::]:0"] {
+            let error = listen(address, false).await.unwrap_err().to_string();
+            assert!(error.contains("admin.allow_remote"), "{error}");
+        }
+        assert!(listen("127.0.0.1:0", false).await.is_ok());
+        assert!(listen("0.0.0.0:0", true).await.is_ok());
+        assert!(listen("localhost", true).await.is_err());
     }
 
     #[test]

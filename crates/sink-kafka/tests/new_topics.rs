@@ -50,6 +50,7 @@ fn insert(relation: &Arc<Relation>, position: u64, index: u64, id: i64) -> RowEv
     RowEvent {
         position,
         index,
+        lsn: position,
         tx: Some(TxInfo {
             xid: 700 + (position >> 8) as u32,
             commit_time: 1_766_207_674_975_000,
@@ -73,6 +74,7 @@ async fn open(config: &Arc<Config>, again: bool) -> KafkaSink {
                 source: true,
                 int8_as_text: false,
             },
+            ..JsonEncoder::default()
         };
         let start = match stored(config.clone()).await {
             Ok(Some(position)) => position.lsn,

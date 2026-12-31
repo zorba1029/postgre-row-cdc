@@ -1670,3 +1670,7 @@ DONE: s1 s2 s3 s4 i6 cost discard errors (partitions: 1 3)
 | `40d8215` (CI 결과의 기록; 코드는 `3ba399f`) | 51977904613 | `kafka-faults` 실패(같은 `snapshot`의 거부), 나머지 여덟 통과 |
 | `e788ede` (시작 검사: 위치를 다시 읽는다) | 51983092909 | 아홉 작업 통과 |
 | `e788ede` (시작 검사: 위치를 다시 읽는다) | 51983097921 | `ops` 실패(`FAIL  names: the source server could not decode the WAL of its slot, 4 times`: `could not map filenumber "base/16384/16871" to relation OID`. PostgreSQL 17.12의 알려진 동작, `dev-log-v0.7.md` Step 3), 나머지 여덟 통과. 실패한 작업만 다시 실행해 통과 |
+| `73ef318` (Phase 9의 마지막 커밋) | 51989386008, 51989380158 | 아홉 작업 통과(두 실행 모두) |
+| `58a8041` (PR #11 병합, `main`) | 51994400889 | 아홉 작업 통과 |
+| `d374810` (실험의 빌드) | 52000583154 | 아홉 작업 통과 |
+| `cfa3bab` (PR #12 병합, `main`) | 52051459006 | 아홉 작업 통과 |

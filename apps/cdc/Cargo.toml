@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 cdc-core.workspace = true
 cdc-engine.workspace = true
+cdc-debezium.workspace = true
 cdc-json.workspace = true
 cdc-telemetry.workspace = true
 source-postgres.workspace = true
@@ -25,3 +26,6 @@ tokio = { workspace = true, features = ["rt-multi-thread", "net"] }
 tokio-postgres.workspace = true
 toml.workspace = true
 tracing.workspace = true
+
+[lints]
+workspace = true

@@ -22,7 +22,8 @@ use std::{
 };
 use tracing::{error, info, warn};
 
-const USAGE: &str = "cdc setup             both of the following
+const USAGE: &str = "cdc --version | --help
+cdc setup             both of the following
 cdc setup source      create the table, publication, slot and the two roles on the source
 cdc setup sink        create the tables on the sink and initialise it for the source
 cdc setup [source] --no-slot
@@ -68,7 +69,8 @@ the names a setting has in the file.
                         superseded (0: never)
   CDC_ADMIN_LISTEN      host:port on which the running pipeline answers GET /metrics
                         (Prometheus text), /status (JSON) and /health; unset: it does not
-                        listen. No authentication: a local address or a trusted network
+                        listen. No authentication: an address other hosts can reach is
+                        refused without CDC_ADMIN_ALLOW_REMOTE=1
   CDC_STATS_SECS        a line of statistics in the log this often (default 60; 0: none)
   CDC_STAGE_TIMES=1     sum the time of each stage of the pipeline (/metrics:
                         cdc_stage_seconds_total); it reads the clock several times a row
@@ -92,7 +94,9 @@ the names a setting has in the file.
   CDC_KAFKA_TXN_TIMEOUT_MS
                         a Kafka sink: the longest one source transaction may take to send
                         (default 900000, the broker's own limit unless that was changed)
-  CDC_KAFKA_QUEUE_KBYTES, CDC_KAFKA_INT8_AS_TEXT=1, CDC_KAFKA_CLIENT=name=value,...
+  CDC_KAFKA_QUEUE_KBYTES, CDC_KAFKA_INT8_AS_TEXT=1, CDC_KAFKA_TOMBSTONES=1,
+  CDC_KAFKA_KEYS=schema.table=column+column,..., CDC_KAFKA_FORMAT=native|debezium,
+  CDC_KAFKA_CLIENT=name=value,...
                         a Kafka sink: memory of the client, int8 as text, client settings
   CDC_SOURCE_ADMIN_URL  used by `setup source` only: creates objects and roles on the source
   CDC_REPLICATOR_PASSWORD, CDC_VERIFIER_PASSWORD
@@ -414,7 +418,8 @@ fn stream(once: bool, crash_at: Option<CrashAt>) -> Result<()> {
         false => cdc_core::Stages::default(),
     };
     if let Some(address) = config::get("CDC_ADMIN_LISTEN").filter(|a| !a.is_empty()) {
-        let listener = runtime.block_on(admin::listen(&address))?;
+        let remote = config::var::<u8>("CDC_ADMIN_ALLOW_REMOTE")? == Some(1);
+        let listener = runtime.block_on(admin::listen(&address, remote))?;
         runtime.spawn(admin::serve(listener, counters.clone()));
     }
     match config::var::<u64>("CDC_STATS_SECS")?.unwrap_or(60) {
@@ -864,6 +869,17 @@ fn configure(file: Option<&str>) -> Result<()> {
 
 fn main() -> ExitCode {
     let mut args = env::args().skip(1).collect::<Vec<_>>();
+    match args.first().map(String::as_str) {
+        Some("--version" | "-V") => {
+            println!("cdc {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        Some("--help" | "-h") => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        _ => {}
+    }
     // A wrong command line is answered with the usage text, not with a log line, and so
     // is a configuration that cannot be read.
     let command = config_file(&mut args).and_then(|file| {

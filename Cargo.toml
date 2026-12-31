@@ -3,14 +3,18 @@ resolver = "2"
 members = ["crates/*", "apps/*"]
 
 [workspace.package]
-version = "0.4.0"
+version = "1.0.0"
 edition = "2021"
 rust-version = "1.88"
 publish = false
 
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
 [workspace.dependencies]
 cdc-core = { path = "crates/cdc-core" }
 cdc-engine = { path = "crates/cdc-engine" }
+cdc-debezium = { path = "crates/cdc-debezium" }
 cdc-json = { path = "crates/cdc-json" }
 sink-kafka = { path = "crates/sink-kafka" }
 cdc-telemetry = { path = "crates/cdc-telemetry" }
