@@ -1,381 +1,383 @@
-# pg-row-cdc 개발 계획 스펙
+# pg-row-cdc development plan spec
 
-| 항목 | 기준 |
+English | [한국어](pg-row-dev-plan-spec-kr.md)
+
+| Item | Basis |
 |---|---|
-| 독자 | 프로젝트 소유자, 이후 단계를 구현하는 개발자 |
-| 용도 | 목표, 현재 구조의 문제, 목표 구조, 검증 체계, 단계별 계획을 확정한다 |
-| 수준 | 설계 방향과 단계 계획. 인터페이스의 시그니처, 메시지 형식, SQL은 Phase별 스펙에 둔다 |
-| 작성일 | 2026-12-19. 2026-12-18의 초안을 논의 결과로 대체한다. 같은 날 Phase 4~6의 순서를 바꿨다(9장) |
-| 기준 코드 | v0.2 완료 시점(커밋 `d1b4145` 이후) |
-| 상태 | Phase 8까지 구현했다(`dev-log-v0.4.md`–`dev-log-v0.8.md`). 아래는 그 전의 기록이다: Phase 4 구현 완료(병합 전, `dev-log-v0.4.md`). Phase 5의 스펙(`v0.5-spec.md`)은 2026-12-19에 확정했다. Phase의 순서는 2026-12-19에 확정했다. Phase 4의 Step은 같은 날 `v0.4-spec.md`의 확정에 맞춰 고쳤다 |
+| Reader | The owner of the project, developers who implement the later phases |
+| Purpose | Settles the goal, the problems of the current structure, the target structure, the verification system and the plan by phases |
+| Level | Direction of the design and plan by phases. The signatures of interfaces, the message formats and the SQL are left to the spec of each phase |
+| Written on | 2026-12-19. Replaces the draft of 2026-12-18 with the result of the discussion. On the same day the order of Phases 4 to 6 was changed (section 9) |
+| Code it refers to | The state when v0.2 was completed (after commit `d1b4145`) |
+| Status | Implemented up to Phase 8 (`dev-log-v0.4.md`–`dev-log-v0.8.md`). What follows is the record from before that: Phase 4 implemented (before the merge, `dev-log-v0.4.md`). The spec of Phase 5 (`v0.5-spec.md`) was confirmed on 2026-12-19. The order of the phases was confirmed on 2026-12-19. The steps of Phase 4 were changed on the same day to match the confirmed `v0.4-spec.md` |
 
-## 1. 결론
+## 1. Conclusion
 
-**pg-row-cdc는 PostgreSQL의 행 변경을 원본 밖으로 순서대로 전달하는 엔진이다.** 최종 전달 대상은 Kafka이고, 최종 품질 수준은 상용 제품(Debezium 수준)이다. v0.2까지의 구현은 수집한 변경을 원본과 같은 DB에 다시 저장했으며, 이 전제가 설계와 검증 전체에 스며 있었다. 이후 계획은 이 전제를 없애는 데서 시작한다.
+**pg-row-cdc is an engine that delivers the row changes of PostgreSQL out of the source, in order.** The final target of delivery is Kafka, and the final level of quality is that of a commercial product (the level of Debezium). The implementation up to v0.2 stored the captured changes in the same DB as the source, and this premise ran through the whole design and verification. The plan from here on begins with removing this premise.
 
-확정한 방향은 다섯 가지다.
+Five directions are settled.
 
-1. **원본에는 쓰지 않는다.** 엔진은 원본에 대해 복제와 읽기 권한만 갖는다.
-2. **Sink는 원본과 분리한다.** 개발용 Sink는 별도의 PostgreSQL 인스턴스, 최종 대상은 Kafka다. Sink의 계약은 트랜잭션을 공유할 수 없는 대상(Kafka)을 기준으로 정의한다.
-3. **검증은 별도 프로그램과 여러 층으로 한다.** 전달된 이벤트를 다시 읽어 원본과 대조하는 `verifier`를 두고, 검증을 여덟 층으로 나눈다(8장).
-4. **처음부터 시뮬레이션이 가능한 구조로 만든다.** 파이프라인의 논리는 소스, Sink, 시계의 세 인터페이스에만 의존한다.
-5. **저장소는 모노레포다.** 전체 구조를 먼저 정하고(7장), 크레이트는 코드가 생길 때 만든다.
+1. **Nothing is written to the source.** The engine has only replication and read privileges on the source.
+2. **The sink is separate from the source.** The sink for development is a separate PostgreSQL instance; the final target is Kafka. The contract of the sink is defined for a target that cannot share a transaction (Kafka).
+3. **Verification is done by a separate program and in several layers.** There is a `verifier` that reads the delivered events again and compares them with the source, and verification is divided into eight layers (section 8).
+4. **The structure allows simulation from the beginning.** The logic of the pipeline depends only on three interfaces: source, sink and clock.
+5. **The repository is a monorepo.** The whole structure is decided first (section 7), and a crate is made when there is code for it.
 
-순서는 구조 재편과 시뮬레이션(Phase 3), 소스와 Sink의 분리 및 `verifier`와 부하 생성기(Phase 4), 일반화(Phase 5: 다중 테이블, 복제 식별자, 타입, 스키마 변경), Kafka Sink(Phase 6), 초기 스냅샷(Phase 7)이다. 여러 곳이 의존하는 것을 먼저 확정하고 그 뒤로는 추가만 하도록 정한 순서다(9장). 다중 테이블과 타입을 다룬 스펙 초안은 `v0.5-spec-draft.md`에 있으며 Phase 5에서 다시 쓴다.
+The order is: restructuring and simulation (Phase 3), separation of source and sink with the `verifier` and the load generator (Phase 4), generalisation (Phase 5: several tables, replica identities, types, schema changes), Kafka sink (Phase 6), initial snapshot (Phase 7). The order was chosen so that what many places depend on is settled first and everything after it is only added (section 9). The draft of a spec that dealt with several tables and types is in `v0.5-spec-draft.md` and is written again in Phase 5.
 
-## 2. 목표
+## 2. Goal
 
-| 구분 | 내용 |
+| Item | Content |
 |---|---|
-| 최종 수준 | 상용 수준의 PostgreSQL CDC 엔진. Debezium은 이 수준의 기준이며, 지금 맞출 출력 형식이 아니다 |
-| 엔진의 성격 | 이벤트 전달. 다른 DB에 테이블을 복제해 최신 상태를 유지하는 것(적용)은 범위가 아니다 |
-| 실행 형태 | Rust 실행 파일. JVM과 Kafka Connect가 필요 없다 |
-| 현재 단계의 목표 | 원본과 분리된 구조, 정의된 보장, 그 보장을 확인하는 검증 체계 |
-| 이후 확장 | MySQL 소스, 웹 관리 콘솔 |
+| Final level | A PostgreSQL CDC engine of commercial level. Debezium is the standard for this level, not an output format to match now |
+| Nature of the engine | Delivery of events. Replicating tables into another DB and keeping the latest state there (applying) is out of scope |
+| Form of execution | A Rust executable. No JVM and no Kafka Connect are needed |
+| Goal of the current stage | A structure separate from the source, defined guarantees, and a verification system that checks those guarantees |
+| Later extensions | MySQL source, web management console |
 
-신뢰성 기준은 연구 노트의 다섯 가지(누락 없음, 트랜잭션 일관성, 내구성 있는 체크포인트, 안전한 재처리, 유한한 메모리)를 유지하고, 5장에서 검증 가능한 성질로 다시 적는다.
+The criteria of reliability keep the five of the research note (nothing missing, transactional consistency, durable checkpoints, safe reprocessing, bounded memory), and section 5 writes them again as properties that can be verified.
 
-## 3. 현재 구조의 문제
+## 3. Problems of the current structure
 
-v0.2는 수집한 변경을 원본 DB의 `row_events`에 저장한다. 복제 연결, Sink, 시작 검사가 모두 접속 설정 하나(`DATABASE_URL`)를 쓴다.
+v0.2 stores the captured changes in `row_events` of the source DB. The replication connection, the sink and the start check all use one connection setting (`DATABASE_URL`).
 
-### 3.1 같은 DB에 저장하는 구조의 문제
+### 3.1 Problems of storing in the same DB
 
-| 번호 | 문제 | 내용 |
+| No. | Problem | Content |
 |---:|---|---|
-| 1 | 목적과 맞지 않는다 | 변경을 원본 밖으로 내보내는 것이 목적인데 결과가 원본 안에 남는다. 하류의 소비자는 `row_events`를 다시 폴링해야 한다 |
-| 2 | 원본에 쓰기 부하를 되돌린다 | 수집한 행마다 원본에 INSERT가 하나 더 생기고, 그 WAL을 서버의 논리 디코딩이 다시 읽는다 |
-| 3 | 유휴 상태에서도 원본에 쓴다 | 아래 실측 참조 |
-| 4 | 장애 범위가 같다 | 원본이 없어지면 결과도 없어진다. `row_events`에 보존 기간이 없어 원본의 디스크를 쓴다 |
-| 5 | 가장 쉬운 경우만 검증했다 | "이벤트와 체크포인트를 한 트랜잭션으로 저장"은 같은 DB여서 성립한다. v0.2의 고장 주입 결과는 이 조건 안에서만 유효하다 |
-| 6 | 측정값이 대표성이 없다 | 초당 7만~10만 행은 같은 장비, 같은 DB에 넣은 수치다 |
-| 7 | 권한이 과하다 | 수집 계정이 원본에 쓰기 권한을 가져야 한다 |
+| 1 | It does not fit the purpose | The purpose is to send changes out of the source, but the result stays inside the source. A downstream consumer has to poll `row_events` again |
+| 2 | It returns write load to the source | For every captured row one more INSERT is made on the source, and the server's logical decoding reads that WAL again |
+| 3 | It writes to the source even when idle | See the measurement below |
+| 4 | The failure scope is the same | If the source is lost, the result is lost too. `row_events` has no retention period and uses the disk of the source |
+| 5 | Only the easiest case was verified | "Events and checkpoint are stored in one transaction" holds because it is the same DB. The fault injection results of v0.2 are valid only under this condition |
+| 6 | The measured values are not representative | 70,000 to 100,000 rows per second is the figure for the same machine and the same DB |
+| 7 | The privileges are excessive | The capturing account must have write privileges on the source |
 
-3번의 실측(2026-12-19, 임시 컨테이너, 부하 없음): Consumer가 없을 때는 서버의 체크포인트 한 번 이후 WAL 위치가 멈췄다. Consumer를 실행하자 2분 동안 체크포인트 행의 트랜잭션 번호가 753에서 761로 증가했다. 약 15초마다 트랜잭션 하나다. 유휴 구간을 확인해 체크포인트를 갱신하면 그 갱신이 WAL을 만들고, 서버가 이를 알리면 다시 유휴 구간으로 처리하는 순환이다. v0.2의 완료 조건 4를 통과시킨 기능이 이 순환을 만든다.
+The measurement for number 3 (2026-12-19, throw-away container, no load): without the Consumer the WAL position stopped after one checkpoint of the server. When the Consumer was started, the transaction number of the checkpoint row rose from 753 to 761 in 2 minutes. That is one transaction about every 15 seconds. It is a cycle: when an idle span is confirmed and the checkpoint is updated, that update makes WAL, and when the server reports it, it is again processed as an idle span. The feature that made completion condition 4 of v0.2 pass creates this cycle.
 
-### 3.2 같은 원인에서 나온 문제
+### 3.2 Problems from the same cause
 
-| 문제 | 내용 |
+| Problem | Content |
 |---|---|
-| Sink의 계약이 없다 | Sink가 PostgreSQL 전용 코드이고, 묶음 규칙과 체크포인트 규칙이 그 안에 섞여 있다. "저장이 끝났다"를 알리는 방법이 인터페이스로 정의되어 있지 않다 |
-| 내부 이벤트와 출력 형식이 하나다 | JSON이 유일한 형태다. 형식을 바꾸면 Sink를 고쳐야 한다 |
-| 처리 위치의 기준이 둘이다 | 서버의 슬롯과 체크포인트 테이블이 각각 위치를 갖는다. 어느 쪽이 기준인지는 Sink가 같은 DB라는 전제에서만 정해져 있다 |
-| 논리를 DB 없이 시험할 수 없다 | Receiver, Sink, Supervisor의 검증이 모두 Docker 스크립트다. 한 번에 몇 분이 걸려 고장 주입을 12회만 실행했다 |
-| 검증이 최종 상태만 본다 | 중간 이벤트가 빠져도 뒤의 변경이 같은 행을 덮으면 검사를 통과한다 |
-| 실습용 코드가 실행 경로에 있다 | 기본 로그 수준에서 행마다 로그를 한 줄 쓰고, 고장 주입용 종료 코드가 본 코드 안에 있다 |
+| The sink has no contract | The sink is code for PostgreSQL only, and the rules for batches and for the checkpoint are mixed into it. The way to report "storing is finished" is not defined as an interface |
+| The internal event and the output format are one | JSON is the only form. To change the format, the sink must be changed |
+| There are two authorities for the processed position | The server's slot and the checkpoint table each have a position. Which one is the authority is decided only under the premise that the sink is the same DB |
+| The logic cannot be tested without a DB | The verification of Receiver, Sink and Supervisor is all Docker scripts. One run takes several minutes, so fault injection was run only 12 times |
+| Verification looks only at the final state | Even if an intermediate event is missing, the check passes when a later change overwrites the same row |
+| Code for practice is in the execution path | At the default log level one log line is written for each row, and the exit code for fault injection is inside the main code |
 
-## 4. 설계 원칙
+## 4. Design principles
 
-1. **원본에 쓰지 않는다.** 슬롯과 Publication의 생성만 예외이며 운영자의 설정 작업으로 분리한다.
-2. **보고하는 위치는 Sink가 저장을 확인한 위치를 넘지 않는다.** v0.2의 규칙을 유지하되, Sink가 어떤 종류든 성립하도록 계약으로 만든다.
-3. **전달은 at-least-once이고 중복은 식별할 수 있다.** 모든 이벤트가 `(commit_lsn, event_index)`를 갖는다. exactly-once는 뒤로 미룬다.
-4. **메모리는 유한하다.** 모든 채널과 버퍼에 상한이 있고, Sink가 느리면 수신을 멈춘다.
-5. **상태는 한 소유자만 가진다.** Actor 모델의 상태 소유 원칙을 유지한다.
-6. **논리는 입출력과 분리한다.** 시뮬레이션에서 같은 논리가 가짜 입출력 위에서 결정적으로 실행된다.
-7. **내부 이벤트 모델과 출력 형식을 분리한다.** 형식은 인코더가 정한다. Debezium 호환 형식은 인코더 하나로 추가한다.
-8. **병렬성과 Actor는 측정된 필요에 따라 추가한다.** 추가할 때도 6번을 지킨다.
-9. **검증이 잡지 못하는 범위를 문서에 적는다.**
+1. **Do not write to the source.** Creating the slot and the publication is the only exception, and it is separated as a setup task of the operator.
+2. **The reported position does not go beyond the position the sink has confirmed as stored.** The rule of v0.2 is kept, but made into a contract so that it holds for any kind of sink.
+3. **Delivery is at-least-once and duplicates can be identified.** Every event has `(commit_lsn, event_index)`. Exactly-once is postponed.
+4. **Memory is bounded.** Every channel and buffer has an upper limit, and when the sink is slow, receiving stops.
+5. **State has only one owner.** The principle of state ownership of the Actor model is kept.
+6. **Logic is separated from input and output.** In the simulation the same logic runs deterministically on fake input and output.
+7. **The internal event model and the output format are separated.** The encoder decides the format. The Debezium-compatible format is added as one encoder.
+8. **Parallelism and Actors are added according to a measured need.** Number 6 is kept when they are added.
+9. **What verification cannot catch is written in the documents.**
 
-## 5. 보장하는 성질
+## 5. Guaranteed properties
 
-검증의 대상이 되는 불변식이다. 각 Phase의 완료 조건은 이 번호를 참조한다.
+These are the invariants that are the subject of verification. The completion conditions of each phase refer to these numbers.
 
-| 번호 | 성질 | 내용 |
+| No. | Property | Content |
 |---:|---|---|
-| I1 | 완전성 | 원본에서 커밋된 발행 대상 변경은 모두 전달된다 |
-| I2 | 무결성 | 원본에 없던 변경과 롤백된 변경은 전달되지 않는다 |
-| I3 | 순서 | 같은 행의 변경은 커밋 순서대로 전달된다. 트랜잭션 단위의 순서는 Sink의 종류에 따라 다르며 Sink별로 명시한다 |
-| I4 | 중복의 식별 가능성 | 다시 전달된 이벤트는 키 `(commit_lsn, event_index)`와 내용이 처음과 같다 |
-| I5 | 위치의 안전성 | 서버에 보고한 위치는 Sink가 저장을 확인한 위치를 넘지 않는다 |
-| I6 | 유한한 자원 | 트랜잭션의 크기, Sink의 지연과 무관하게 메모리가 상한 안에 있다 |
-| I7 | 원본 비간섭 | 엔진은 원본에 쓰지 않는다. 유휴 상태에서 원본의 WAL이 엔진 때문에 전진하지 않는다 |
+| I1 | Completeness | Every change committed on the source that is to be published is delivered |
+| I2 | Integrity | Changes that were not on the source and changes that were rolled back are not delivered |
+| I3 | Order | Changes of the same row are delivered in commit order. The order by transaction differs by the kind of sink and is stated for each sink |
+| I4 | Identifiability of duplicates | An event delivered again has the same key `(commit_lsn, event_index)` and the same content as the first time |
+| I5 | Safety of the position | The position reported to the server does not go beyond the position the sink has confirmed as stored |
+| I6 | Bounded resources | Memory stays within the limit regardless of the size of a transaction and the delay of the sink |
+| I7 | No interference with the source | The engine does not write to the source. When idle, the WAL of the source does not advance because of the engine |
 
-## 6. 목표 구조
+## 6. Target structure
 
-### 6.1 프로그램
+### 6.1 Programs
 
-| 프로그램 | 역할 | 원본 DB 권한 |
+| Program | Role | Privileges on the source DB |
 |---|---|---|
-| `cdc` | 복제 스트림을 받아 Sink에 전달한다 | 복제. 스트림에는 테이블 읽기가 필요 없음을 확인했다(`v0.4-spec.md` 3.4). Phase 7부터 초기 스냅샷을 위해 Publication 테이블의 `SELECT`를 가진다(`v0.7-spec.md` 결정 3) |
-| `verifier` | 전달된 이벤트를 다시 읽어 원본과 대조한다 | 복제(기준 경로용 슬롯), 읽기 |
-| `producer` | 부하 생성기 | 쓰기 |
+| `cdc` | Receives the replication stream and delivers it to the sink | Replication. It was confirmed that the stream does not need read access to the tables (`v0.4-spec.md` 3.4). From Phase 7 on it has `SELECT` on the tables of the publication for the initial snapshot (`v0.7-spec.md` decision 3) |
+| `verifier` | Reads the delivered events again and compares them with the source | Replication (slot for the reference path), read |
+| `producer` | Load generator | Write |
 
 ```mermaid
 flowchart LR
-    APP[producer] -->|SQL| PG[(원본 PostgreSQL)]
-    PG -->|복제 스트림| CDC[cdc]
-    CDC -->|위치 보고| PG
-    CDC --> DEV[(개발용 Sink<br/>별도 PostgreSQL)]
+    APP[producer] -->|SQL| PG[(Source PostgreSQL)]
+    PG -->|replication stream| CDC[cdc]
+    CDC -->|position report| PG
+    CDC --> DEV[(Sink for development<br/>separate PostgreSQL)]
     CDC --> K[(Kafka)]
     DEV --> V[verifier]
     K --> V
-    PG -->|기준 경로와 테이블 조회| V
+    PG -->|reference path and table queries| V
 ```
 
-### 6.2 엔진의 내부
+### 6.2 Inside the engine
 
 ```mermaid
 flowchart LR
-    subgraph 인터페이스
-      SRC[소스]
+    subgraph Interfaces
+      SRC[Source]
       SNK[Sink]
-      CLK[시계]
+      CLK[Clock]
     end
-    SRC --> PIPE[파이프라인 논리<br/>수신, 묶음, 위치 보고, 재시작]
+    SRC --> PIPE[Pipeline logic<br/>receiving, batches, position report, restart]
     PIPE --> SNK
     CLK --> PIPE
-    SRC -.실제.-> P1[PostgreSQL 복제]
-    SRC -.시험.-> P2[가짜 소스]
-    SNK -.실제.-> S1[PostgreSQL, Kafka]
-    SNK -.시험.-> S2[메모리 Sink]
-    CLK -.실제.-> C1[시스템 시계]
-    CLK -.시험.-> C2[가상 시계]
+    SRC -.real.-> P1[PostgreSQL replication]
+    SRC -.test.-> P2[Fake source]
+    SNK -.real.-> S1[PostgreSQL, Kafka]
+    SNK -.test.-> S2[In-memory sink]
+    CLK -.real.-> C1[System clock]
+    CLK -.test.-> C2[Virtual clock]
 ```
 
-| 인터페이스 | 책임 | 계약의 핵심 |
+| Interface | Responsibility | Core of the contract |
 |---|---|---|
-| 소스 | 변경 수신, 위치 보고, 재연결 | 커밋 순서대로 전달한다. 재시작하면 보고된 위치 이후부터 다시 전달한다 |
-| Sink | 이벤트 저장 | 저장을 확인한 위치를 돌려준다. 같은 키의 이벤트를 다시 받아도 결과가 같다 |
-| 시계 | 현재 시각, 대기 | 논리는 시각을 이 통로로만 읽는다. Phase 3 스펙에서 별도 인터페이스 대신 런타임(Tokio)의 가상 시간을 쓰기로 정했다 |
+| Source | Receiving changes, reporting the position, reconnecting | Delivers in commit order. After a restart it delivers again from after the reported position |
+| Sink | Storing events | Returns the position confirmed as stored. Receiving events with the same key again gives the same result |
+| Clock | Current time, waiting | The logic reads the time only through this path. The spec of Phase 3 decided to use the virtual time of the runtime (Tokio) instead of a separate interface |
 
-- v0.2의 Receiver, Sink Actor, Supervisor는 이 구조에서 파이프라인 논리가 된다. Actor 수와 감독 방식(전체 재시작)은 바꾸지 않는다.
-- Sink가 트랜잭션을 지원하면 이벤트와 위치를 함께 저장할 수 있으나, 이것은 그 Sink 안의 선택이며 계약에 포함하지 않는다.
-- 재시작 위치의 기준(슬롯 단독, 또는 Sink에 기록된 위치의 병용)과 시작 검사는 Phase 4의 스펙에서 정한다(10장).
+- The Receiver, Sink Actor and Supervisor of v0.2 become the pipeline logic in this structure. The number of Actors and the way of supervision (restart of all) are not changed.
+- If the sink supports transactions, it can store the events and the position together, but this is a choice inside that sink and is not part of the contract.
+- The authority for the restart position (the slot alone, or together with a position recorded in the sink) and the start check are decided in the spec of Phase 4 (section 10).
 
-### 6.3 Kafka에서 달라지는 점
+### 6.3 What is different with Kafka
 
-| 항목 | 내용 |
+| Item | Content |
 |---|---|
-| 처리 위치 | 브로커가 저장을 확인한 위치까지만 서버에 보고한다. Kafka와 PostgreSQL은 트랜잭션을 공유하지 못한다 |
-| 중복 | 재시작하면 같은 이벤트가 다시 들어갈 수 있다. 소비자가 키로 걸러 낸다. `verifier`가 이 규칙의 첫 번째 소비자다 |
-| 순서 | 파티션 안에서만 보장된다. 테이블별 토픽에 기본 키를 메시지 키로 쓰면 행 단위 순서는 지켜지고, 여러 테이블에 걸친 트랜잭션의 순서는 토픽 사이에서 보장되지 않는다 |
-| 형식 | JSON 인코더로 시작한다 |
+| Processed position | Only up to the position the broker has confirmed as stored is reported to the server. Kafka and PostgreSQL cannot share a transaction |
+| Duplicates | After a restart the same events can go in again. The consumer filters them out by key. The `verifier` is the first consumer of this rule |
+| Order | Guaranteed only within a partition. With a topic per table and the primary key as message key, the order by row is kept; the order of a transaction that spans several tables is not guaranteed between topics |
+| Format | Begins with a JSON encoder |
 
-트랜잭션 경계를 소비자에게 어떻게 보일지는 정하지 않았다(10장).
+How the transaction boundary is shown to consumers is not decided (section 10).
 
-## 7. 저장소 구조
+## 7. Structure of the repository
 
-Cargo 워크스페이스 하나로 관리한다. 아래는 목표 구조다. "시점"이 지난 것만 실제로 존재한다.
+It is managed as one Cargo workspace. What follows is the target structure. Only what is past its "Time" actually exists.
 
 ```text
 pg-row-cdc/
-├── Cargo.toml                워크스페이스
+├── Cargo.toml                workspace
 ├── crates/
-│   ├── cdc-core/             이벤트 모델, 위치, 세 인터페이스, 인코더 인터페이스
-│   ├── cdc-engine/           파이프라인 논리, 감독, 재시작
-│   ├── cdc-testkit/          가짜 소스, 메모리 Sink, 가상 시계, 고장 일정, 불변식 검사기
-│   ├── source-postgres/      복제 연결, pgoutput 디코더, 슬롯과 Publication
-│   ├── cdc-json/             JSON 인코더 (Phase 6)
-│   ├── sink-postgres/        개발용 Sink
+│   ├── cdc-core/             event model, position, the three interfaces, encoder interface
+│   ├── cdc-engine/           pipeline logic, supervision, restart
+│   ├── cdc-testkit/          fake source, in-memory sink, virtual clock, fault schedule, invariant checker
+│   ├── source-postgres/      replication connection, pgoutput decoder, slot and publication
+│   ├── cdc-json/             JSON encoder (Phase 6)
+│   ├── sink-postgres/        sink for development
 │   └── sink-kafka/
 ├── apps/
 │   ├── cdc/
 │   ├── verifier/
 │   └── producer/
-├── tests/                    실제 시스템 통합, 고장 주입
+├── tests/                    integration with real systems, fault injection
 ├── scripts/  sql/  docker/
-├── notes/                    스펙, 개발 기록, 측정 보고서
+├── notes/                    specs, development logs, measurement reports
 └── .github/workflows/
 ```
 
-| 크레이트 | 시점 | 연구 노트의 대응 |
+| Crate | Time | Counterpart in the research note |
 |---|---|---|
 | `cdc-core`, `cdc-engine`, `cdc-testkit`, `source-postgres`, `sink-postgres`, `apps/cdc`, `apps/producer` | Phase 3 | cdc-core, cdc-runtime, cdc-engine, cdc-pipeline, source-postgres, sink-postgres, cdc-cli |
-| `apps/verifier` | Phase 4 | 없음(tests) |
+| `apps/verifier` | Phase 4 | None (tests) |
 | `sink-kafka` | Phase 6 | sink-kafka |
-| 설정, 지표, 관리 API | Phase 8 | cdc-config, cdc-metrics, cdc-management |
-| MySQL 소스, 파일과 S3 Sink, 웹 콘솔 | v1.0 이후 | source-mysql, sink-file, sink-s3, cdc-web |
+| Settings, metrics, management API | Phase 8 | cdc-config, cdc-metrics, cdc-management |
+| MySQL source, file and S3 sinks, web console | After v1.0 | source-mysql, sink-file, sink-s3, cdc-web |
 
-의존 규칙은 세 가지다.
+There are three dependency rules.
 
-1. `cdc-core`는 다른 크레이트와 입출력 라이브러리에 의존하지 않는다.
-2. 소스와 Sink 크레이트는 `cdc-core`와 인코더 크레이트(`cdc-json`)에만 의존한다(2026-12-20: 인코더 크레이트를 더했다. 두 Sink가 같은 JSON을 내야 한다). `cdc-engine`은 `cdc-core`에만 의존하고 구체적인 소스와 Sink를 모른다.
-3. 구체적인 조합은 `apps/`에서만 한다. `verifier`는 `source-postgres`의 디코더와 타입 변환을 쓰지 않는다(8장).
+1. `cdc-core` does not depend on other crates or on input/output libraries.
+2. The source and sink crates depend only on `cdc-core` and the encoder crate (`cdc-json`) (2026-12-20: the encoder crate was added. Both sinks must give the same JSON). `cdc-engine` depends only on `cdc-core` and does not know concrete sources and sinks.
+3. Concrete combinations are made only in `apps/`. The `verifier` does not use the decoder and the type conversion of `source-postgres` (section 8).
 
-## 8. 검증 체계
+## 8. Verification system
 
-| 층 | 방법 | 잡는 오류 | 대상 성질 | 시점 |
+| Layer | Method | Errors it catches | Properties | Time |
 |---:|---|---|---|---|
-| 1 | 단위와 속성 테스트. 디코더와 타입 변환에 무작위 입력, 잘못된 바이트열에 대한 퍼징 | 해석 오류, 경계값, 비정상 입력에서의 중단 | I1, I2 | Phase 3부터 |
-| 2 | 결정적 시뮬레이션. 가짜 소스와 메모리 Sink에 중단, 지연, 중복, 연결 끊김을 시드로 주입 | 재시작과 위치 보고 논리의 오류 | I1~I6 | Phase 3 |
-| 3 | 건별 대조. 독립 경로로 읽은 이벤트 목록과 전달된 이벤트를 1:1 비교 | 중간 이벤트의 누락, 중복, 순서 오류 | I1~I4 | Phase 4 |
-| 4 | 최종 상태 대조. 복원한 상태와 원본 테이블 비교 | 값과 타입의 왕복 오류 | I1, I2 | Phase 4 |
-| 5 | 실제 시스템 고장 주입. 강제 종료, 네트워크 단절과 지연, 브로커 중단, DB 재시작, 디스크 부족, 슬롯 무효화 | 실제 드라이버와 서버에서만 나타나는 동작 | I1~I7 | Phase 4, 5. 디스크 부족은 Phase 9 |
-| 6 | 장시간 실행. 72시간 이상 부하와 고장을 반복하며 3, 4층을 주기적으로 실행 | 누수, 드문 경합, 위치의 표류 | I1~I7 | Phase 9 |
-| 7 | 호환성. PostgreSQL 버전별, 타입별, DDL별 | 버전에 따른 프로토콜과 동작의 차이 | I1, I2 | Phase 5부터 |
-| 8 | 운영 중 대조. 운영 환경에서 주기적으로 건수와 체크섬 비교, 지연 지표 | 배포 후의 설정 오류와 불일치 | I1, I2 | Phase 8 |
+| 1 | Unit and property tests. Random input to the decoder and the type conversion, fuzzing with malformed byte strings | Errors of interpretation, boundary values, aborts on abnormal input | I1, I2 | From Phase 3 |
+| 2 | Deterministic simulation. Stops, delays, duplicates and lost connections are injected by seed into a fake source and an in-memory sink | Errors in the logic of restart and position report | I1–I6 | Phase 3 |
+| 3 | Comparison event by event. The list of events read over an independent path is compared 1:1 with the delivered events | Missing intermediate events, duplicates, errors of order | I1–I4 | Phase 4 |
+| 4 | Comparison of the final state. The rebuilt state is compared with the source tables | Round-trip errors of values and types | I1, I2 | Phase 4 |
+| 5 | Fault injection on real systems. Kills, network cuts and delays, broker stops, DB restarts, lack of disk space, slot invalidation | Behaviour that appears only with real drivers and servers | I1–I7 | Phases 4 and 5. Lack of disk space in Phase 9 |
+| 6 | Long run. Load and faults are repeated for 72 hours or more, and layers 3 and 4 are run periodically | Leaks, rare races, drift of the position | I1–I7 | Phase 9 |
+| 7 | Compatibility. By PostgreSQL version, by type, by DDL | Differences of protocol and behaviour between versions | I1, I2 | From Phase 5 |
+| 8 | Comparison while the source is written to. In the production environment, periodic comparison of counts and checksums, metrics of the lag | Configuration errors and mismatches after deployment | I1, I2 | Phase 8 |
 
-- **2층의 조건**: 난수는 시드에서만 나오고, 시각은 시계 인터페이스로만 읽으며, 논리 안에서 임의로 태스크를 만들지 않는다. 실패한 시드로 같은 실행을 재현한다. 가짜 소스는 PostgreSQL의 계약(커밋 순서, 보고된 위치부터의 재전송)을 모형으로 갖고, 모형이 맞는지는 5층으로 확인한다.
-- **3층의 독립성**: 기준 경로는 `verifier`가 만든 두 번째 슬롯을 서버의 텍스트 형식 출력 플러그인(`test_decoding`)으로 읽는다. 엔진과 플러그인, 해석 코드가 모두 다르다. 서버의 논리 디코딩 자체는 공유하므로 그 부분의 오류는 잡지 못한다.
-- **4층의 독립성**: 값의 비교는 PostgreSQL에 맡긴다. 전달된 값을 원래 타입으로 되돌려 원본과 비교한다.
-- **시뮬레이션 밖에 있는 것**: 복제 클라이언트(`pgwire-replication`) 내부의 피드백 타이머와 연결 처리, 실제 Sink의 드라이버. 5층에서만 확인된다.
-- **v0.2까지 한 것**: 1층의 일부(디코더 정상 경로), 4층(같은 DB 안에서), 5층의 일부(강제 종료, DB 재시작, 슬롯 무효화).
+- **Conditions of layer 2**: random numbers come only from the seed, the time is read only through the clock interface, and the logic does not create tasks at will. A failed seed reproduces the same run. The fake source has the contract of PostgreSQL (commit order, sending again from the reported position) as its model, and layer 5 checks whether the model is right.
+- **Independence of layer 3**: for the reference path the `verifier` reads a second slot it created with the server's output plugin in text format (`test_decoding`). Engine, plugin and interpreting code are all different. The logical decoding of the server itself is shared, so errors in that part are not caught.
+- **Independence of layer 4**: the comparison of values is left to PostgreSQL. The delivered values are turned back into their original types and compared with the source.
+- **What is outside the simulation**: the feedback timer and the connection handling inside the replication client (`pgwire-replication`), and the drivers of the real sinks. They are checked only in layer 5.
+- **What was done up to v0.2**: a part of layer 1 (the normal path of the decoder), layer 4 (within the same DB), a part of layer 5 (kills, DB restart, slot invalidation).
 
-## 9. 구현 Phase
+## 9. Implementation phases
 
-Phase 하나가 버전 하나다. 각 Step은 독립적으로 검증할 수 있는 단위이며, 앞 Step의 검증이 통과한 뒤 다음으로 넘어간다. Step이 끝나면 그 Phase의 개발 기록(`dev-log-v0.N.md`)에 날짜와 함께 기록한다. Phase를 시작할 때 그 Phase의 스펙을 쓴다.
+One phase is one version. Each step is a unit that can be verified on its own, and the next one begins after the verification of the step before has passed. When a step ends, it is recorded with its date in the development log of the phase (`dev-log-v0.N.md`). The spec of a phase is written when the phase begins.
 
-**순서의 기준.** 확장은 진화적이어야 한다. 앞 Phase에서 만든 것을 뒤 Phase가 크게 고치지 않도록, 여러 곳이 의존하는 것을 먼저 확정하고 그 뒤로는 추가만 한다. Phase 3에서 엔진을 인터페이스 뒤로 분리했으므로 엔진, 인터페이스, 시험용 크레이트는 이후 추가만 받는다. 아직 바뀌어야 하면서 여러 곳이 의존하는 것은 이벤트 모델(테이블, 키, 타입, 스키마 버전)이다. Kafka의 토픽과 키, 인코더, `verifier`의 대조 논리가 모두 이벤트 모델에 의존하므로 일반화(Phase 5)를 Kafka(Phase 6)보다 먼저 한다. Sink 계약이 실제 Kafka와 맞는지는 Phase 4의 실험으로 먼저 확인한다(2026-12-19 결정).
+**The criterion for the order.** Extension must be evolutionary. So that a later phase does not change much of what an earlier phase made, what many places depend on is settled first and everything after it is only added. Phase 3 separated the engine behind interfaces, so the engine, the interfaces and the test crate only receive additions from then on. What still has to change and has many places depending on it is the event model (tables, keys, types, schema versions). The topics and keys of Kafka, the encoder and the comparison logic of the `verifier` all depend on the event model, so generalisation (Phase 5) is done before Kafka (Phase 6). Whether the sink contract fits the real Kafka is checked first by the experiment of Phase 4 (decided 2026-12-19).
 
-### Phase 1 — v0.1 SQL 폴링 (완료)
+### Phase 1 — v0.1 SQL polling (done)
 
-Producer와 Consumer의 분리, SQL 함수로 pgoutput 수신, 이벤트와 체크포인트의 원자적 저장.
+Separation of Producer and Consumer, receiving pgoutput through an SQL function, atomic storing of events and checkpoint.
 
-### Phase 2 — v0.2 논리 스트리밍 (완료, 2026-12-18)
+### Phase 2 — v0.2 logical streaming (done, 2026-12-18)
 
-복제 연결, Receiver와 Sink와 Supervisor, 유휴 전진, 역압력, 재연결, 정상 종료, 시작 검사, 고장 주입, 측정, 다중 행 INSERT, CI. 스펙은 `v0.2-spec.md`, 기록은 `dev-log-v0.2.md`, 측정은 `measurement.md`에 있다. 3장의 문제는 이 Phase의 결과물에 대한 것이다.
+Replication connection, Receiver and Sink and Supervisor, idle advance, backpressure, reconnection, graceful shutdown, start check, fault injection, measurement, multi-row INSERT, CI. The spec is in `v0.2-spec.md`, the record in `dev-log-v0.2.md`, the measurement in `measurement.md`. The problems of section 3 are about the result of this phase.
 
-### Phase 3 — v0.3 구조 재편과 시뮬레이션 (Step 1~7 구현 완료, 2026-12-19. 병합 전)
+### Phase 3 — v0.3 restructuring and simulation (Steps 1 to 7 implemented, 2026-12-19. Before the merge)
 
-원본과 같은 DB에 저장하는 동작은 이 Phase에서 아직 바꾸지 않는다. 구조만 바꾸고 동작이 같음을 확인한다.
+The behaviour of storing in the same DB as the source is not changed yet in this phase. Only the structure is changed, and it is confirmed that the behaviour is the same.
 
-| Step | 내용 | 검증 |
+| Step | Content | Verification |
 |---:|---|---|
-| 1 | Phase 3 스펙: 세 인터페이스의 시그니처, 이벤트 모델, 고장 모형. 가상 시계의 구현 방법 조사 | 검토 |
-| 2 | 워크스페이스로 재편. 코드를 7장의 크레이트로 옮긴다. 논리는 바꾸지 않는다 | `make check`, `make verify`가 그대로 통과 |
-| 3 | 파이프라인 논리를 입출력에서 분리. 소스, Sink, 시계 인터페이스 뒤로 옮긴다 | 위와 같음. `cdc-engine`이 DB 드라이버에 의존하지 않음 |
-| 4 | `cdc-testkit`: 가짜 소스, 메모리 Sink, 가상 시계, 고장 일정, 불변식 검사기(I1~I6) | 검사기가 일부러 넣은 오류(누락, 중복, 순서 바뀜, 앞선 위치 보고)를 모두 검출 |
-| 5 | 시뮬레이션: v0.2의 고장 지점 네 곳을 포함한 무작위 고장. CI에 포함 | 시드 수천 개에서 I1~I6 유지. 실패 시 시드로 재현 |
-| 6 | 실행 경로의 실습용 코드 정리: 행별 이벤트 로그를 기본 수준에서 제외, 고장 주입을 인터페이스로 | 고장 주입 스크립트가 그대로 통과 |
-| 7 | 디코더의 속성 테스트와 퍼징 | 잘못된 입력에서 중단 없이 오류 반환 |
+| 1 | Spec of Phase 3: the signatures of the three interfaces, the event model, the fault model. Investigation of how to implement the virtual clock | Review |
+| 2 | Reorganisation into a workspace. The code is moved into the crates of section 7. The logic is not changed | `make check` and `make verify` pass as they are |
+| 3 | The pipeline logic is separated from input and output. It is moved behind the source, sink and clock interfaces | As above. `cdc-engine` does not depend on a DB driver |
+| 4 | `cdc-testkit`: fake source, in-memory sink, virtual clock, fault schedule, invariant checker (I1–I6) | The checker detects all errors put in on purpose (missing, duplicate, changed order, a position reported too far ahead) |
+| 5 | Simulation: random faults including the four fault points of v0.2. Included in CI | I1–I6 hold for thousands of seeds. A failure is reproduced with its seed |
+| 6 | Clean-up of the code for practice in the execution path: the event log per row is taken out of the default level, fault injection goes through an interface | The fault injection scripts pass as they are |
+| 7 | Property tests and fuzzing of the decoder | Returns an error on malformed input without aborting |
 
-### Phase 4 — v0.4 소스와 Sink의 분리, verifier, 부하 생성기
+### Phase 4 — v0.4 separation of source and sink, verifier, load generator
 
-| Step | 내용 | 검증 |
+| Step | Content | Verification |
 |---:|---|---|
-| 1 | Phase 4 스펙: Sink 계약, 재시작 위치의 기준, 시작 검사, 유휴 전진, 부하의 모형 | 확정(2026-12-19) |
-| 2 | `verifier` 최종 상태 대조. 지금의 판정 SQL(`state-check.sql`)을 대체한다 | 일부러 바꾼 값을 검출. `make verify` |
-| 3 | 접속 설정 분리. Sink용 PostgreSQL 인스턴스 추가. 결과 테이블을 Sink 쪽으로 이전. 폴링 모드 삭제 | 원본 DB에 엔진이 만든 테이블이 없음 |
-| 4 | Sink 계약의 반영: 시작 상태의 확장(Sink의 초기화, 원본 식별자, 타임라인, WAL 끝), 세대 번호, advisory lock 제거. 시뮬레이션의 비트랜잭션 Sink 모형 수정 | I7: 유휴 상태에서 엔진이 원본의 WAL을 만들지 않음. 짝이 맞지 않는 상태의 거부. 시뮬레이션 |
-| 5 | Kafka 계약 실험. `Sink`와 `Connector`의 최소 구현을 로컬 브로커에 붙여, 브로커 중단과 엔진 강제 종료에서 계약(S1~S6)이 성립하는지 본다. 실험용 코드이며 제품에 남기지 않는다 | 질문별 스크립트와 보고서. 계약의 수정이 필요하면 `cdc-core`, `SinkActor`, 시뮬레이션에 반영 |
-| 6 | 원본 계정을 복제 권한으로 축소. `setup`의 분리 | 쓰기 권한 없이 전체 검증 통과 |
-| 7 | 호출의 시간 제한, 유휴 연결의 생존 확인 | 응답 없는 상대에서 멈추지 않음. 유휴 상태의 정상 원본에서 거짓 재시작 없음 |
-| 8 | 부하 생성기: `producer`를 시드로 부하를 만드는 프로그램으로 바꾼다. 동시 세션, 여러 문장으로 된 트랜잭션, 롤백, 큰 값(TOAST), 크기 분포, 트랜잭션별 표식. 이 Phase에서는 한 테이블 범위다 | 세션별 SQL 순서가 시드로 재현됨. 이 부하에서 최종 상태 대조 통과 |
-| 9 | `verifier` 건별 대조(두 번째 슬롯과 `test_decoding`), 부하 기록 대조 | 대조별로 일부러 넣은 오류를 검출 |
-| 10 | 실제 시스템 고장 주입을 새 구성과 새 부하로 다시 실행. 프록시로 네트워크 고장 추가 | 복구되는 고장 뒤 세 가지 대조 통과. 거부해야 하는 상태의 거부 |
-| 11 | 측정 재실행: Sink가 다른 인스턴스일 때의 지연과 처리량 | `measurement.md` 갱신 |
+| 1 | Spec of Phase 4: sink contract, authority for the restart position, start check, idle advance, model of the load | Confirmed (2026-12-19) |
+| 2 | Comparison of the final state by the `verifier`. Replaces the present judging SQL (`state-check.sql`) | Detects values changed on purpose. `make verify` |
+| 3 | Separation of the connection settings. A PostgreSQL instance for the sink is added. The result tables are moved to the sink. The polling mode is deleted | The source DB has no table made by the engine |
+| 4 | The sink contract is put into effect: extension of the start state (initialisation of the sink, identifier of the source, timeline, end of the WAL), generation number, removal of the advisory lock. The model of the non-transactional sink in the simulation is corrected | I7: when idle, the engine does not make WAL on the source. A pair that does not match is refused. Simulation |
+| 5 | Experiment on the Kafka contract. A minimal implementation of `Sink` and `Connector` is attached to a local broker, to see whether the contract (S1–S6) holds when the broker stops and when the engine is killed. This is experimental code and is not left in the product | A script for each question and a report. If the contract has to be changed, it is reflected in `cdc-core`, `SinkActor` and the simulation |
+| 6 | The source account is reduced to the replication privilege. `setup` is separated | The whole verification passes without write privileges |
+| 7 | Time limits for calls, liveness check of idle connections | No hanging on a peer that does not answer. No false restart with a healthy source that is idle |
+| 8 | Load generator: `producer` is changed into a program that makes load from a seed. Concurrent sessions, transactions of several statements, rollbacks, large values (TOAST), a distribution of sizes, a marker for each transaction. In this phase the scope is one table | The order of SQL per session is reproduced by the seed. The comparison of the final state passes under this load |
+| 9 | Comparison event by event by the `verifier` (second slot and `test_decoding`), comparison with the journal | Each comparison detects the errors put in on purpose |
+| 10 | Fault injection on real systems is run again with the new setup and the new load. Network faults are added through a proxy | The three comparisons pass after faults that can be recovered from. States that must be refused are refused |
+| 11 | Measurement run again: latency and throughput when the sink is another instance | `measurement.md` updated |
 
-Step의 순서는 계획의 초안과 다르다. 판정 수단(Step 2)을 분리보다 먼저 두어 한 DB 전제의 판정 SQL을 다시 쓰지 않게 했고, Kafka 실험(Step 5)을 계약을 고친 직후로 옮겨 계약이 바뀌어도 뒤의 Step을 다시 하지 않게 했다. 근거는 `v0.4-spec.md` 7장과 10장에 있다.
+The order of the steps differs from the draft of the plan. The means of judging (Step 2) comes before the separation, so that judging SQL built on the premise of one DB is not written again, and the Kafka experiment (Step 5) was moved to right after the change of the contract, so that later steps do not have to be done again if the contract changes. The reasons are in sections 7 and 10 of `v0.4-spec.md`.
 
-(Phase 4 시점) 초기 스냅샷이 없으므로 `verifier`는 슬롯 생성 이후에 만들어진 행만 있는 테이블을 전제한다.
+(As of Phase 4) There is no initial snapshot, so the `verifier` presumes tables that hold only rows created after the slot was created.
 
-### Phase 5 — v0.5 일반화: 다중 테이블, 복제 식별자, 타입, 스키마 변경
+### Phase 5 — v0.5 generalisation: several tables, replica identities, types, schema changes
 
-이벤트 모델을 확정하는 Phase다. 스펙은 `v0.5-spec.md`다(`v0.5-spec-draft.md`를 대체한다).
+This is the phase that settles the event model. The spec is `v0.5-spec.md` (it replaces `v0.5-spec-draft.md`).
 
-| Step | 내용 | 검증 |
+| Step | Content | Verification |
 |---:|---|---|
-| 1 | Phase 5 스펙: 내부 이벤트 모델(테이블, 키, 타입, 스키마 판), 스키마의 기록, 진행 중인 트랜잭션의 스트리밍을 어디까지 다룰지. 서버 동작의 선행 확인 | 검토 |
-| 2 | 내부 모델과 디코더 확장: Type, Truncate, 이전 튜플의 세 가지 경우, Relation 교체 | 단위와 속성 테스트 |
-| 3 | 타입 변환, 2판 이벤트, 스키마 기록. `verifier`의 타입 표 | Phase 4의 검증이 새 형식에서 통과 |
-| 4 | 다중 테이블, `REPLICA IDENTITY DEFAULT`와 `USING INDEX`, TRUNCATE. 부하 생성기, `verifier`, 시뮬레이션의 확장 | 세 종류의 식별자를 섞은 부하에서 `verifier` 통과 |
-| 5 | 스키마 변경 | 부하 중 DDL과 고장 주입 후 `verifier` 통과 |
-| 6 | 개발용 Sink의 트랜잭션당 왕복 횟수 감소 | 왕복 지연을 준 측정 |
-| 7 | 호환성 시험의 시작: PostgreSQL 버전별 실행 | 지원 버전 목록 |
-| 8 | 측정, CI, 문서 | `measurement.md` 갱신 |
+| 1 | Spec of Phase 5: internal event model (tables, keys, types, schema versions), the record of schemas, how far streaming of transactions in progress is dealt with. Precheck of the server's behaviour | Review |
+| 2 | Extension of the internal model and the decoder: Type, Truncate, the three cases of the old tuple, replacement of a Relation | Unit and property tests |
+| 3 | Type conversion, events of format 2, the record of schemas. The type table of the `verifier` | The verification of Phase 4 passes in the new format |
+| 4 | Several tables, `REPLICA IDENTITY DEFAULT` and `USING INDEX`, TRUNCATE. Extension of the load generator, the `verifier` and the simulation | The `verifier` passes under a load that mixes the three kinds of identity |
+| 5 | Schema changes | The `verifier` passes after DDL during the load and fault injection |
+| 6 | Fewer round trips per transaction of the sink for development | Measurement with an added round trip time |
+| 7 | Beginning of the compatibility tests: runs by PostgreSQL version | List of supported versions |
+| 8 | Measurement, CI, documents | `measurement.md` updated |
 
-2026-12-19에 바꾼 것: (1) 진행 중인 대형 트랜잭션의 스트리밍(이전의 Step 6)은 구현하지 않기로 제안했고(`v0.5-spec.md` 3.9), Phase 9에서 다시 판단한다. (2) Phase 4의 측정에서 드러난 왕복 지연의 비용을 줄이는 작업을 Phase 8에서 이 Phase의 Step 6으로 앞당겼다. 서버가 떨어져 있는 구성이 상용 환경의 기본이고, Phase 6의 Kafka 경로 측정이 비교할 기준이 필요하기 때문이다.
+Changed on 2026-12-19: (1) It was proposed not to implement the streaming of large transactions in progress (the former Step 6) (`v0.5-spec.md` 3.9), and Phase 9 judges it again. (2) The work to reduce the cost of the round trip time, which the measurement of Phase 4 showed, was moved forward from Phase 8 to Step 6 of this phase. The reason is that servers apart from each other are the normal setup of a commercial environment, and that the measurement of the Kafka path in Phase 6 needs a base to compare with.
 
-### Phase 6 — v0.6 Kafka Sink (구현 완료, 2026-12-21)
+### Phase 6 — v0.6 Kafka sink (implemented, 2026-12-21)
 
-이벤트 모델이 확정된 뒤이므로 새 크레이트(`sink-kafka`)와 인코더의 추가로 끝나야 한다.
+The event model is settled by then, so it should be finished by adding a new crate (`sink-kafka`) and an encoder.
 
-| Step | 내용 | 검증 |
+| Step | Content | Verification |
 |---:|---|---|
-| 1 | Phase 6 스펙과 선행 확인: Rust Kafka 클라이언트와 로컬 브로커의 선정(Phase 4 실험의 결과를 쓴다), 트랜잭션 경계의 표현, 재시작 시 중복의 처리 | 검토 |
-| 2 | 인코더 인터페이스와 JSON 인코더 | 단위 테스트 |
-| 3 | Kafka Sink: 테이블별 토픽, 키, 브로커 확인 후 위치 보고 | 시뮬레이션의 Sink 계약 시험을 실제 브로커로 통과 |
-| 4 | 두 실제 구현(PostgreSQL, Kafka)을 기준으로 Sink 인터페이스 점검 | Phase 3의 시뮬레이션이 그대로 통과 |
-| 5 | `verifier`가 Kafka에서 읽는다. 중복 제거 포함 | Phase 4의 세 가지 대조를 Kafka 경로로 통과 |
-| 6 | 고장 주입: 브로커 중단과 재시작, 네트워크 단절, 엔진 강제 종료 | I1~I7 |
-| 7 | 측정: Kafka 경로의 지연과 처리량 | `measurement.md` 갱신 |
+| 1 | Spec of Phase 6 and precheck: choice of the Rust Kafka client and the local broker (using the result of the experiment of Phase 4), representation of the transaction boundary, handling of duplicates at a restart | Review |
+| 2 | Encoder interface and JSON encoder | Unit tests |
+| 3 | Kafka sink: a topic per table, keys, position report after the broker's confirmation | The sink contract tests of the simulation pass on a real broker |
+| 4 | Review of the sink interface against the two real implementations (PostgreSQL, Kafka) | The simulation of Phase 3 passes as it is |
+| 5 | The `verifier` reads from Kafka. Includes removal of duplicates | The three comparisons of Phase 4 pass over the Kafka path |
+| 6 | Fault injection: stop and restart of the broker, network cuts, kill of the engine | I1–I7 |
+| 7 | Measurement: latency and throughput of the Kafka path | `measurement.md` updated |
 
-### Phase 7 — v0.7 초기 스냅샷
+### Phase 7 — v0.7 initial snapshot
 
-구현했다. Step을 여덟으로 나눴고, 확정한 설계와 실제로 만든 것은 `v0.7-spec.md`와 `dev-log-v0.7.md`에 있다.
+Implemented. The steps were divided into eight; the confirmed design and what was actually built are in `v0.7-spec.md` and `dev-log-v0.7.md`.
 
-| Step | 내용 | 검증 |
+| Step | Content | Verification |
 |---:|---|---|
-| 1 | 슬롯 생성을 복제 명령으로 이전. 스냅샷과 스트림의 연결 지점 | 기존 행이 있는 테이블에서 `verifier` 통과 |
-| 2 | 청크 단위 병렬 복사. 첫 번째 병렬 구간이며 멀티스레드 런타임을 도입한다 | 워커 수별 복사 시간. 시뮬레이션이 결정적으로 유지됨 |
-| 3 | 스냅샷의 중단과 재개, 스냅샷 중의 수정과 삭제 | 중단 후 재개해도 `verifier` 통과 |
-| 4 | 테이블 단위 재스냅샷 | 이벤트만으로 복원할 수 없는 스키마 변경 뒤에 `verifier` 통과 |
+| 1 | Slot creation is moved to the replication command. The point where snapshot and stream are joined | The `verifier` passes on a table with existing rows |
+| 2 | Parallel copy by chunks. It is the first parallel section, and the multi-threaded runtime is introduced | Copy time by number of workers. The simulation stays deterministic |
+| 3 | Interruption and resumption of the snapshot, updates and deletes during the snapshot | The `verifier` passes also after an interruption and resumption |
+| 4 | Snapshot again by table | The `verifier` passes after a schema change that cannot be restored from the events alone |
 
-### Phase 8 — v0.8 운영 기능
+### Phase 8 — v0.8 operational features
 
-| Step | 내용 |
+| Step | Content |
 |---:|---|
-| 1 | 설정 파일. 슬롯과 Publication 이름의 고정 해제 |
-| 2 | 지표: 단계별 처리율, 대기 시간, 복제 지연 |
-| 3 | 구조화 로그, 상태 조회, 관리 명령 |
-| 4 | 운영 중 대조: 쓰기를 멈추지 않고 특정 위치 기준으로 비교하는 `verifier` |
-| 5 | 조사: 원본의 장애 조치 뒤 재개(슬롯의 장애 조치 동기화, 재스냅샷), 엔진의 고가용성(대기 인스턴스의 인계). 범위와 구현 시점을 정한다 |
+| 1 | Settings file. The names of slot and publication are no longer fixed |
+| 2 | Metrics: throughput by stage, waiting time, replication lag |
+| 3 | Structured logs, status query, management commands |
+| 4 | Comparison while the source is written to: a `verifier` that compares at a certain position without stopping the writes |
+| 5 | Investigation: resuming after a failover of the source (failover synchronisation of the slot, snapshot again), high availability of the engine (takeover by a standby instance). Decides the scope and the time of implementation |
 
-Step 5는 2026-12-19에 추가했다. Phase 4는 타임라인이 바뀐 원본을 거부하는 데까지만 하고, 그 뒤에 이어 가는 절차는 없다.
+Step 5 was added on 2026-12-19. Phase 4 goes only as far as refusing a source whose timeline has changed; there is no procedure for going on after that.
 
-구현했다(2026-12-25, `v0.8-spec.md`, `dev-log-v0.8.md`). 스펙은 위의 다섯을 여덟 Step으로 나눴고 접속의 암호화(TLS)를 더했다. 관리 명령은 HTTP로 받지 않고 Sink의 기록으로 남겼다(`v0.8-spec.md` 결정 10). Step 5의 조사는 `failover-report.md`다.
+Implemented (2026-12-25, `v0.8-spec.md`, `dev-log-v0.8.md`). The spec divided the five above into eight steps and added encryption of the connections (TLS). Management commands are not taken over HTTP but left as records in the sink (`v0.8-spec.md` decision 10). The investigation of Step 5 is `failover-report.md`.
 
-### Phase 9 — v0.9 성능과 장시간 검증
+### Phase 9 — v0.9 performance and long verification
 
-| Step | 내용 | 검증 |
+| Step | Content | Verification |
 |---:|---|---|
-| 1 | 단계별 시간 측정으로 병목 확정 | 보고서 |
-| 2 | 병목 단계의 병렬화와 순서 복원. 시뮬레이션에서 결정적으로 실행되어야 한다 | 직렬 대비 처리량. 시뮬레이션에서 I3 유지 |
-| 3 | 72시간 실행과 반복 고장 | 누락 0건 |
-| 4 | Debezium과의 비교 측정 | 보고서 |
+| 1 | The bottleneck is determined by measuring the time of each stage | Report |
+| 2 | Parallelisation of the bottleneck stage and restoration of the order. It must run deterministically in the simulation | Throughput compared with serial. I3 holds in the simulation |
+| 3 | 72-hour run and repeated faults | 0 missing |
+| 4 | Comparative measurement with Debezium | Report |
 
-병목이 확인되지 않으면 Step 2는 근거와 함께 생략한다. 실제 Step은 여덟으로 나눴다(`v0.9-spec.md` 9장). 72시간 실행(Step 3)은 6시간 실행까지만 하고 Phase 10의 마지막으로 옮겼다(2026-12-26, `dev-log-v0.9.md`).
+If no bottleneck is confirmed, Step 2 is left out with the reasons. The actual steps were divided into eight (`v0.9-spec.md` section 9). The 72-hour run (Step 3) was done only as far as a 6-hour run and moved to the end of Phase 10 (2026-12-26, `dev-log-v0.9.md`).
 
-### Phase 10 — v1.0 릴리스 후보
+### Phase 10 — v1.0 release candidate
 
-Debezium 호환 인코더, 이름과 라이선스, 보안 점검, 운영 문서, 호환성 범위의 명시. 마지막 Step은 Phase 9에서 넘어온 72시간 실행이다(`make soak HOURS=72`): 코드가 확정된 뒤에 한 번 한다.
+Debezium-compatible encoder, name and licence, security review, operator's document, statement of the compatibility range. The last step is the 72-hour run carried over from Phase 9 (`make soak HOURS=72`): it is done once, after the code is settled.
 
-### 이후
+### Later
 
-MySQL 소스, exactly-once 전달, 증분 스냅샷, 파일과 S3 Sink, 웹 관리 콘솔.
+MySQL source, exactly-once delivery, incremental snapshots, file and S3 sinks, web management console.
 
-## 10. 미결정 사항
+## 10. Open questions
 
-| 항목 | 결정 시점 | 비고 |
+| Item | Time of decision | Note |
 |---|---|---|
-| 가상 시계와 결정적 실행의 구현 방법 | 결정됨(2026-12-19) | Tokio의 가상 시간을 쓴다. `v0.3-spec.md` 3.4 |
-| 재시작 위치의 기준과 시작 검사 | 결정됨(2026-12-19) | Sink에 기록된 위치가 기준이고 슬롯은 대조용이다. `v0.4-spec.md` 3.3 |
-| `test_decoding`의 사용 가능 여부 | 결정됨(2026-12-19) | `postgres:17-alpine`에 들어 있고 복제 권한만으로 읽을 수 있다 |
-| Rust Kafka 클라이언트, 로컬 브로커 | 결정됨(2026-12-20) | rdkafka 0.40.0과 Apache Kafka 4.4.0(KRaft). `v0.6-spec.md` 결정 1 |
-| 진행 중인 트랜잭션의 스트리밍 범위 | 결정됨(2026-12-26, Phase 9 Step 8): 구현하지 않는다 | Phase 5 Step 1의 제안 그대로다. 500만 행 트랜잭션에서 파이프라인의 메모리는 17 MB로 늘지 않았고, 커밋 뒤 첫 행은 1.2초에 왔으며, 다 저장되기까지의 50.5초는 Sink가 쓰는 시간이다. 커밋 뒤의 지연을 스트리밍으로 줄이려면 Sink가 커밋 전의 변경을 미리 받아 두어야 하고, 그것은 Sink 계약과 이벤트 모델을 바꾼다. 그러지 않으면 줄어드는 것은 원본의 디스크 넘침(801 MB)과 그 1.2초뿐이다. 연결이 자주 끊기면 큰 트랜잭션이 통과하지 못하는 것은 스트리밍으로도 해결되지 않는다(`v0.5-spec.md` 8장). 근거는 `dev-log-v0.9.md` Step 8 |
-| 스냅샷 중의 스트림 | 결정됨(2026-12-26, Phase 9 Step 8): 지금대로 스냅샷이 끝난 뒤에 스트림을 시작한다 | 1,000만 행 스냅샷(PostgreSQL Sink, 110–120초) 동안 초당 500건과 2,000건을 쓴 원본에서 슬롯이 붙잡은 WAL은 11 MB와 48 MB, 따라잡는 데 0.9초와 5.3초였다. 붙잡는 양은 스냅샷의 시간 × WAL을 쓰는 속도로 늘어나므로 운영 문서에 한계로 적었다. Debezium의 증분 스냅샷과는 비교하지 않았다 |
-| Kafka 트랜잭션 제한 시간을 넘는 원본 트랜잭션 | 결정됨(2026-12-26, Phase 9 Step 8): 나누지 않는다 | 제한 시간(15분)에 드는 행 수는 측정한 처리량으로 약 2,400만 행(넓은 행, 왕복 20 ms)에서 3억 행(좁은 행, 왕복 없음)이다. 나누면 소비자가 원본 트랜잭션의 일부를 보고 재시작 때 중복 없음이 깨진다(`v0.6-spec.md` 결정 6). 넘는 트랜잭션은 통과하지 못한다는 한계는 그대로다 |
-| Kafka에서의 트랜잭션 경계 | 결정됨(2026-12-20) | 테이블별 토픽. 경계는 값의 `source.xid`, `source.lsn`으로만 알린다. 트랜잭션 메타 토픽은 만들지 않는다. `v0.6-spec.md` 결정 4 |
-| 재시작 시 중복의 처리 | 결정됨(2026-12-20) | Kafka 트랜잭션. 커밋 하나에 이벤트, 스키마, 위치를 함께 쓰고 소비자는 커밋된 것만 읽는다. `v0.6-spec.md` 3.4 |
-| 내부 이벤트 모델, 소비자에게 스키마를 전달하는 방법 | 결정됨. 모델과 스키마 버전의 식별은 `v0.5-spec.md` 3.1, 3.4. Kafka에서는 스키마 토픽(`v0.6-spec.md` 3.6, 2026-12-20) | |
-| 유휴 연결의 생존 확인 방법 | Phase 4 Step 7 | 응답 요청을 켠 상태 보고, 또는 TCP 수준의 확인. 복제 클라이언트의 기능을 확인해 정한다 |
-| 이벤트에 트랜잭션 번호를 싣는 위치 | Phase 5 Step 1 | 지금은 `row_events.xid` 열에만 있다. `verifier`의 건별 대조 키다 |
-| 원본의 장애 조치 뒤 재개, 엔진의 고가용성 | Phase 8 Step 5 | |
-| 운영 중 대조의 방법 | Phase 8 | |
-| 정식 이름, 라이선스, 공개 시점 | 이름은 결정됨(2026-12-27): `pg-row-cdc`. 저장소는 2026-12-19부터 공개. 라이선스는 미정 | 더 완성된 뒤에 정한다. 그때까지 사용 허락이 없다. `v1.0-spec.md` 결정 1–3 |
+| How to implement the virtual clock and deterministic execution | Decided (2026-12-19) | The virtual time of Tokio is used. `v0.3-spec.md` 3.4 |
+| Authority for the restart position, and the start check | Decided (2026-12-19) | The position recorded in the sink is the authority, and the slot is for comparison. `v0.4-spec.md` 3.3 |
+| Whether `test_decoding` can be used | Decided (2026-12-19) | It is contained in `postgres:17-alpine` and can be read with the replication privilege alone |
+| Rust Kafka client, local broker | Decided (2026-12-20) | rdkafka 0.40.0 and Apache Kafka 4.4.0 (KRaft). `v0.6-spec.md` decision 1 |
+| Scope of streaming transactions in progress | Decided (2026-12-26, Phase 9 Step 8): not implemented | As proposed in Phase 5 Step 1. With a transaction of 5 million rows the memory of the pipeline was 17 MB and did not grow, the first row after the commit came in 1.2 seconds, and the 50.5 seconds until everything was stored is the time the sink takes to write. To reduce the delay after the commit by streaming, the sink would have to take in changes before the commit, and that changes the sink contract and the event model. Without that, all that is reduced is the spill to disk on the source (801 MB) and those 1.2 seconds. That a large transaction does not get through when the connection is often lost is not solved by streaming either (`v0.5-spec.md` section 8). The reasons are in `dev-log-v0.9.md` Step 8 |
+| Stream during a snapshot | Decided (2026-12-26, Phase 9 Step 8): as now, the stream starts after the snapshot has ended | On a source written to at 500 and 2,000 changes per second during a snapshot of 10 million rows (PostgreSQL sink, 110–120 seconds), the WAL held by the slot was 11 MB and 48 MB, and catching up took 0.9 and 5.3 seconds. The amount held grows with the time of the snapshot × the rate at which WAL is written, so it is written in the operator's document as a limit. It was not compared with the incremental snapshots of Debezium |
+| Source transactions that exceed the Kafka transaction timeout | Decided (2026-12-26, Phase 9 Step 8): not split | The number of rows that fit in the timeout (15 minutes) is, by the measured throughput, from about 24 million rows (wide rows, round trip 20 ms) to 300 million rows (narrow rows, no round trip). If they were split, consumers would see a part of a source transaction, and the absence of duplicates at a restart would be broken (`v0.6-spec.md` decision 6). The limit that a transaction beyond this does not get through remains |
+| Transaction boundary in Kafka | Decided (2026-12-20) | A topic per table. The boundary is told only by `source.xid` and `source.lsn` of the value. No transaction metadata topic is made. `v0.6-spec.md` decision 4 |
+| Handling of duplicates at a restart | Decided (2026-12-20) | Kafka transactions. Events, schemas and position are written together in one commit, and consumers read only what is committed. `v0.6-spec.md` 3.4 |
+| Internal event model, how the schema is delivered to consumers | Decided. The model and the identification of schema versions are in `v0.5-spec.md` 3.1, 3.4. In Kafka, a schema topic (`v0.6-spec.md` 3.6, 2026-12-20) | |
+| How to check the liveness of idle connections | Phase 4 Step 7 | A status report with the reply request set, or a check at the TCP level. Decided after checking what the replication client can do |
+| Where the transaction number is carried in an event | Phase 5 Step 1 | At present it is only in the column `row_events.xid`. It is the key of the `verifier`'s comparison event by event |
+| Resuming after a failover of the source, high availability of the engine | Phase 8 Step 5 | |
+| Method of the comparison while the source is written to | Phase 8 | |
+| Official name, licence, time of publication | The name is decided (2026-12-27): `pg-row-cdc`. The repository has been public since 2026-12-19. The licence is undecided | Decided when it is more complete. Until then there is no permission to use it. `v1.0-spec.md` decisions 1–3 |
 
-## 11. 연구 노트와의 관계
+## 11. Relation to the research note
 
-연구 노트(`pg-row-cdc-research.md`)의 목표, 신뢰성 기준, Actor의 상태 소유, 유한 채널과 역압력, 데이터 경로와 제어 경로의 분리는 그대로 따른다. 다른 부분은 다음과 같다.
+The goal, the criteria of reliability, the state ownership of Actors, the bounded channels and backpressure, and the separation of data path and control path of the research note (`pg-row-cdc-research.md`) are followed as they are. The differences are as follows.
 
-| 항목 | 연구 노트 | 이 계획 | 이유 |
+| Item | Research note | This plan | Reason |
 |---|---|---|---|
-| 결과 저장소 | 원본과 같은 PostgreSQL. Kafka는 설계 후보 | 원본과 분리. 개발용은 별도 PostgreSQL, 최종 대상은 Kafka | 3장 |
-| 검증 | 고장 주입과 키 대조 | 여덟 층. 별도의 `verifier`와 결정적 시뮬레이션 | 상용 수준의 목표 |
-| 이벤트 형식 | Debezium Envelope가 목표 형식 | 내부 이벤트 모델과 인코더. Debezium 형식은 인코더 하나 | Debezium은 수준의 기준이다 |
-| 병렬 파이프라인 | 기본 구조. Actor 10종 | 도입하지 않았다(Phase 9). Actor는 필요에 따라 추가 | 단계별 시간을 쟀다(`measurement.md`): 어느 부하에서나 느린 쪽은 Sink이고, 받고 해석하는 일은 수신 쪽 시간의 23% 이하다. 병렬로 나눌 구간이 병목이 아니었다 |
-| 런타임 | Tokio 멀티스레드와 Rayon | 단일 스레드에서 시작해 Phase 7에서 전환 | 첫 병렬 구간이 스냅샷이다 |
-| 트랜잭션 조립 | Transaction Actor | 행을 도착 순서대로 전달 | 큰 트랜잭션에서 메모리 상한을 지킨다 |
-| 공통 Core와 Connector 인터페이스 | 조정안의 v0.3 | 세 인터페이스는 Phase 3에서 시뮬레이션을 위해 도입. MySQL을 위한 일반화는 v1.0 이후 | 가짜 구현이 두 번째 구현이 되므로 지금 뽑을 근거가 있다 |
-| 저장소 구조 | 크레이트 17개 | 같은 방향의 워크스페이스. 크레이트는 코드가 생길 때 추가 | 7장 |
-| 폴링 모드 | 기준선으로 보존 | Phase 4에서 삭제. 기준 경로의 역할은 `verifier`가 맡는다 | 엔진과 독립된 경로가 필요하다 |
+| Store of the results | The same PostgreSQL as the source. Kafka is a design candidate | Separate from the source. A separate PostgreSQL for development, Kafka as the final target | Section 3 |
+| Verification | Fault injection and comparison of keys | Eight layers. A separate `verifier` and deterministic simulation | The goal of a commercial level |
+| Event format | The Debezium Envelope is the target format | Internal event model and encoders. The Debezium format is one encoder | Debezium is the standard for the level |
+| Parallel pipeline | Basic structure. 10 kinds of Actor | Not introduced (Phase 9). Actors are added when needed | The time of each stage was measured (`measurement.md`): with every load the slow side is the sink, and receiving and interpreting is 23% or less of the time of the receiving side. The section that could be divided for parallel work was not the bottleneck |
+| Runtime | Tokio multi-threaded and Rayon | Begins with a single thread and changes in Phase 7 | The first parallel section is the snapshot |
+| Assembly of transactions | Transaction Actor | Rows are delivered in the order of arrival | Keeps the memory limit with large transactions |
+| Common Core and Connector interface | v0.3 of the adjusted plan | The three interfaces are introduced in Phase 3 for the simulation. Generalisation for MySQL comes after v1.0 | The fake implementation becomes the second implementation, so there is a reason to extract them now |
+| Structure of the repository | 17 crates | A workspace in the same direction. Crates are added when there is code for them | Section 7 |
+| Polling mode | Kept as a baseline | Deleted in Phase 4. The `verifier` takes over the role of the reference path | A path independent of the engine is needed |
 
-## 12. 기존 산출물의 처리
+## 12. Handling of existing deliverables
 
-| 산출물 | 처리 |
+| Deliverable | Handling |
 |---|---|
-| `v0.2-spec.md`, `dev-log-v0.2.md`, `measurement.md` | v0.2의 기록이다. 개발 기록은 Phase별 파일로 나눈다 |
-| `v0.5-spec-draft.md` | 다중 테이블과 타입의 초안. `v0.5-spec.md`가 대체했다. `v0.3-spec.md`는 Phase 3(구조 재편)의 스펙이다 |
-| `verify.sh`, `bench.sh`, `state-check.sql` | Phase 3까지 그대로 쓴다. Phase 4에서 `verifier`와 새 구성으로 옮긴다 |
-| `row_events`, `row_checkpoint` | Phase 4에서 Sink 인스턴스로 옮긴다 |
-| `pg-row-cdc-plan.docx` | 이 문서가 확정된 뒤 반영 여부를 정한다 |
+| `v0.2-spec.md`, `dev-log-v0.2.md`, `measurement.md` | The records of v0.2. Development logs are divided into one file per phase |
+| `v0.5-spec-draft.md` | The draft for several tables and types. Replaced by `v0.5-spec.md`. `v0.3-spec.md` is the spec of Phase 3 (restructuring) |
+| `verify.sh`, `bench.sh`, `state-check.sql` | Used as they are until Phase 3. Moved to the `verifier` and the new setup in Phase 4 |
+| `row_events`, `row_checkpoint` | Moved to the sink instance in Phase 4 |
+| `pg-row-cdc-plan.docx` | Whether to update it is decided after this document is confirmed |

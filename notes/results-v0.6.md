@@ -1,30 +1,32 @@
-# Phase 6 (v0.6) 테스트·검증·측정 결과
+# Phase 6 (v0.6): results of tests, checks and measurements
 
-Phase 6의 각 Step에서 실행한 검증과 측정의 결과 줄을 원문 그대로 모은 기록이다. 해석은 `notes/dev-log-v0.6.md`와 `notes/v0.6-spec.md`에 있다.
+English | [한국어](results-v0.6-kr.md)
+
+The result lines of the checks and measurements run in each step of Phase 6, collected verbatim. What they mean is in `notes/dev-log-v0.6.md` and `notes/v0.6-spec.md`.
 
 ## CI
 
-| 커밋 | 내용 | 실행 번호 | 결과 |
+| Commit | Content | Run number | Result |
 |---|---|---|---|
-| `dda8538` | PR #7의 병합(`main`) | 50598793810 | 네 작업 통과 |
-| `16a7a82` | 명세 초안 | 50598612782 | 통과 |
-| `b7d3d4b` | Step 1의 선행 확인 | 50602251616 | 통과 |
-| `3d91e2d` | Step 2의 인코더 | 50607152491 | 네 작업 통과 |
-| `da68972` | README의 테이블 종류 | 50608518074 | 통과 |
-| `0c8ba6e` | Step 3의 Kafka Sink | 50615670770 | 네 작업 통과(`rdkafka`의 첫 CI 빌드) |
-| `84825e9` | Step 4의 Sink 인터페이스 점검 | 50624666213 | 네 작업 통과 |
-| `8c4259c` | Step 5의 `verifier`가 Kafka에서 읽는다 | 50638756969 | 네 작업 통과 |
-| `e282609` | Step 6의 Kafka 경로 고장 주입 | 50686818323 | 네 작업 통과 |
-| `416c651` | Step 7의 측정 | 50704014149 | 네 작업 통과 |
-| `de6fd81` | Step 8의 CI 작업 | 50706118130 | 여섯 작업 통과(`kafka-sink` 14분, `kafka-faults` 18분) |
-| `070e296` | Phase 끝의 결과 기록 | 50720370082 (push) | **`kafka-faults` 실패**(`big`). 나머지 다섯 통과 |
-| `070e296` | 같은 커밋, PR #8 | 50720395697 (pull_request) | 여섯 작업 통과 |
+| `dda8538` | Merge of PR #7 (`main`) | 50598793810 | four jobs passed |
+| `16a7a82` | Draft of the spec | 50598612782 | passed |
+| `b7d3d4b` | Prechecks of Step 1 | 50602251616 | passed |
+| `3d91e2d` | The encoder of Step 2 | 50607152491 | four jobs passed |
+| `da68972` | The kinds of tables in the README | 50608518074 | passed |
+| `0c8ba6e` | The Kafka sink of Step 3 | 50615670770 | four jobs passed (first CI build of `rdkafka`) |
+| `84825e9` | Review of the sink interface, Step 4 | 50624666213 | four jobs passed |
+| `8c4259c` | `verifier` reads from Kafka, Step 5 | 50638756969 | four jobs passed |
+| `e282609` | Fault injection on the Kafka path, Step 6 | 50686818323 | four jobs passed |
+| `416c651` | Measurements of Step 7 | 50704014149 | four jobs passed |
+| `de6fd81` | CI jobs of Step 8 | 50706118130 | six jobs passed (`kafka-sink` 14 min, `kafka-faults` 18 min) |
+| `070e296` | Record of results at the end of the phase | 50720370082 (push) | **`kafka-faults` failed** (`big`). The other five passed |
+| `070e296` | The same commit, PR #8 | 50720395697 (pull_request) | six jobs passed |
 
-## Step 1: 선행 확인 (2026-12-20)
+## Step 1: prechecks (2026-12-20)
 
-환경: Apache Kafka 4.4.0(`apache/kafka:4.4.0`, KRaft, 브로커 1대), rdkafka 0.40.0(librdkafka 2.16.0), 릴리스 빌드. `experiments/kafka-precheck`.
+Environment: Apache Kafka 4.4.0 (`apache/kafka:4.4.0`, KRaft, 1 broker), rdkafka 0.40.0 (librdkafka 2.16.0), release build. `experiments/kafka-precheck`.
 
-**첫 실행: 위치 레코드 2만 건이 18분이 지나도 끝나지 않아 멈췄다.** 결과 줄은 브로커의 버전 한 줄뿐이다. 원인은 아래 `cost`의 `flush` 시간이다. 건수를 300으로 줄였다.
+**First run: stopped, because 20,000 position records had not finished after 18 minutes.** The only result line is that of the broker's version. The cause is the time of `flush` in `cost` below. The number was reduced to 300.
 
 **`kafka-precheck cost`, `PC_RECORDS=300 kafka-precheck p2`**
 
@@ -48,7 +50,7 @@ RESULT p2 with a transaction of 10 records left open: from the read_committed wa
 RESULT p2 with a transaction of 10 records left open: OffsetTail(2): None, end signalled true: 1125.1 ms
 ```
 
-**`kafka-precheck p3`, `p5`, `p4`, `p7`, `PC_ROWS=3000000 kafka-precheck p4`(앞의 두 줄), `ONLY=p6 sh run.sh`**
+**`kafka-precheck p3`, `p5`, `p4`, `p7`, `PC_ROWS=3000000 kafka-precheck p4` (the first two lines), `ONLY=p6 sh run.sh`**
 
 ```text
 RESULT p3 topic 0: created in 147.4 ms, first transaction to it 113.5 ms
@@ -88,9 +90,9 @@ RESULT p6 through the proxy with 20 ms added each way downstream:
 RESULT ping committed in 786.4 ms through 127.0.0.1:55495
 ```
 
-**처음 빌드(`rm -rf target; cargo build --release --locked`)**: 9.66초.
+**Build from nothing (`rm -rf target; cargo build --release --locked`)**: 9.66 s.
 
-**`make kafka-precheck` (전체를 한 번에, 스크립트를 고친 뒤)**
+**`make kafka-precheck` (all in one go, after the script was fixed)**
 
 ```text
 RESULT broker 4.4.0, image apache/kafka:4.4.0
@@ -146,11 +148,11 @@ RESULT ping committed in 308.6 ms through 127.0.0.1:55495
 DONE
 ```
 
-## Step 2: 인코더 인터페이스와 `cdc-json` (2026-12-20)
+## Step 2: the encoder interface and `cdc-json` (2026-12-20)
 
-옮긴 뒤의 코드로 실행했다. PostgreSQL 17.
+Run with the code after the move. PostgreSQL 17.
 
-**`make sim`** (5,000 시드)
+**`make sim`** (5,000 seeds)
 
 ```text
 test seeds_hold_the_invariants ... ok
@@ -256,17 +258,9 @@ ALL PASS: crash servers down net
 
 ## Step 3: Kafka Sink (2026-12-20)
 
-PostgreSQL 17, Kafka 4.4.0(`apache/kafka:4.4.0`, 브로커 한 대), `rdkafka` 0.40.
+PostgreSQL 17, Kafka 4.4.0 (`apache/kafka:4.4.0`, one broker), `rdkafka` 0.40.
 
-**`make kafka-sink`** — 첫 두 번의 실행(실패). `one`의 세 번째 경우를 실제 인수와 다르게 만든 검사의 잘못이었다(`notes/dev-log-v0.6.md` Step 3의 실수).
-
-```text
-PASS  contract: 10 scenarios on the broker: commit, what is not committed, a position that moved, one writer, a transaction open for too long, schema versions, partitions and TRUNCATE, a sink that was not set up, a record that is too large, two tables for one topic
-PASS  setup: two compacted topics and the first position record at the slot's position 0/19994F8; a second setup changes nothing; a sink that was not set up, a prefix with a dot and a broker that does not answer (5 s) are refused
-PASS  events: 46 events of three tables in topics of 3 partitions; no key and partition 0 for identity FULL; 30 keys in the partitions Kafka's Java client chooses; a changed key is one event under the old key; order within each partition; TRUNCATE once in every partition; a changed schema is version 2, once
-PASS  crash: the pipeline ended at each of the four points and the next run went on: 28 events are read, none twice; before the commit none of them was read, after it all; the 6 events of the commit that was interrupted are in the log twice for a consumer that does not ask for committed records
-FAIL  one: a superseded pipeline kept running (restarted)
-```
+**`make kafka-sink`** — the first two runs (failed). It was a mistake of the check, which made the third case of `one` differ from a real takeover (Mistakes of Step 3 in `notes/dev-log-v0.6.md`).
 
 ```text
 PASS  contract: 10 scenarios on the broker: commit, what is not committed, a position that moved, one writer, a transaction open for too long, schema versions, partitions and TRUNCATE, a sink that was not set up, a record that is too large, two tables for one topic
@@ -276,7 +270,15 @@ PASS  crash: the pipeline ended at each of the four points and the next run went
 FAIL  one: a superseded pipeline kept running (restarted)
 ```
 
-**`make kafka-sink`** — 검사를 고친 뒤 두 번 연속.
+```text
+PASS  contract: 10 scenarios on the broker: commit, what is not committed, a position that moved, one writer, a transaction open for too long, schema versions, partitions and TRUNCATE, a sink that was not set up, a record that is too large, two tables for one topic
+PASS  setup: two compacted topics and the first position record at the slot's position 0/19994F8; a second setup changes nothing; a sink that was not set up, a prefix with a dot and a broker that does not answer (5 s) are refused
+PASS  events: 46 events of three tables in topics of 3 partitions; no key and partition 0 for identity FULL; 30 keys in the partitions Kafka's Java client chooses; a changed key is one event under the old key; order within each partition; TRUNCATE once in every partition; a changed schema is version 2, once
+PASS  crash: the pipeline ended at each of the four points and the next run went on: 28 events are read, none twice; before the commit none of them was read, after it all; the 6 events of the commit that was interrupted are in the log twice for a consumer that does not ask for committed records
+FAIL  one: a superseded pipeline kept running (restarted)
+```
+
+**`make kafka-sink`** — twice in a row after the check was fixed.
 
 ```text
 PASS  contract: 10 scenarios on the broker: commit, what is not committed, a position that moved, one writer, a transaction open for too long, schema versions, partitions and TRUNCATE, a sink that was not set up, a record that is too large, two tables for one topic
@@ -296,7 +298,7 @@ PASS  one: a pipeline whose sink another pipeline opened ended as superseded at 
 ALL PASS: contract setup events crash one
 ```
 
-그 전에 일부만 실행한 것: `ONLY="setup events"`는 `setup` 통과 뒤 `events`에서 실패했다(스크립트가 이벤트의 키를 뽑지 못했다). `ONLY="events crash one"`은 `events`, `crash` 통과 뒤 `one`에서 실패했다(위치 레코드를 복사하는 사이에 파이프라인이 위치를 옮겼다).
+Parts run before that: `ONLY="setup events"` failed in `events` after `setup` had passed (the script could not extract the key of an event). `ONLY="events crash one"` failed in `one` after `events` and `crash` had passed (the pipeline moved the position while the position record was being copied).
 
 ```text
 PASS  setup: two compacted topics and the first position record at the slot's position 0/19994F8; a second setup changes nothing; a sink that was not set up, a prefix with a dot and a broker that does not answer (5 s) are refused
@@ -309,14 +311,14 @@ PASS  crash: the pipeline ended at each of the four points and the next run went
 FAIL  one: the next pipeline did not start (3)
 ```
 
-그 뒤 `ONLY="one"`은 한 번 통과했으나(아래), 전체 실행에서는 위의 두 번이 실패했다. 통과한 것은 유휴 전진이 그 사이에 일어나지 않았기 때문이다.
+After that `ONLY="one"` passed once (below), but the two runs above failed in the full run. It passed because no idle advance happened in between.
 
 ```text
 PASS  one: a pipeline whose sink another pipeline opened ended as superseded at its next commit, at its next idle advance, and at its restart before opening the sink; it did not start again and did not write the position record; the next pipeline went on and no event is read twice
 ALL PASS: one
 ```
 
-**`KAFKA_TEST_BROKERS=127.0.0.1:55497 cargo test -p sink-kafka --test broker`** (스크립트 없이 한 첫 실행)
+**`KAFKA_TEST_BROKERS=127.0.0.1:55497 cargo test -p sink-kafka --test broker`** (the first run, made without the script)
 
 ```text
 test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 28.13s
@@ -350,7 +352,7 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 dependency rules hold
 ```
 
-**`make sim`** (5,000 시드)
+**`make sim`** (5,000 seeds)
 
 ```text
 simulation: seeds 1..5001 run, 0 failed
@@ -454,11 +456,11 @@ PASS  schemas tables=204 versions=698 events=104201 repeated=0 gaps=0 unrecorded
 ALL PASS: crash servers down net
 ```
 
-## Step 4: Sink 인터페이스 점검과 묶음 상한 (2026-12-20)
+## Step 4: review of the sink interface and the batch limit (2026-12-20)
 
 PostgreSQL 17, Kafka 4.4.0.
 
-**`make sim`** (5,000 시드. 시드마다 메모리 Sink의 세 방식 가운데 하나, 묶음 상한 다섯 값 가운데 하나)
+**`make sim`** (5,000 seeds; for each seed one of the three kinds of in-memory sink and one of five values of the batch limit)
 
 ```text
 simulation: seeds 1..5001 run, 0 failed
@@ -466,21 +468,21 @@ test seeds_hold_the_invariants ... ok
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 2.56s
 ```
 
-**`cargo test -p cdc-testkit --test simulation a_sink_that -- --nocapture`** (규칙을 어긴 Sink)
+**`cargo test -p cdc-testkit --test simulation a_sink_that -- --nocapture`** (sinks that break a rule)
 
 ```text
 careless sink: an event stored twice in 7 of 300 seeds
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 11.53s
 ```
 
-같은 테스트의 첫 실행(실패. 기준이 5개였고 빈도를 높이기 전이다):
+The first run of the same test (failed; the threshold was 5 and the frequency had not been raised yet):
 
 ```text
 careless sink: an event stored twice in 4 of 300 seeds
 test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.64s
 ```
 
-규칙 둘 가운데 하나만 남긴 메모리 Sink(코드를 잠시 고쳐 실행했고 저장소에는 없다). 위치 비교를 뺀 것, 앞선 트랜잭션 건너뛰기를 뺀 것의 순서다. `SIM_SEEDS=5000 cargo test --release -p cdc-testkit --test simulation seeds`:
+In-memory sinks with only one of the two rules left (the code was changed for the run and is not in the repository), in the order: without the comparison of positions, without skipping earlier transactions. `SIM_SEEDS=5000 cargo test --release -p cdc-testkit --test simulation seeds`:
 
 ```text
 simulation: seeds 1..5001 run, 0 failed
@@ -499,7 +501,7 @@ PASS  one: a pipeline whose sink another pipeline opened ended as superseded at 
 ALL PASS: contract setup events crash batch one
 ```
 
-그 전에 `ONLY=batch`로 한 번:
+Once before that with `ONLY=batch`:
 
 ```text
 PASS  batch: 40 waiting source transactions of 25 rows were 40 Kafka transactions with CDC_BATCH_ROWS=1 and 1 with the default of 1000; 4000 events are read, none twice; a limit of 0 is refused
@@ -630,17 +632,17 @@ PASS  schemas tables=196 versions=674 events=98437 repeated=0 gaps=0 unrecorded=
 ALL PASS: crash servers down net
 ```
 
-## Step 5: `verifier`가 Kafka에서 읽는다 (2026-12-20)
+## Step 5: `verifier` reads from Kafka (2026-12-20)
 
 PostgreSQL 17, Kafka 4.4.0.
 
-**`make check`** (종료 코드 0. `verifier`가 rdkafka에 의존한 뒤의 의존 규칙 검사를 포함한다)
+**`make check`** (exit code 0; includes the check of the dependency rules after `verifier` came to depend on rdkafka)
 
 ```text
 dependency rules hold
 ```
 
-**`make sim`** (5,000 시드)
+**`make sim`** (5,000 seeds)
 
 ```text
 		--test simulation seeds_hold_the_invariants -- --nocapture
@@ -649,7 +651,7 @@ test seeds_hold_the_invariants ... ok
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 2.59s
 ```
 
-**`make kafka-sink`** (아홉 항목. 고친 뒤의 전체 실행)
+**`make kafka-sink`** (nine parts; the full run after the fixes)
 
 ```text
 PASS  contract: 10 scenarios on the broker: commit, what is not committed, a position that moved, one writer, a transaction open for too long, schema versions, partitions and TRUNCATE, a sink that was not set up, a record that is too large, two tables for one topic
@@ -689,7 +691,7 @@ PASS  a position that moved back is reported: position_back=1
 ALL PASS: contract setup events crash batch one multi load damage
 ```
 
-같은 명령의 앞선 전체 실행(실패. `crash` 항목에 넣은 기대값이 틀렸다. `uncommitted=7`이 옳은 값이다):
+An earlier full run of the same command (failed; the value expected in the part `crash` was wrong, `uncommitted=7` is the right one):
 
 ```text
 PASS  contract: 10 scenarios on the broker: commit, what is not committed, a position that moved, one writer, a transaction open for too long, schema versions, partitions and TRUNCATE, a sink that was not set up, a record that is too large, two tables for one topic
@@ -698,13 +700,13 @@ PASS  events: 46 events of three tables in topics of 3 partitions; no key and pa
 FAIL  crash: kafka topics=4 partitions=8 records=28 events=28 schemas=2 position=0/19EEF30 uncommitted=7 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
 ```
 
-**`make kafka-sink ONLY="multi"`** 의 첫 두 실행(실패. 첫 번째는 스크립트가 표 `other`를 만들지 않아 결과 줄 없이 끝났다. 아래는 두 번째이고, 기대한 개수가 틀렸다):
+**`make kafka-sink ONLY="multi"`**, its first two runs (failed; the first ended without a result line because the script did not create the table `other`; below is the second, in which the expected number was wrong):
 
 ```text
 FAIL  multi: expected 22 events in 28 records: kafka topics=6 partitions=14 records=27 events=21 schemas=4 position=0/19A1398 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
 ```
 
-**`make kafka-sink ONLY="multi damage"`** (실패. 다른 파티션에 넣은 레코드는 순서 위반으로도 보고되는데 기대값에 넣지 않았다)
+**`make kafka-sink ONLY="multi damage"`** (failed; a record put into another partition is reported as a violation of the order too, which the expected value did not include)
 
 ```text
 PASS  multi: 4 rows of 26 typed columns; a transaction over three kinds of identity in order (orders UPDATE, order_items UPDATE, order_items UPDATE, accounts UPDATE, accounts UPDATE, order_items DELETE, accounts DELETE); TRUNCATE of two published tables as two events, each in every partition
@@ -716,7 +718,7 @@ PASS  an event that is in its partition twice is reported: duplicated=1
 FAIL  damage, a record in another partition: expected misordered=0: kafka topics=5 partitions=11 records=96 events=92 schemas=3 position=0/199CFD0 uncommitted=0 duplicated=2 misordered=1 misplaced=1 split=1 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
 ```
 
-**`make kafka-sink ONLY="damage"`**, 이어서 **`ONLY="load"`** (각각 통과. 전체 실행 앞의 것)
+**`make kafka-sink ONLY="damage"`**, then **`ONLY="load"`** (each passed; before the full run)
 
 ```text
 PASS  undamaged: kafka topics=5 partitions=11 records=94 events=92 schemas=3 position=0/199CFD0 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
@@ -842,11 +844,11 @@ PASS  schemas tables=188 versions=642 events=94114 repeated=0 gaps=0 unrecorded=
 ALL PASS: crash servers down net
 ```
 
-## Step 6: Kafka 경로의 고장 주입 (2026-12-21)
+## Step 6: fault injection on the Kafka path (2026-12-21)
 
 PostgreSQL 17, Kafka 4.4.0, Toxiproxy 2.12.0.
 
-**`make kafka-faults`** (100만 행. 첫 전체 통과)
+**`make kafka-faults`** (1 million rows; the first full pass)
 
 ```text
 PASS  crash: the pipeline died at four points and by a signal, and went on each time
@@ -865,7 +867,7 @@ PASS  schemas tables=228 versions=786 events=1116459 repeated=0 gaps=0 unrecorde
 ALL PASS: crash servers down net two big
 ```
 
-같은 명령의 두 번째 실행:
+The second run of the same command:
 
 ```text
 PASS  crash: the pipeline died at four points and by a signal, and went on each time
@@ -884,7 +886,7 @@ PASS  schemas tables=204 versions=698 events=1104007 repeated=0 gaps=0 unrecorde
 ALL PASS: crash servers down net two big
 ```
 
-**`BIG_ROWS=100000 make kafka-faults`** 의 첫 실행(실패. `two`가 슬롯을 쥔 파이프라인 옆에서 두 번째 `cdc`를 그냥 시작했고, 그것은 시작 검사에서 끝나 Sink를 열지 않았다):
+**`BIG_ROWS=100000 make kafka-faults`**, its first run (failed; `two` simply started a second `cdc` next to the pipeline that held the slot, and that one ended at the start check without opening the sink):
 
 ```text
 PASS  crash: the pipeline died at four points and by a signal, and went on each time
@@ -895,7 +897,7 @@ PASS  net sink: silent both ways, one way each, 300 ms late, 20 kB/s, reset; 13 
 FAIL  two: the first pipeline is still running after 60 s
 ```
 
-**`ONLY="two big" BIG_ROWS=100000 make kafka-faults`** (`two`를 고친 뒤. `big`은 브로커를 3초 뒤에 20초 멈추는 앞선 방식이다)
+**`ONLY="two big" BIG_ROWS=100000 make kafka-faults`** (after `two` was fixed; `big` is still the earlier version, which stops the broker for 20 seconds after 3 seconds)
 
 ```text
 PASS  two: a second pipeline opened the sink of a pipeline that was frozen; when that one woke up it ended as superseded (exit code 1), and the second went on
@@ -909,7 +911,7 @@ PASS  schemas tables=12 versions=28 events=103469 repeated=0 gaps=0 unrecorded=0
 ALL PASS: two big
 ```
 
-**`make check`** (종료 코드 0), **`make sim`**
+**`make check`** (exit code 0), **`make sim`**
 
 ```text
 dependency rules hold
@@ -917,7 +919,7 @@ simulation: seeds 1..5001 run, 0 failed
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 2.38s
 ```
 
-**`make kafka-sink`** (`verifier kafka`가 레코드를 흘려 읽게 한 뒤)
+**`make kafka-sink`** (after `verifier kafka` was changed to read the records as a stream)
 
 ```text
 PASS  contract: 10 scenarios on the broker: commit, what is not committed, a position that moved, one writer, a transaction open for too long, schema versions, partitions and TRUNCATE, a sink that was not set up, a record that is too large, two tables for one topic
@@ -1005,9 +1007,9 @@ PASS  cdc setup names a reference slot that was left; verifier reference stop dr
 ALL PASS
 ```
 
-## Step 7: Kafka 경로의 측정 (2026-12-21)
+## Step 7: measurements of the Kafka path (2026-12-21)
 
-PostgreSQL 17, Kafka 4.4.0, 릴리스 빌드.
+PostgreSQL 17, Kafka 4.4.0, release build.
 
 **`make kafka-bench BATCHES="1000 1 100 10000 100000"`**
 
@@ -1088,7 +1090,7 @@ RESULT	events stored	1100001
 DONE
 ```
 
-**`make bench SMALL_TX=100000 BIG_ROWS=1000000`** (PostgreSQL Sink, 비교용)
+**`make bench SMALL_TX=100000 BIG_ROWS=1000000`** (PostgreSQL sink, for comparison)
 
 ```text
 RESULT	added round trip ms	0
@@ -1106,7 +1108,7 @@ RESULT	one transaction of 1000000 rows: peak RSS MB	10
 DONE
 ```
 
-**`CDC_KAFKA_QUEUE_KBYTES=4096 ONLY=big make kafka-faults`** (디버그 빌드. 기본값 32768의 같은 항목은 Step 6에 있다)
+**`CDC_KAFKA_QUEUE_KBYTES=4096 ONLY=big make kafka-faults`** (debug build; the same part with the default of 32768 is in Step 6)
 
 ```text
 PASS  big: 1000000 rows in one transaction while the broker was frozen for 40 s; stored 71 s after the transaction, 2 restarts; peak RSS 26 MB while frozen, 27 MB in all
@@ -1119,7 +1121,7 @@ PASS  schemas tables=12 versions=28 events=1003474 repeated=0 gaps=0 unrecorded=
 ALL PASS: big
 ```
 
-**`SMALL_TX=5000 BIG_ROWS=50000 IDLE_SECS=5 make kafka-bench`** (시험 실행 셋. 앞의 둘은 실패: 측정 도구가 실행되지 않았다. 원인은 dev-log의 "실수")
+**`SMALL_TX=5000 BIG_ROWS=50000 IDLE_SECS=5 make kafka-bench`** (three trial runs; the first two failed because the measuring tool did not run; the cause is under "Mistakes" in the development log)
 
 ```text
 RESULT	CDC_BATCH_ROWS	1000
@@ -1156,9 +1158,9 @@ RESULT	events stored	55201
 DONE
 ```
 
-## Step 8: Phase의 끝 (2026-12-21)
+## Step 8: the end of the phase (2026-12-21)
 
-**`make versions`** (PostgreSQL 15–19. 15 뒤에 이미지 받기가 실패했다. 이미지는 로컬에 있었다)
+**`make versions`** (PostgreSQL 15–19; after 15 the pull of an image failed, although the image was there locally)
 
 ```text
 PASS  PostgreSQL 15 verifier-check (24 s): ALL PASS
@@ -1170,7 +1172,7 @@ FAIL  PostgreSQL 18: no image
 FAIL  PostgreSQL 19: no image
 ```
 
-**`make versions VERSIONS="16 18 19"`** (`scripts/versions.sh`가 로컬의 이미지를 쓰도록 고친 뒤. 17은 다시 실행하지 않았다)
+**`make versions VERSIONS="16 18 19"`** (after `scripts/versions.sh` was changed to use local images; 17 was not run again)
 
 ```text
 PASS  PostgreSQL 16 verifier-check (24 s): ALL PASS
@@ -1184,7 +1186,7 @@ PASS  PostgreSQL 19 verify (616 s): ALL PASS: 4 msg 6 5 stop 3 9 match one 8 7 h
 PASS  PostgreSQL 19 faults (539 s): ALL PASS: crash servers down net
 ```
 
-**CI 실행 50720370082의 `kafka-faults`** (실패. 결과 줄과 파이프라인의 마지막 두 줄)
+**`kafka-faults` of the CI run 50720370082** (failed; the result lines and the last two lines of the pipeline)
 
 ```text
 PASS  crash: the pipeline died at four points and by a signal, and went on each time
@@ -1198,7 +1200,7 @@ FAIL  big: the pipeline ended
 2026-12-21 03:31:03.377 ERROR cdc: asking for the end of a partition: Meta data fetch error: UnknownPartition (Local: Unknown partition) [Some(UnknownPartition)]
 ```
 
-**고친 뒤**: `make check`(종료 코드 0), `make kafka-sink`, `ONLY=big BIG_ROWS=100000 make kafka-faults` 3회
+**After the fix**: `make check` (exit code 0), `make kafka-sink`, `ONLY=big BIG_ROWS=100000 make kafka-faults` 3 times
 
 ```text
 ALL PASS: contract setup events crash batch one multi load damage

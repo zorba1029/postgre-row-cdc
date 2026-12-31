@@ -1,77 +1,79 @@
-# 보안 점검 (v1.0)
+# Security review (v1.0)
 
-| 항목 | 기준 |
+English | [한국어](security-review-kr.md)
+
+| Item | Description |
 |---|---|
-| 독자 | 이 엔진을 운영에 쓸지 판단하는 사람, 이후의 변경을 검토하는 사람 |
-| 용도 | `v1.0-spec.md` 3.6의 각 항목에서 확인한 것, 고친 것, 남긴 것 |
-| 날짜 | 2026-12-27. 브랜치 `v1.0-release`, Step 6 |
-| 다시 확인하는 방법 | `make deny`(의존성), `make security`(약 2분 20초, 전용 컨테이너). 둘 다 CI에서 돈다 |
+| Reader | Someone deciding whether to use this engine in production, someone reviewing later changes |
+| Purpose | What was verified, what was fixed and what was left for each item of `v1.0-spec.md` 3.6 |
+| Date | 2026-12-27. Branch `v1.0-release`, Step 6 |
+| How to verify again | `make deny` (dependencies), `make security` (about 2 minutes 20 seconds, its own containers). Both run in CI |
 
-**요약.** 알려진 취약점 가운데 이 프로그램의 쓰임에 닿는 것은 없다. 비밀번호가 출력에 드러나는 경로 다섯을 찾아 고쳤다. 관리 주소는 다른 호스트에서 닿는 주소를 명시적으로 허용해야 열리고, 느린 요청과 많은 요청이 파이프라인에 영향을 주지 않는다. 남긴 것은 마지막 절에 있다. 외부 기관의 점검은 받지 않았다.
+**Summary.** None of the known vulnerabilities affects the way this program is used. Five paths by which a password showed in the output were found and fixed. The admin address opens on an address that other hosts can reach only if that is explicitly allowed, and slow requests or many requests do not affect the pipeline. What was left is in the last section. There has been no review by an outside organisation.
 
-## 1. 결과
+## 1. Results
 
-| 대상 | 확인한 것 | 고친 것 |
+| Subject | What was verified | What was fixed |
 |---|---|---|
-| Rust 의존성 | `cargo-deny`: 알려진 취약점 0, 회수된 버전 0, 출처는 crates.io뿐, 사용 허락은 `deny.toml`의 목록 안 | CI 작업 `deny`를 더했다 |
-| 함께 빌드하는 C 소스 | 2장 | OpenSSL 4.1.0을 4.0.4로 바꾸었다 |
-| 저장소의 비밀 | `gitleaks`로 모든 브랜치의 커밋 96개: 0건. GitHub의 비밀 검색과 푸시 보호가 켜져 있다 | 없음 |
-| CI의 공급망 | 액션 둘(`checkout`, `upload-artifact`), 권한은 `contents: read` | 태그 대신 커밋으로 지정했다. `cargo-deny`는 체크섬으로 확인한다 |
-| 관리 주소 | 3장 | 원격 주소의 거부, 연결 수와 시간의 한도 |
-| 비밀번호의 노출 | 4장 | 다섯 경로 |
-| SQL의 식별자 | 따옴표, SQL 문장, 줄바꿈, 탭, 점이 든 스키마, 테이블, 컬럼의 이름으로 스냅샷, 스트림, `cdc snapshot`, 대조를 PostgreSQL Sink와 두 형식의 Kafka Sink에서 실행했다. 이름이 문장으로 실행되지 않았고 대조의 차이는 0이다 | 없음 |
-| 권한 | 5장 | 없음 |
-| `unsafe` | 작업 공간의 코드에 없다 | `forbid`로 정했다. 더하면 컴파일되지 않는다 |
+| Rust dependencies | `cargo-deny`: 0 known vulnerabilities, 0 yanked versions, crates.io as the only origin, licences within the list in `deny.toml` | Added the CI job `deny` |
+| C sources built along with it | Chapter 2 | Replaced OpenSSL 4.1.0 with 4.0.4 |
+| Secrets in the repository | `gitleaks` on the 96 commits of all branches: 0 findings. GitHub's secret scanning and push protection are on | None |
+| Supply chain of the CI | Two actions (`checkout`, `upload-artifact`), the permission is `contents: read` | Pinned them to commits instead of tags. `cargo-deny` is verified by checksum |
+| Admin address | Chapter 3 | Refusal of remote addresses, limits on the number and the duration of connections |
+| Exposure of passwords | Chapter 4 | Five paths |
+| Identifiers in SQL | With names of schemas, tables and columns that contain quotes, SQL statements, line breaks, tabs and dots, ran the snapshot, the stream, `cdc snapshot` and the comparison on the PostgreSQL sink and on the Kafka sink in both formats. No name was executed as a statement, and the comparison shows 0 differences | None |
+| Privileges | Chapter 5 | None |
+| `unsafe` | None in the code of the workspace | Set to `forbid`. Code that adds it does not compile |
 
-## 2. 함께 빌드하는 C 소스
+## 2. C sources built along with it
 
-`cargo-deny`는 크레이트가 담고 있는 C 소스의 취약점을 알지 못한다. 배포판마다 직접 확인한다.
+`cargo-deny` does not know the vulnerabilities of the C sources that crates contain. They are checked by hand for every release.
 
-| 소스 | 버전 | 판단 |
+| Source | Version | Assessment |
 |---|---|---|
-| OpenSSL (`openssl-src`) | 4.0.4 | Kafka 클라이언트의 TLS와 SCRAM에만 쓴다. 전에는 4.1.0이었다. 4.1.1(2026-12-01)이 취약점 16건을 고쳤으나 그것을 담은 크레이트가 아직 없어, 같은 날 나온 4.0.4로 고정했다 |
-| librdkafka (`rdkafka-sys`) | 2.16.0 | 이 버전 자체의 취약점은 검색에서 찾지 못했다 |
+| OpenSSL (`openssl-src`) | 4.0.4 | Used only for TLS and SCRAM of the Kafka client. It was 4.1.0 before. 4.1.1 (2026-12-01) fixed 16 vulnerabilities, but there is no crate that contains it yet, so it was pinned to 4.0.4, which was released on the same day |
+| librdkafka (`rdkafka-sys`) | 2.16.0 | A search found no vulnerabilities of this version itself |
 
-- 4.1.1이 고친 16건은 ECH, QUIC, 서버, CMS, 또는 쓰지 않는 API의 결함이다. 클라이언트에 닿을 수 있는 둘은 DANE와 CRL 검사를 켠 경우이며 이 프로그램은 켜지 않는다.
-- 4.1.2(2026-12-22)가 고친 3건(`CVE-2026-120664`, `CVE-2026-121481`, `CVE-2026-95690`, 모두 Low)은 담은 크레이트가 없다. 4.0.4에도 있는지는 확인하지 않았고, 있는 것으로 본다.
-- **`cargo update`는 이 고정을 4.1.0으로 되돌린다.** `Cargo.lock`을 바꿀 때 `openssl-src`의 버전을 확인한다. 4.1.2 이후를 담은 크레이트가 나오면 그것으로 옮긴다.
-- 권고문은 요약과 일부 원문으로 읽었다. 항목마다 원문을 끝까지 읽지는 않았다.
+- The 16 that 4.1.1 fixed are defects in ECH, QUIC, servers, CMS, or APIs that are not used. Two of them can affect a client, when DANE or CRL checking is switched on, and this program does not switch them on.
+- For the 3 that 4.1.2 (2026-12-22) fixed (`CVE-2026-120664`, `CVE-2026-121481`, `CVE-2026-95690`, all Low), there is no crate that contains the fix. Whether they are also in 4.0.4 was not verified; it is assumed that they are.
+- **`cargo update` turns this pin back to 4.1.0.** When changing `Cargo.lock`, check the version of `openssl-src`. When a crate with 4.1.2 or later is released, move to it.
+- The advisories were read as summaries and parts of the original texts. The original text of each item was not read to the end.
 
-PostgreSQL 연결의 TLS는 OpenSSL이 아니라 rustls이며 `cargo-deny`가 본다.
+TLS of the PostgreSQL connections is not OpenSSL but rustls, which `cargo-deny` covers.
 
-## 3. 관리 주소
+## 3. Admin address
 
-`/metrics`, `/status`, `/health`에는 인증과 암호화가 없다. 읽기만 가능하고, 슬롯과 Publication의 이름, 테이블의 이름, 위치, 행의 수를 보여 준다. 행의 내용과 비밀번호는 없다.
+`/metrics`, `/status` and `/health` have no authentication and no encryption. They are read-only, and show the names of the slot and the publication, the names of tables, positions, and numbers of rows. They contain no row contents and no passwords.
 
-- 루프백이 아닌 주소는 `admin.allow_remote = 1`이 없으면 시작을 거부한다. **이전 버전에서 원격 주소를 쓰던 설정은 이 줄을 더해야 한다.**
-- 한 번에 32개의 연결만 받는다. 넘는 연결은 바로 닫는다. 연결 하나는 10초까지, 요청의 머리는 16 KB까지다.
-- 응답하지 않는 연결 300개를 연 시험에서 268개를 돌려보냈고, 나머지를 10초 뒤에 닫았다. 그 사이 메모리는 2 MB 넘게 늘지 않았고 파이프라인은 계속 전달했다.
-- 연결 32개를 계속 채우는 쪽이 있으면 `/health`도 답하지 못한다. 신뢰하는 망에서만 연다.
+- For an address that is not a loopback address, the start is refused without `admin.allow_remote = 1`. **Settings of earlier versions that used a remote address have to add this line.**
+- Only 32 connections are accepted at a time. Connections beyond that are closed at once. A connection may last up to 10 seconds, and the head of a request may have up to 16 KB.
+- In a test that opened 300 connections that do not respond, 268 were turned away and the rest were closed after 10 seconds. Meanwhile memory did not grow by more than 2 MB, and the pipeline kept delivering.
+- If someone keeps all 32 connections occupied, `/health` cannot answer either. Open it only in a trusted network.
 
-## 4. 비밀번호
+## 4. Passwords
 
-실행 60번을 `RUST_LOG=trace`로 돌려 출력 전체에서 비밀번호를 찾았다. 정상 실행과 함께 틀린 비밀번호, 읽을 수 없는 연결 문자열, 잘못된 설정 파일을 넣었다. 아래 경로를 고쳤고 지금은 0건이다.
+60 runs were made with `RUST_LOG=trace`, and all of their output was searched for passwords. Besides normal runs they included wrong passwords, connection strings that cannot be parsed, and invalid settings files. The paths below were fixed, and there are now 0 findings.
 
-| 경로 | 드러난 것 |
+| Path | What showed |
 |---|---|
-| `cdc config`, 다른 형식의 연결 문자열(`?password=`, `host=… password=…`, `/`가 든 비밀번호) | 전체 |
-| `cdc config`, 연결 문자열이 아닌 값 | 전체 |
-| 설정 파일의 구문 오류 | 오류가 난 줄 |
-| `CDC_KAFKA_CLIENT`의 오류 | 쉼표 뒤의 부분 |
-| `VERIFIER_KAFKA_CLIENT`의 오류 | 쉼표 뒤의 부분 |
+| `cdc config`, connection strings of another form (`?password=`, `host=… password=…`, a password that contains `/`) | All of it |
+| `cdc config`, a value that is not a connection string | All of it |
+| Syntax error in the settings file | The line with the error |
+| Error in `CDC_KAFKA_CLIENT` | The part after the comma |
+| Error in `VERIFIER_KAFKA_CLIENT` | The part after the comma |
 
-첫째, 셋째, 넷째는 코드를 읽어 찾았고 둘째와 다섯째는 검사가 찾았다. Kafka의 비밀번호에는 쉼표를 쓸 수 없다. 환경 변수로 준 비밀번호는 같은 사용자의 다른 프로세스가 볼 수 있으므로 파일(`password_file`)을 권한다. Kafka의 비밀번호는 설정 파일에만 둘 수 있다.
+The first, third and fourth were found by reading the code, the second and fifth by the check. A Kafka password cannot contain a comma. A password given in an environment variable can be seen by other processes of the same user, so a file (`password_file`) is recommended. A Kafka password can be kept only in the settings file.
 
-## 5. 권한
+## 5. Privileges
 
-`operations.md` 1장의 역할로 첫 시작, 스트림, `cdc snapshot`, 대조를 실행했다. 원본의 두 역할에 쓰기, DDL, 게시하지 않은 테이블의 읽기, 비밀번호와 파일의 읽기, 프로그램 실행, 역할의 생성, 다른 연결의 종료를 시켜 모두 거부되는 것을 확인했다. Sink의 역할은 데이터베이스 하나의 소유자면 충분하다.
+The first start, the stream, `cdc snapshot` and the comparison were run with the roles of `operations.md`, chapter 1. The two roles of the source were made to try writing, DDL, reading tables that are not published, reading passwords and files, running programs, creating roles and terminating other connections, and it was verified that all of this is refused. For the role of the sink, owning one database is enough.
 
-## 6. 남긴 것
+## 6. What was left
 
-| 항목 | 내용 |
+| Item | Contents |
 |---|---|
-| `REPLICATION` 권한의 범위 | 이 권한을 가진 역할은 PostgreSQL의 규칙상 서버의 모든 테이블의 변경을 WAL에서 읽을 수 있고 슬롯을 만들어 WAL을 붙잡을 수 있다. `SELECT`의 제한은 스냅샷에만 적용된다. 두 역할의 비밀번호를 그에 맞게 다룬다 |
-| 클라이언트 인증서 | PostgreSQL 연결에 쓸 수 없다. 비밀번호(SCRAM)만 쓴다 |
-| `sslmode=require` | 암호화만 하고 서버를 확인하지 않는다. 신뢰하지 않는 망에서는 `verify-full`을 쓴다 |
-| 저장된 이벤트 | 행의 내용이 그대로 있다. 컬럼을 가리거나 암호화하는 기능이 없다. Sink의 접근 통제가 원본의 것을 대신한다 |
-| 이름에 점이 든 스키마 | `cdc snapshot SCHEMA.TABLE`로 지정할 수 없다. `--all`을 쓴다 |
+| Scope of the `REPLICATION` privilege | By PostgreSQL's rules, a role with this privilege can read the changes of all tables of the server from the WAL, and can create slots and so hold the WAL. The restriction by `SELECT` applies to the snapshot only. Handle the passwords of the two roles accordingly |
+| Client certificates | Cannot be used for PostgreSQL connections. Only passwords (SCRAM) are used |
+| `sslmode=require` | Only encrypts and does not verify the server. In a network that is not trusted, use `verify-full` |
+| Stored events | They contain the rows' contents as they are. There is no function to mask or encrypt columns. Access control of the sink takes the place of that of the source |
+| Schemas with a dot in their name | Cannot be named with `cdc snapshot SCHEMA.TABLE`. Use `--all` |

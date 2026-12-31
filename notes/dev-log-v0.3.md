@@ -1,313 +1,314 @@
-# pg-row-cdc 개발 기록 — Phase 3 (v0.3 구조 재편과 시뮬레이션)
+# pg-row-cdc development log — Phase 3 (v0.3 restructuring and simulation)
 
-Phase 3의 Step별 기록이다. Step의 정의는 [v0.3-spec.md](v0.3-spec.md) 8장, Phase의 위치는 [pg-row-dev-plan-spec.md](pg-row-dev-plan-spec.md) 9장에 있다. 각 항목은 구현 내용, 검증 결과, 확인된 사실, 남은 것을 적는다. 최신 Step이 아래에 온다. 브랜치는 `v0.3-restructure`다.
+English | [한국어](dev-log-v0.3-kr.md)
 
-| Step | 내용 | 상태 | 날짜 |
+This is the record of Phase 3 by Step. The Steps are defined in chapter 8 of [v0.3-spec.md](v0.3-spec.md), the place of the Phase in chapter 9 of [pg-row-dev-plan-spec.md](pg-row-dev-plan-spec.md). Each entry gives what was implemented, the results of the verification, the facts found, and what is left. The newest Step is at the bottom. The branch is `v0.3-restructure`.
+
+| Step | Content | State | Date |
 |---:|---|---|---|
-| 1 | Phase 3 스펙의 확정 | 완료 | 2026-12-19 |
-| 2 | 워크스페이스로 재편 | 완료 | 2026-12-19 |
-| 3 | 인터페이스 도입 | 완료 | 2026-12-19 |
-| 4 | `cdc-testkit` | 완료 | 2026-12-19 |
-| 5 | 시뮬레이션 실행기, `make sim`, CI | 완료 | 2026-12-19 |
-| 6 | 고장 지점을 `Probe`로, `event` 로그를 `debug`로 | 완료 | 2026-12-19 |
-| 7 | 디코더의 속성 테스트 | 완료 | 2026-12-19 |
+| 1 | The spec of Phase 3 settled | done | 2026-12-19 |
+| 2 | Restructuring into a workspace | done | 2026-12-19 |
+| 3 | Introduction of the interfaces | done | 2026-12-19 |
+| 4 | `cdc-testkit` | done | 2026-12-19 |
+| 5 | Simulation runner, `make sim`, CI | done | 2026-12-19 |
+| 6 | Crash points as a `Probe`, the `event` log at `debug` | done | 2026-12-19 |
+| 7 | Property tests of the decoder | done | 2026-12-19 |
 
-## Step 1: Phase 3 스펙 (2026-12-19)
+## Step 1: the spec of Phase 3 (2026-12-19)
 
-### 구현 내용
+### What was implemented
 
-- `notes/v0.3-spec.md` (신규): 크레이트 구성과 의존 방향, 소스와 Sink와 연결자 인터페이스의 초안, 가상 시간에 의한 결정적 실행 규칙, 시험용 크레이트의 고장 모형과 불변식 검사, 완료 조건 8개, Step 7개.
-- 다중 테이블과 타입을 다룬 이전 초안을 `notes/v0.6-spec-draft.md`로 옮겼다(이후 순서가 바뀌어 `v0.5-spec-draft.md`가 됐다).
-- 개발 기록을 Phase별 파일로 나눴다. 기존 `dev-log.md`는 `dev-log-v0.2.md`가 됐다.
+- `notes/v0.3-spec.md` (new): the crates and the direction of their dependencies, a draft of the interfaces of source, sink and connector, the rules for deterministic execution under virtual time, the fault model and the invariant checks of the testing crate, 8 completion conditions, 7 Steps.
+- The earlier draft about several tables and types was moved to `notes/v0.6-spec-draft.md` (the order changed later and it became `v0.5-spec-draft.md`).
+- The development log was split into one file per Phase. The former `dev-log.md` became `dev-log-v0.2.md`.
 
-### 확인된 사실
+### Facts found
 
-- Tokio는 `test-util` 기능과 단일 스레드 런타임에서 시간을 멈춘 채 시작할 수 있고, 할 일이 없으면 다음 타이머까지 시각을 자동으로 넘긴다. `select!`는 기본적으로 분기를 무작위 순서로 확인하며 `biased;`로 고정할 수 있다. 순서의 시드를 정하는 런타임 옵션은 불안정 기능이다. (2026-12-19, Tokio 문서)
-- 현재 코드에서 시각을 읽는 곳은 `Instant::now`(Receiver의 유휴 간격, Sink의 묶음 시간, Supervisor의 실행 시간)와 `SystemTime`(로그와 백오프의 시드)이다. `select!`는 네 곳이며 모두 `biased`가 아니다.
+- With the `test-util` feature and a single-threaded runtime, Tokio can start with the time paused, and when there is nothing to do it moves the clock to the next timer by itself. `select!` checks its branches in random order by default, and `biased;` fixes the order. The runtime option that sets the seed of the order is an unstable feature. (2026-12-19, Tokio documentation)
+- The places in the present code that read the time are `Instant::now` (the Receiver's idle interval, the sink's batch time, the Supervisor's running time) and `SystemTime` (logs and the seed of the backoff). There are four `select!`, none of them `biased`.
 
-### 남은 것
+### What is left
 
-- 없음. 스펙 6장의 결정 세 가지(논리의 형태, 시계, 실행 파일 이름)는 2026-12-19에 제안대로 확정됐다.
+- Nothing. The three decisions of chapter 6 of the spec (the form of the logic, the clock, the name of the executable) were settled as proposed on 2026-12-19.
 
-## Step 2: 워크스페이스로 재편 (2026-12-19)
+## Step 2: restructuring into a workspace (2026-12-19)
 
-### 구현 내용
+### What was implemented
 
-- 루트 `Cargo.toml`을 워크스페이스로 바꾸고 의존 버전을 한 곳에 뒀다. 버전은 0.3.0이다.
-- 파일 이동. 논리는 바꾸지 않았다.
+- The root `Cargo.toml` was changed into a workspace and the dependency versions were put in one place. The version is 0.3.0.
+- Files moved. The logic was not changed.
 
-| 이전 | 이후 |
+| Before | After |
 |---|---|
-| `src/pgoutput.rs`의 타입, `src/lib.rs`의 `lsn`, `CrashAt`, `SLOT` | `crates/cdc-core` |
-| `src/pgoutput.rs`의 `Decoder`, `src/streaming.rs`의 연결 설정 | `crates/source-postgres` |
+| The types of `src/pgoutput.rs`; `lsn`, `CrashAt`, `SLOT` of `src/lib.rs` | `crates/cdc-core` |
+| `Decoder` of `src/pgoutput.rs`, the connection settings of `src/streaming.rs` | `crates/source-postgres` |
 | `src/event.rs`, `src/sink.rs` | `crates/sink-postgres` |
 | `src/receiver.rs`, `src/supervisor.rs` | `crates/cdc-engine` |
 | `src/logging.rs` | `crates/cdc-telemetry` |
-| `src/consumer.rs`, `src/polling.rs`, `src/streaming.rs`의 `tap` | `apps/cdc` |
+| `src/consumer.rs`, `src/polling.rs`, `tap` of `src/streaming.rs` | `apps/cdc` |
 | `src/producer.rs` | `apps/producer` |
 | `sql/schema.sql` | `sql/source.sql`, `sql/sink.sql` |
 
-- 실행 파일 `consumer`의 이름을 `cdc`로 바꿨다. 명령과 옵션은 같다. 스크립트와 README를 따라 고쳤다.
-- `scripts/check-deps.sh`(신규)를 `make check`에 넣었다. `cdc-core`에 외부 의존이 없는지 검사한다.
-- CI가 `v0.*` 브랜치의 push에서 실행되도록 했다.
+- The executable `consumer` was renamed to `cdc`. The commands and options are the same. The scripts and the README were changed accordingly.
+- `scripts/check-deps.sh` (new) was put into `make check`. It checks that `cdc-core` has no external dependency.
+- CI was made to run on pushes to `v0.*` branches.
 
-### 검증 결과
+### Results of the verification
 
-- `make check` 통과: 단위 테스트 20개, 의존 규칙 검사.
-- `sh scripts/verify.sh`(100만 행, 12회) 전부 통과: 4, 6(재시작 4회), 5, 정상 종료, 3(32,758건), 9(27초, 최대 RSS 11MB), 8, 7.
+- `make check` passed: 20 unit tests, the check of the dependency rules.
+- `sh scripts/verify.sh` (1 million rows, 12 times) passed entirely: 4, 6 (4 restarts), 5, orderly shutdown, 3 (32,758 events), 9 (27 seconds, maximum RSS 11MB), 8, 7.
 
-### 스펙과 다르게 한 것
+### What was done differently from the spec
 
-- `tap`을 `source-postgres`가 아니라 `apps/cdc`에 뒀다. 디코더(`source-postgres`)와 JSON 변환(`sink-postgres`)을 함께 쓰기 때문이다. 스펙 3.1을 고쳤다.
-- `CrashAt`의 문자열 해석 오류를 `anyhow::Error`에서 `String`으로 바꿨다. `cdc-core`가 표준 라이브러리에만 의존해야 하기 때문이다.
+- `tap` was put into `apps/cdc`, not into `source-postgres`, because it uses both the decoder (`source-postgres`) and the JSON conversion (`sink-postgres`). 3.1 of the spec was changed.
+- The error of parsing the string of `CrashAt` was changed from `anyhow::Error` to `String`, because `cdc-core` must depend on the standard library only.
 
-### 달라진 것
+### What changed
 
-- 로그의 모듈 이름이 `pg_row_cdc::...`에서 크레이트 이름(`cdc`, `cdc_engine`, `source_postgres`, `sink_postgres`)으로 바뀌었다. `RUST_LOG=pg_row_cdc=debug`는 더 이상 동작하지 않는다. README의 표를 고쳤다.
+- The module names in the logs changed from `pg_row_cdc::...` to the crate names (`cdc`, `cdc_engine`, `source_postgres`, `sink_postgres`). `RUST_LOG=pg_row_cdc=debug` no longer works. The table in the README was changed.
 
-## Step 3: 인터페이스 도입 (2026-12-19)
+## Step 3: introduction of the interfaces (2026-12-19)
 
-### 구현 내용
+### What was implemented
 
-- `crates/cdc-core/src/port.rs`(신규): `Source`, `Sink`, `Connector` 인터페이스와 `Durable`, `RowEvent`, `SourceEvent`, `SlotState`, `StartState`.
-- `crates/cdc-core/src/error.rs`(신규): `Error`. 일시 오류와 치명 오류를 구분하며, 표시되는 문구와 원인 사슬은 감싼 오류의 것이다.
-- `crates/source-postgres`: `PgSource`가 `Source`를 구현한다. 복제 연결, 디코딩, 위치 보고, 종료 시 최종 보고 대기가 여기로 왔다. SQLSTATE에 의한 오류 분류, 시작 검사용 조회(`slot_state`, `wal_end`), 권고 잠금을 가진 접속(`connect`)도 여기에 있다.
-- `crates/sink-postgres`: `PgSink`가 `Sink`를 구현한다. 다중 행 INSERT, 체크포인트, `event`와 `stored` 로그, 체크포인트 조회(`checkpoint`).
-- `crates/cdc-engine`: `receiver_actor.rs`(`ReceiverActor`), `sink_actor.rs`(`SinkActor`), `supervisor.rs`. 모두 인터페이스에 대한 제네릭이다. 의존은 `cdc-core`, `anyhow`, `tokio`, `tracing`뿐이다.
-- `apps/cdc/src/connector.rs`(신규): `PgConnector`가 `PgSource`와 `PgSink`를 조합한다. 정지 신호(Ctrl+C, SIGTERM)의 처리와 런타임 생성도 `apps/cdc`로 옮겼다.
-- `scripts/check-deps.sh`: `cdc-engine`이 DB 드라이버나 소스와 Sink의 구현에 의존하면 실패한다.
-- Actor인 구조체와 파일의 이름에 Actor를 붙였다(2026-12-19 사용자 의견).
+- `crates/cdc-core/src/port.rs` (new): the interfaces `Source`, `Sink`, `Connector`, and `Durable`, `RowEvent`, `SourceEvent`, `SlotState`, `StartState`.
+- `crates/cdc-core/src/error.rs` (new): `Error`. It distinguishes transient errors from fatal errors; the text shown and the chain of causes are those of the wrapped error.
+- `crates/source-postgres`: `PgSource` implements `Source`. The replication connection, the decoding, the reporting of the position and the wait for the last report at shutdown came here. The classification of errors by SQLSTATE, the queries for the start check (`slot_state`, `wal_end`) and the connection that holds the advisory lock (`connect`) are here too.
+- `crates/sink-postgres`: `PgSink` implements `Sink`. Multi-row INSERT, checkpoint, the logs `event` and `stored`, reading the checkpoint (`checkpoint`).
+- `crates/cdc-engine`: `receiver_actor.rs` (`ReceiverActor`), `sink_actor.rs` (`SinkActor`), `supervisor.rs`. All are generic over the interfaces. The dependencies are `cdc-core`, `anyhow`, `tokio` and `tracing` only.
+- `apps/cdc/src/connector.rs` (new): `PgConnector` combines `PgSource` and `PgSink`. The handling of the stop signals (Ctrl+C, SIGTERM) and the creation of the runtime were moved to `apps/cdc` too.
+- `scripts/check-deps.sh`: fails when `cdc-engine` depends on a database driver or on an implementation of a source or a sink.
+- Actor was added to the names of the structs and files that are Actors (the user's opinion, 2026-12-19).
 
-### 책임이 옮겨진 것
+### Responsibilities that moved
 
-| 내용 | 이전 | 이후 |
+| Content | Before | After |
 |---|---|---|
-| 이벤트의 키 `(commit_lsn, index)` 부여, 커밋 시점(경계, 1,000행, 50ms, 빈 메일박스) | Sink | `SinkActor` |
-| 한 INSERT의 행 수(500), 소스 트랜잭션별 저장 수 | Sink | `PgSink` |
-| 트랜잭션 안인지의 판단 | 디코더에 질의 | `ReceiverActor`가 Begin과 Commit으로 추적 |
-| 재시작 여부 | Supervisor가 드라이버의 오류 타입을 검사 | 구현이 분류하고 Supervisor는 분류만 본다 |
-| 시작 검사용 SQL 접속 | 동기 클라이언트 | 비동기 클라이언트. Supervisor가 비동기 함수가 됐다 |
-| 백오프의 분산 | 매번 현재 시각 | 시드에서 만든 수열. 실행 파일은 시작 시각을 시드로 쓴다 |
+| Giving events the key `(commit_lsn, index)`, the time of the commit (boundary, 1,000 rows, 50ms, empty mailbox) | Sink | `SinkActor` |
+| The number of rows in one INSERT (500), the number stored per source transaction | Sink | `PgSink` |
+| Deciding whether it is inside a transaction | asked the decoder | `ReceiverActor` tracks it by Begin and Commit |
+| Whether to restart | the Supervisor inspected the driver's error types | the implementation classifies and the Supervisor looks only at the classification |
+| The SQL connection for the start check | synchronous client | asynchronous client. The Supervisor became an async function |
+| Spreading of the backoff | the current time, each time | a sequence made from a seed. The executable uses the start time as the seed |
 
-### 검증 결과
+### Results of the verification
 
-- `make check` 통과: 단위 테스트 25개, 의존 규칙 검사(완료 조건 2).
-- `sh scripts/verify.sh`(100만 행, 12회) 전부 통과(완료 조건 1): 4, 6(재시작 3회), 5, 정상 종료, 3(32,763건), 9(28초, 최대 RSS 11MB), 8, 7.
-- 처리량(완료 조건 3). 릴리스 빌드, 임시 컨테이너, 각 3회. 직전 커밋 `c75f0f6`을 따로 빌드해 같은 조건에서 측정했다.
+- `make check` passed: 25 unit tests, the check of the dependency rules (completion condition 2).
+- `sh scripts/verify.sh` (1 million rows, 12 times) passed entirely (completion condition 1): 4, 6 (3 restarts), 5, orderly shutdown, 3 (32,763 events), 9 (28 seconds, maximum RSS 11MB), 8, 7.
+- Throughput (completion condition 3). Release build, throw-away container, 3 times each. The commit before, `c75f0f6`, was built separately and measured under the same conditions.
 
-| 항목 | 직전 커밋 | Step 3 |
+| Item | Commit before | Step 3 |
 |---|---|---|
-| 단일 행 트랜잭션 20,000개 (초) | 0.29, 0.31, 0.30 | 0.30, 0.31, 0.32 |
-| 200,000행 트랜잭션 1개 (초) | 2.19, 2.11, 2.20 | 2.20, 2.19, 2.08 |
+| 20,000 single-row transactions (seconds) | 0.29, 0.31, 0.30 | 0.30, 0.31, 0.32 |
+| 1 transaction of 200,000 rows (seconds) | 2.19, 2.11, 2.20 | 2.20, 2.19, 2.08 |
 
-  두 버전의 차이는 반복 측정의 편차 안에 있다. 지연은 p50 5.9ms, p95 8.5ms였다(1회).
+  The difference between the two versions is within the variation of repeated measurements. The latency was p50 5.9ms, p95 8.5ms (once).
 
-### 확인된 사실
+### Facts found
 
-- `measurement.md`의 스트리밍 수치(0.28초, 2.02초)는 로그를 `tracing`으로 바꾸기 전의 값이다. 로그 변경 이후의 직전 커밋은 0.29~0.31초, 2.11~2.20초다. 기준 수치는 이 값으로 봐야 한다.
-- 조건 6의 재시작 횟수가 4회에서 3회로 바뀌었다. 검사는 복구 여부만 보므로 통과다. 원인은 확인하지 않았다. 백오프 분산의 값이 달라진 것과 시작 검사용 접속이 비동기로 바뀐 것이 후보다.
+- The streaming figures in `measurement.md` (0.28 seconds, 2.02 seconds) are from before the logs were changed to `tracing`. The commit before this Step, which is after the change of the logs, gives 0.29–0.31 seconds and 2.11–2.20 seconds. These values are to be taken as the baseline.
+- The number of restarts in condition 6 changed from 4 to 3. The check looks only at whether it recovers, so it passes. The cause was not verified. Candidates are the different values of the backoff spreading and the change of the start check's connection to an asynchronous one.
 
-### 스펙과 다르게 한 것
+### What was done differently from the spec
 
-- `report`가 위치만이 아니라 `Durable`(위치와 `with_events`)을 받는다. `Sink`에 `close`를 추가했다. 스펙 3.2를 구현에 맞췄다.
-- 지원하지 않는 테이블의 검사가 수신 시점에서 저장 시점으로 옮겨졌다. 검사 함수가 `sink-postgres`에 있고 엔진이 이를 부를 수 없기 때문이다. 결과(치명 오류로 중단)는 같고 오류의 앞머리가 `receiver stopped`에서 `sink stopped`로 바뀐다.
-- 고장 지점의 프로세스 종료는 아직 `PgSource`와 `PgSink` 안에 있다. Step 6에서 `Probe`로 옮긴다.
-- `select!`는 아직 `biased`가 아니다. Step 5에서 적용한다.
+- `report` takes a `Durable` (the position and `with_events`), not only the position. `close` was added to `Sink`. 3.2 of the spec was adjusted to the implementation.
+- The check for unsupported tables moved from the time of receiving to the time of storing, because the checking function is in `sink-postgres` and the engine cannot call it. The result (stop with a fatal error) is the same, and the beginning of the error changes from `receiver stopped` to `sink stopped`.
+- The process exit at the crash points is still inside `PgSource` and `PgSink`. Step 6 moves it to a `Probe`.
+- `select!` is not `biased` yet. This is applied in Step 5.
 
-### 남은 것
+### What is left
 
-- `cdc-core`의 `SLOT`과 엔진의 로그 문구(`public.orders`)는 설정으로 옮겨야 한다. Phase 4에서 한다.
-- `transient_state`가 `source-postgres`와 `sink-postgres`에 따로 있다. 두 크레이트가 서로 의존하지 않게 하기 위해서다.
+- `SLOT` of `cdc-core` and the log text of the engine (`public.orders`) have to be moved to settings. This is done in Phase 4.
+- `transient_state` exists separately in `source-postgres` and `sink-postgres`, so that the two crates do not depend on each other.
 
 ## Step 4: cdc-testkit (2026-12-19)
 
-### 구현 내용
+### What was implemented
 
-`crates/cdc-testkit`(신규). 의존은 `cdc-core`와 `tokio`이며, 시험에서만 `cdc-engine`을 쓴다.
+`crates/cdc-testkit` (new). Its dependencies are `cdc-core` and `tokio`; `cdc-engine` is used in tests only.
 
-| 파일 | 내용 |
+| File | Content |
 |---|---|
-| `script.rs` | 시드에서 만드는 대본: 커밋 순서의 트랜잭션(0행에서 2,500행), 사이의 발행되지 않는 WAL 구간. 테이블 세 개(식별자 FULL 하나, DEFAULT 둘)를 섞는다 |
-| `world.rs` | 실행 사이에 남는 상태: 슬롯의 확인된 위치, Sink의 저장 내용과 체크포인트, 사건 기록. 고장의 빈도(`Faults`) |
-| `source.rs` | `FakeSource`. 트랜잭션을 통째로 커밋 순서대로 보내고, 다시 열면 확인된 위치 이후에 끝나는 트랜잭션부터 처음부터 보낸다. 유휴 구간과 끝에서 KeepAlive를 보낸다 |
-| `sink.rs` | `MemorySink`. 트랜잭션 방식(커밋 전 실패 시 전부 소실, 같은 키 무시, 위치 저장)과 추가 방식(실패 시 임의의 앞부분이 남음, 위치 저장 없음) |
+| `script.rs` | A script made from a seed: transactions in commit order (0 to 2,500 rows), with stretches of unpublished WAL between them. It mixes three tables (one with identity FULL, two with DEFAULT) |
+| `world.rs` | The state that remains between runs: the confirmed position of the slot, the stored content and the checkpoint of the sink, the record of events. The frequency of the faults (`Faults`) |
+| `source.rs` | `FakeSource`. Sends whole transactions in commit order, and when opened again sends from the beginning of the first transaction that ends after the confirmed position. Sends KeepAlive in idle stretches and at the end |
+| `sink.rs` | `MemorySink`. A transactional kind (everything lost on a failure before the commit, equal keys ignored, position stored) and an appending kind (on a failure an arbitrary leading part remains, no position stored) |
 | `connector.rs` | `FakeConnector` |
-| `check.rs` | 검사기. I1~I6과 진행 조건의 위반을 종류별로 돌려준다 |
-| `rng.rs` | SplitMix64. 외부 난수 크레이트를 쓰지 않는다 |
+| `check.rs` | The checker. Returns violations of I1 to I6 and of the progress condition by kind |
+| `rng.rs` | SplitMix64. No external random number crate is used |
 
-주입하는 고장: 소스 연결 끊김, 위치 보고의 지연과 소실, `write` 실패, `commit`이 저장 전에 실패, `commit`이 저장 후에 실패(확인만 소실), 접속 실패, 호출마다의 양보와 지연(가상 시간).
+Injected faults: the source connection breaks, position reports are delayed and lost, `write` fails, `commit` fails before storing, `commit` fails after storing (only the confirmation is lost), connecting fails, and yields and delays (virtual time) at each call.
 
-### 검증 결과
+### Results of the verification
 
-- 완료 조건 4. 올바른 실행 결과에 오류를 하나씩 넣었을 때 검사기가 그 종류를 정확히 돌려준다(단위 테스트 9개): 이벤트 누락, 내용이 다른 중복, 순서 바뀜, 없는 이벤트 추가와 내용 변경, 앞선 위치 보고, 무제한 버퍼, 서버에 전달되지 않은 위치. 내용이 같은 중복은 위반이 아니다.
-- 실제 엔진을 가짜 소스와 Sink에 연결한 시험(`tests/pipeline.rs`, 가상 시간):
-  - 고장 없이 `--once`와 같은 실행: 두 방식, 시드 10개씩. 위반 없음, 중복 없음.
-  - 고장을 넣은 실행: 두 방식, 시드 25개씩(50회). 위반 없음. 13초 걸린다(디버그 빌드).
-- 엔진에 일부러 오류를 넣은 확인: `SinkActor`가 저장 전에 위치를 알리도록 바꾸자 첫 시드에서 실행이 실패했다. 재시작할 때 엔진의 시작 검사가 "슬롯이 체크포인트보다 앞섬"으로 중단했다. 검사기의 I5 위반으로 잡힌 것은 아니다. 확인 뒤 되돌렸다.
-- `make check` 통과.
+- Completion condition 4. When one error at a time is put into the result of a correct run, the checker returns exactly that kind (9 unit tests): a missing event, a duplicate with different content, a changed order, an added event that does not exist and changed content, a position reported ahead, an unbounded buffer, a position not delivered to the server. A duplicate with the same content is not a violation.
+- Tests that connect the real engine to the fake source and sink (`tests/pipeline.rs`, virtual time):
+  - A run like `--once` without faults: both kinds, 10 seeds each. No violation, no duplicate.
+  - Runs with faults: both kinds, 25 seeds each (50 runs). No violation. They take 13 seconds (debug build).
+- A check with an error put into the engine on purpose: when `SinkActor` was changed to announce the position before storing, the run failed at the first seed. At the restart the engine's start check stopped with "the slot is ahead of the checkpoint". It was not caught as an I5 violation by the checker. It was undone after the check.
+- `make check` passed.
 
-### 확인된 사실
+### Facts found
 
-- **같은 시드의 두 실행이 다르다.** `tests/pipeline.rs`의 `a_seed_repeats_exactly`가 실패했다. 엔진의 `select!`가 준비된 분기 중 하나를 무작위로 고르기 때문으로 본다(Tokio 문서의 설명과 일치하나 원인을 따로 분리해 확인하지는 않았다). 이 시험은 Step 5에서 `biased`를 적용한 뒤 켜도록 `ignore`로 표시했다.
-- 호출당 고장 빈도가 높으면 큰 트랜잭션이 끝내 통과하지 못한다. 처음 값(소스 끊김 1/400)에서는 2,500행 트랜잭션이 가상 시간 1시간 안에 전달되지 않았다. 트랜잭션은 한 연결에서 통째로 와야 하기 때문이다. 빈도를 1/20,000으로 낮췄다. 엔진의 결함이 아니라 고장 모형의 설정 문제이지만, 실제 환경에서도 연결이 자주 끊기면 큰 트랜잭션이 진행하지 못한다는 뜻이다.
-- 가짜 소스가 호출마다 트랜잭션 전체를 복사해 50회 실행에 114초가 걸렸다. 복사를 없애 13초가 됐다.
+- **Two runs of the same seed differ.** `a_seed_repeats_exactly` in `tests/pipeline.rs` failed. We take the reason to be that the engine's `select!` picks one of the ready branches at random (this agrees with the Tokio documentation, but the cause was not isolated and verified). The test was marked `ignore`, to be turned on after `biased` is applied in Step 5.
+- When the fault frequency per call is high, a large transaction never gets through. With the first values (source breaks 1/400) a transaction of 2,500 rows was not delivered within 1 hour of virtual time, because a transaction has to come whole over one connection. The frequency was lowered to 1/20,000. This is a matter of the settings of the fault model and not a defect of the engine, but it means that in a real environment too a large transaction makes no progress when the connection breaks often.
+- The fake source copied the whole transaction at every call, so 50 runs took 114 seconds. Without the copying it is 13 seconds.
 
-### 스펙과 다르게 한 것
+### What was done differently from the spec
 
-- 대본에 테이블을 여러 개 넣었다. 스펙에는 없던 것으로, 엔진이 테이블에 의존하지 않는지 보기 위해 넣었다(2026-12-19 사용자 질문). 제품 코드(`PgSink`)는 여전히 `public.orders`만 받는다.
-- 치명 오류(슬롯 무효화)의 주입과 프로세스 중단, 임의 시점의 정지 요청은 넣지 않았다. Step 5의 실행기에서 다룬다.
+- Several tables were put into the script. This was not in the spec; it was added to see whether the engine is independent of the tables (the user's question, 2026-12-19). The product code (`PgSink`) still takes `public.orders` only.
+- The injection of a fatal error (slot invalidation), the abort of the process, and stop requests at arbitrary moments were not added. The runner of Step 5 deals with them.
 
-### 남은 것
+### What is left
 
-- 검사기의 I6 상한은 시험에서 1,026(메일박스 1,024와 각 Actor가 든 1건)으로 줬다.
-- 일반화의 순서를 정했다(2026-12-19): Phase 4에 부하 생성기와 Kafka 계약 실험을 넣고, 일반화를 Phase 5, Kafka Sink를 Phase 6으로 한다. 기준은 여러 곳이 의존하는 이벤트 모델을 먼저 확정하고 그 뒤로는 추가만 한다는 것이다. `pg-row-dev-plan-spec.md` 9장을 고쳤다.
+- The upper limit for I6 in the checker was given as 1,026 in the tests (1,024 of the mailbox and 1 held by each Actor).
+- The order of the generalisation was decided (2026-12-19): the load generator and the Kafka contract experiment go into Phase 4, the generalisation is Phase 5 and the Kafka sink Phase 6. The criterion is to settle first the event model, on which several places depend, and only to add to it afterwards. Chapter 9 of `pg-row-dev-plan-spec.md` was changed.
 
-## Step 5: 시뮬레이션 실행기 (2026-12-19)
+## Step 5: simulation runner (2026-12-19)
 
-### 구현 내용
+### What was implemented
 
-- **결정성 규칙을 엔진에 적용했다.** `cdc-engine`의 `select!` 6곳을 모두 `biased`로 하고 순서를 정지, 저장 위치, 입력으로 맞췄다. `crates/cdc-engine/clippy.toml`로 표준 라이브러리의 시계와 스레드(`Instant::now`, `SystemTime::now`, `thread::sleep`, `thread::spawn`)를 금지했다. 금지된 호출을 넣으면 `make check`가 실패하는 것을 확인했다.
-- **`cdc-testkit`에 프로세스 단위의 사건을 추가했다.** `Plan`(한 번의 실행에서 일어날 일)과 `World::arm`: 호출 횟수로 지정한 시점에 프로세스 중단, 정지 요청, 슬롯 무효화가 일어난다. 중단은 그 호출이 돌아오지 않는 것으로 표현하고, 실행기가 런타임을 버려 Actor를 그 자리에서 없앤다. `commit`은 저장과 응답 사이에도 중단될 수 있다.
-- **고장 두 가지를 더했다**(아래 "확인된 사실" 3 참조): 느린 Sink(`sink_stalls`), 트랜잭션 도중의 keepalive(`keepalive_in_transaction`).
-- **실행기 `crates/cdc-testkit/tests/simulation.rs`.** 시드 하나가 대본(트랜잭션 1~60개, 15개 중 하나는 1,500행), Sink 방식, 고장 빈도, 중단되는 실행 0~5회(중단 또는 정지 요청), 슬롯 무효화 여부(1/15)를 정한다. 마지막에 고장 없는 실행을 한 번 하고 검사기(I1~I6, 진행)를 적용한다. 슬롯이 무효화된 시드에서는 엔진이 실행을 거부하는지와 그때까지 저장한 것이 올바른지를 본다.
-- **실행 방법.** `make check`는 시드 200개를 돈다. `make sim SEEDS=5000 START=1`은 릴리스 빌드로 지정한 범위를 돈다. `SIM_SEED=<시드> cargo test -p cdc-testkit --test simulation seeds -- --nocapture`는 시드 하나를 돌리고 실패하면 사건 기록의 끝부분을 출력한다.
-- **CI.** `sim` 작업을 추가했다. 실행 번호에 따라 달라지는 20,000개 시드를 돈다. 실패하면 시드가 출력된다.
+- **The determinism rules were applied to the engine.** All 6 `select!` of `cdc-engine` were made `biased`, and their order was set to stop, durable position, input. `crates/cdc-engine/clippy.toml` forbids the clock and the threads of the standard library (`Instant::now`, `SystemTime::now`, `thread::sleep`, `thread::spawn`). It was verified that `make check` fails when a forbidden call is put in.
+- **Events at the level of the process were added to `cdc-testkit`.** `Plan` (what is to happen in one run) and `World::arm`: at a moment given as a number of calls, the process is aborted, a stop is requested, or the slot is invalidated. An abort is expressed as that call not returning; the runner drops the runtime and so removes the Actors where they are. `commit` can also be aborted between storing and answering.
+- **Two faults were added** (see 3 of "Facts found" below): a slow sink (`sink_stalls`) and a keepalive in the middle of a transaction (`keepalive_in_transaction`).
+- **The runner `crates/cdc-testkit/tests/simulation.rs`.** One seed decides the script (1 to 60 transactions, one in 15 has 1,500 rows), the kind of sink, the fault frequencies, 0 to 5 interrupted runs (abort or stop request), and whether the slot is invalidated (1/15). At the end there is one run without faults, and the checker (I1 to I6, progress) is applied. For seeds with an invalidated slot it is checked whether the engine refuses to run and whether what was stored until then is correct.
+- **How to run it.** `make check` runs 200 seeds. `make sim SEEDS=5000 START=1` runs the given range with a release build. `SIM_SEED=<seed> cargo test -p cdc-testkit --test simulation seeds -- --nocapture` runs one seed and prints the end of the record of events when it fails.
+- **CI.** The job `sim` was added. It runs 20,000 seeds that change with the run number. On a failure the seed is printed.
 
-### 시뮬레이션이 찾은 엔진의 결함 (2건, 수정함)
+### Defects of the engine the simulation found (2, fixed)
 
-1. **정지 요청 뒤의 재시작.** 정지 요청을 받아 종료하는 도중에 일시 오류(예: 마지막 저장의 실패)가 나면 Supervisor가 정지 요청을 잊고 재시작을 시도했다. 시험에서는 완료된 정지 신호를 다시 기다려 패닉이 났고, 실제 프로그램에서는 Ctrl+C 뒤에도 종료하지 않고 다시 연결했을 것이다. 정지 요청을 기억하는 `Stop`을 두고, 요청된 뒤의 일시 오류는 경고를 남기고 정상 종료하도록 했다. 저장하지 못한 것은 다음 시작에서 다시 받는다.
-2. **체크포인트가 슬롯보다 앞선 채 멈춤.** Sink에는 저장됐으나 그 위치가 서버에 전달되기 전에 중단되고, 그 뒤에 새 변경이 없으면 슬롯이 영영 전진하지 않았다(20,000개 시드 중 8개). 엔진은 `commit` 뒤에만 위치를 보고했는데, 재시작 후 새로 저장할 것이 없으면 `commit`도 없기 때문이다. v0.2에서는 복제 클라이언트가 시작 위치를 첫 상태 보고에 실어 보내는 동작에 기대고 있었다. `ReceiverActor`가 시작할 때 시작 위치를 명시적으로 보고하도록 했고, `Source::report`의 계약에 적었다.
+1. **A restart after a stop request.** When a transient error (for example a failure of the last store) occurred while shutting down after a stop request, the Supervisor forgot the stop request and tried to restart. In the test it waited again for a stop signal that had already completed and panicked; in the real program it would have connected again after Ctrl+C instead of ending. A `Stop` that remembers the request was introduced, and a transient error after the request now logs a warning and ends normally. What could not be stored is received again at the next start.
+2. **Stuck with the checkpoint ahead of the slot.** When the process was aborted after something was stored in the sink and before its position was delivered to the server, and there was no new change afterwards, the slot never advanced (8 of 20,000 seeds). The engine reported a position only after a `commit`, and when there is nothing new to store after a restart there is no `commit` either. v0.2 had relied on the replication client sending the start position with its first status report. `ReceiverActor` now reports the start position explicitly when it starts, and this was written into the contract of `Source::report`.
 
-### 검증 결과
+### Results of the verification
 
-- 완료 조건 5(결정성): 시드 30개를 두 번씩 실행해 사건 기록과 저장 결과가 같다(`a_seed_repeats_exactly`). 그중 10개 이상에 중단이나 연결 끊김이 있는지도 확인한다. Step 4에서 실패하던 시험이며, `biased` 적용 뒤 통과했다.
-- 완료 조건 6: `make sim SEEDS=100000`에서 위반 0건. 릴리스 빌드로 37초 걸린다.
-- 시나리오의 분포(`scenarios_cover_both_sinks_and_every_disruption`): 시드 200개에 두 Sink 방식, 중단 100회 이상, 정지 요청 50회 이상, 슬롯 무효화 4회 이상이 들어 있다. 우편함이 가득 차는 시드가 300개 중 5개 이상이다(`slow_sinks_fill_the_mailbox`).
-- 엔진에 일부러 넣은 오류 세 가지(시드 3,000개씩, 확인 뒤 되돌림):
+- Completion condition 5 (determinism): 30 seeds were run twice each, and the records of events and the stored results are equal (`a_seed_repeats_exactly`). It also checks that 10 or more of them contain an abort or a broken connection. This is the test that failed in Step 4; it passed after `biased` was applied.
+- Completion condition 6: 0 violations in `make sim SEEDS=100000`. It takes 37 seconds with a release build.
+- Distribution of the scenarios (`scenarios_cover_both_sinks_and_every_disruption`): 200 seeds contain both kinds of sink, 100 or more aborts, 50 or more stop requests, and 4 or more slot invalidations. The seeds in which the mailbox fills up are 5 or more in 300 (`slow_sinks_fill_the_mailbox`).
+- Three errors put into the engine on purpose (3,000 seeds each, undone after the check):
 
-| 넣은 오류 | 검출한 시드 | 검출한 것 |
+| Error put in | Seeds that detected it | What detected it |
 |---|---:|---|
-| `SinkActor`가 저장 전에 위치를 알림 | 2,984 | 검사기의 I5(앞선 위치 보고) |
-| 트랜잭션 도중에 유휴 표지를 만듦 | 1,061 | `SinkActor`의 자체 검사("idle marker inside a transaction") |
-| 우편함이 가득 차면 행을 버림 | 523 | 검사기의 I2(내용이 달라짐: 뒤의 행이 앞의 번호를 받음) |
+| `SinkActor` announces the position before storing | 2,984 | I5 of the checker (position reported ahead) |
+| An idle marker is made in the middle of a transaction | 1,061 | `SinkActor`'s own check ("idle marker inside a transaction") |
+| Rows are dropped when the mailbox is full | 523 | I2 of the checker (content changed: a later row gets the number of an earlier one) |
 
-- `make check` 통과. `make verify`(실제 PostgreSQL 17, 100만 행, 12회 강제 종료) 전 항목 통과: 4, 6(재시작 3회), 5, 정상 종료, 3(32,731건), 9(29초, 11 MB), 8, 7.
+- `make check` passed. `make verify` (real PostgreSQL 17, 1 million rows, 12 kills) passed in every item: 4, 6 (3 restarts), 5, orderly shutdown, 3 (32,731 events), 9 (29 seconds, 11 MB), 8, 7.
 
-### 확인된 사실
+### Facts found
 
-1. Step 4에서 추정한 비결정성의 원인이 맞았다. `biased`만 적용하고 다른 것은 바꾸지 않은 상태에서 결정성 시험이 통과했다.
-2. 시뮬레이션은 Step 4의 고장만으로는 찾지 못하던 결함을 프로세스 중단과 정지 요청을 넣자 바로 찾았다. 두 결함 모두 "두 사건 사이의 특정 시점"에서만 드러나며, 실제 시스템의 고장 주입(`verify.sh`의 12회 강제 종료)으로는 지금까지 나타나지 않았다.
-3. **가짜 환경이 실제보다 온순하면 통과가 의미를 잃는다.** 처음에는 오류 세 가지 중 둘(유휴 표지, 행 버림)이 검출되지 않았다. 가짜 소스가 트랜잭션 도중에 keepalive를 보내지 않았고, 메모리 Sink가 느려지지 않아 우편함이 가득 차지 않았기 때문이다. 고장 두 가지를 더한 뒤 검출됐다. 일부러 넣은 오류로 시뮬레이션 자체를 확인하는 절차가 필요하다.
-4. 실행기의 오류도 한 번 있었다. 슬롯이 모든 확인 뒤에 무효화된 시드 5개에서, 시험의 정지 조건이 엔진의 시작 검사보다 먼저 성립해 "무효화됐는데 계속 실행했다"로 잘못 판정했다. 그 실행에서는 정지 조건을 쓰지 않도록 고쳤다.
+1. The cause of the non-determinism assumed in Step 4 was right. With only `biased` applied and nothing else changed, the determinism test passed.
+2. As soon as process aborts and stop requests were added, the simulation found defects it had not found with the faults of Step 4 alone. Both defects appear only at a certain moment between two events, and the fault injection on the real system (the 12 kills of `verify.sh`) had not shown them so far.
+3. **When the fake environment is gentler than the real one, passing loses its meaning.** At first two of the three errors (idle marker, dropped rows) were not detected, because the fake source did not send keepalives in the middle of a transaction, and the in-memory sink did not become slow, so the mailbox did not fill up. They were detected after the two faults were added. A procedure that checks the simulation itself with errors put in on purpose is needed.
+4. There was also one error in the runner. In 5 seeds in which the slot was invalidated after every confirmation, the stop condition of the test held before the engine's start check, and it was wrongly judged as "went on running although invalidated". It was changed not to use the stop condition in that run.
 
-### 스펙과 다르게 한 것
+### What was done differently from the spec
 
-- 스펙 3.6은 실행기를 별도 프로그램으로 그렸으나 통합 시험(`tests/simulation.rs`)으로 만들었다. `cargo test`와 `make check`에 그대로 들어가고 엔진을 시험 전용 의존성으로만 쓰기 위해서다.
-- 엔진의 동작을 두 곳 바꿨다(위의 결함 수정). "Phase 3에서는 구조만 바꾼다"는 원칙의 예외다.
+- 3.6 of the spec drew the runner as a separate program, but it was made an integration test (`tests/simulation.rs`), so that it goes into `cargo test` and `make check` as it is and the engine is only a development dependency.
+- The behaviour of the engine was changed in two places (the fixes of the defects above). This is an exception to the principle "Phase 3 changes the structure only".
 
-### 남은 것
+### What is left
 
-- 일부러 넣는 오류는 세 가지뿐이고 손으로 넣었다. 자동화된 변이 시험은 없다.
-- 가짜 소스는 PostgreSQL의 동작 중 스펙 3.5에 적은 것만 흉내 낸다. 복제 클라이언트 내부(피드백 타이머)와 실제 드라이버는 시뮬레이션 밖이다(스펙 7장).
-- CI의 `sim` 작업이 GitHub에서 실제로 도는 것은 푸시 뒤에 확인해야 한다.
-- 우편함이 가득 차는 시드의 비율이 낮다(300개 중 5개 이상을 요구). 큰 트랜잭션과 느린 Sink가 겹쳐야 하기 때문이다.
+- There are only three errors put in on purpose, and they were put in by hand. There is no automated mutation testing.
+- The fake source imitates only those behaviours of PostgreSQL that are written in 3.5 of the spec. The inside of the replication client (the feedback timer) and the real drivers are outside the simulation (chapter 7 of the spec).
+- Whether the CI job `sim` really runs on GitHub has to be checked after the push.
+- The share of seeds in which the mailbox fills up is low (5 or more in 300 are required), because a large transaction and a slow sink have to coincide.
 
-## Step 6: 고장 지점의 인터페이스화와 로그 수준 (2026-12-19)
+## Step 6: crash points as an interface, and the log level (2026-12-19)
 
-### 구현 내용
+### What was implemented
 
-- **`cdc-core`에 `Point`와 `Probe`를 뒀다.** `CrashAt`을 `Point`로 이름을 바꿨다(지점의 이름이며, 중단은 그 지점에서 할 수 있는 일 중 하나다). `Probe`는 `reached(point)` 하나를 가진 트레이트이고, 기본 구현 `NoProbe`는 아무 일도 하지 않는다.
-- **종료 호출을 라이브러리에서 없앴다.** `PgSink`와 `PgSource`는 `Arc<dyn Probe>`를 받아 지점에 도달하면 알리기만 한다. 종료 코드 86으로 끝내는 `CrashProbe`는 `apps/cdc`에 있고 `--crash-at`이 있을 때만 넣는다. "이벤트가 있던 트랜잭션에서만 발동한다"는 조건은 호출하는 쪽에 그대로 있다.
-- `after-feedback` 지점은 복제 클라이언트의 피드백 관찰자에서 알린다. 이전에는 `--crash-at after-feedback`일 때만 관찰자를 달았으나 이제 항상 단다(상태 보고마다 원자 변수 하나를 읽는다).
-- **검사 추가.** `scripts/check-deps.sh`가 `crates/` 아래에 `process::exit`, `process::abort`가 있으면 실패한다.
-- **행별 `event` 줄을 `debug`로 내렸다**(`sink-postgres`, 폴링 모드). `stored` 줄(소스 트랜잭션당 하나)은 `info`에 둔다. `tap`의 `event` 줄은 그 명령의 출력이므로 `info`에 뒀다.
-- `live-test.sh`는 `RUST_LOG=info,sink_postgres=debug,cdc::polling=debug`로 Consumer를 실행한다. `verify.sh`의 조건 9에서 `RUST_LOG=warn`을 없앴다. 기본 수준에서 100만 행 트랜잭션의 로그가 한 줄이기 때문이다.
-- README의 로그 표와 예시, CLAUDE.md를 고쳤다.
+- **`Point` and `Probe` were put into `cdc-core`.** `CrashAt` was renamed to `Point` (it is the name of a point; aborting is one of the things that can be done there). `Probe` is a trait with the single method `reached(point)`, and the default implementation `NoProbe` does nothing.
+- **The exit calls were removed from the libraries.** `PgSink` and `PgSource` take an `Arc<dyn Probe>` and only tell it when they reach a point. `CrashProbe`, which ends the process with exit code 86, is in `apps/cdc` and is installed only with `--crash-at`. The condition "fires only for a transaction that had events" stays on the calling side as it was.
+- The point `after-feedback` is announced by the feedback observer of the replication client. Before, the observer was attached only with `--crash-at after-feedback`; now it is always attached (it reads one atomic variable at each status report).
+- **A check was added.** `scripts/check-deps.sh` fails when there is a `process::exit` or `process::abort` under `crates/`.
+- **The `event` line per row was lowered to `debug`** (`sink-postgres`, polling mode). The `stored` line (one per source transaction) stays at `info`. The `event` line of `tap` is the output of that command, so it was left at `info`.
+- `live-test.sh` runs the Consumer with `RUST_LOG=info,sink_postgres=debug,cdc::polling=debug`. `RUST_LOG=warn` was removed from condition 9 of `verify.sh`, because at the default level the log of a transaction of 1 million rows is one line.
+- The log table and the examples of the README, and CLAUDE.md, were changed.
 
-### 검증 결과
+### Results of the verification
 
-- 완료 조건 7: `cdc-engine`, `sink-postgres`, `source-postgres`에 프로세스 종료 호출이 없다(`check-deps.sh`). `make verify`의 조건 3(네 지점에서 강제 종료 12회, 32,762건, 상태 일치)이 통과했다.
-- `make check` 통과(시뮬레이션 시드 200개 포함).
-- `make verify` 전 항목 통과: 4, 6(재시작 3회), 5, 정상 종료, 3, 9(기본 로그 수준, 28초, 11 MB), 8, 7. 이 실행의 로그 전체에 `event` 줄은 0개다.
-- `live-test.sh`를 임시 컨테이너(포트 55435)에서 스트리밍과 폴링 두 모드로 실행해 통과했다. 스크립트의 `unset DATABASE_URL` 줄만 뺀 사본을 썼다. 실습 DB(55432)는 쓰지 않았다.
+- Completion condition 7: `cdc-engine`, `sink-postgres` and `source-postgres` have no call that ends the process (`check-deps.sh`). Condition 3 of `make verify` (12 kills at the four points, 32,762 events, equal state) passed.
+- `make check` passed (including 200 seeds of the simulation).
+- `make verify` passed in every item: 4, 6 (3 restarts), 5, orderly shutdown, 3, 9 (default log level, 28 seconds, 11 MB), 8, 7. The whole log of this run has 0 `event` lines.
+- `live-test.sh` was run in a throw-away container (port 55435) in both modes, streaming and polling, and passed. A copy of the script without only the line `unset DATABASE_URL` was used. The lab database (55432) was not used.
 
-### 스펙과 다르게 한 것
+### What was done differently from the spec
 
-- 스펙 3.2는 "시뮬레이션은 실행을 중단시키는 `Probe` 구현을 넣는다"고 했으나 넣지 않았다. Step 5에서 시뮬레이션의 중단을 호출 횟수로 지정하게 했고, 이 방식이 네 지점을 포함해 모든 호출 사이를 다루기 때문이다. `Probe`는 실제 시스템의 고장 주입에만 쓰인다.
+- 3.2 of the spec said "the simulation installs a `Probe` implementation that aborts the run", but this was not done. Step 5 made the aborts of the simulation be given as a number of calls, and this way covers the gaps between all calls, including the four points. `Probe` is used only for fault injection on the real system.
 
-### 남은 것
+### What is left
 
-- `smoke.sh`는 실습 DB(`docker compose exec`)에 묶여 있어 실행하지 않았다. 스크립트는 바뀌지 않았고, 그것이 쓰는 `--crash-at after-sink`와 종료 코드 86은 `verify`의 조건 3에서 확인됐다.
-- 로그 수준 변경이 처리량에 준 영향은 측정하지 않았다(`make bench`를 다시 돌리지 않았다). `measurement.md`의 값은 이 변경 이전의 것이다.
-- 폴링 모드의 종료 호출은 `apps/cdc`에 그대로 있다. Phase 4에서 폴링 모드와 함께 없어진다.
+- `smoke.sh` is tied to the lab database (`docker compose exec`) and was not run. The script did not change, and what it uses, `--crash-at after-sink` and exit code 86, was verified in condition 3 of `verify`.
+- The effect of the changed log level on the throughput was not measured (`make bench` was not run again). The values in `measurement.md` are from before this change.
+- The exit call of the polling mode is still in `apps/cdc`. It goes away in Phase 4 together with the polling mode.
 
-## Step 7: 디코더의 속성 테스트 (2026-12-19)
+## Step 7: property tests of the decoder (2026-12-19)
 
-### 라이브러리의 선정
+### Choice of the library
 
-`proptest` 1.x를 시험 전용 의존성으로 넣었다(기본 기능을 끄고 `std`만 켰다).
+`proptest` 1.x was added as a development dependency (default features off, only `std` on).
 
-| 후보 | 판단 |
+| Candidate | Judgement |
 |---|---|
-| `proptest` | 선택. 안정 툴체인에서 `cargo test`에 들어가 `make check`와 CI가 그대로 실행한다. 실패한 입력을 최소 사례로 줄이고, 그 사례를 파일로 남겨 다음 실행에서 먼저 다시 확인한다 |
-| `quickcheck` | 구조가 있는 입력(상태에 따라 뜻이 달라지는 메시지 열)의 조합과 축소가 약하다 |
-| `cargo-fuzz` (libFuzzer) | 실행 경로를 따라가며 입력을 찾으므로 깊은 결함에 강하다. nightly 툴체인과 별도 실행이 필요해 기본 검사에 넣을 수 없다. 이번에는 넣지 않았다 |
+| `proptest` | Chosen. It goes into `cargo test` on the stable toolchain, so `make check` and CI run it as they are. It shrinks a failing input to a minimal case, and keeps the case in a file to check it first at the next run |
+| `quickcheck` | Weak at combining and shrinking structured input (sequences of messages whose meaning depends on the state) |
+| `cargo-fuzz` (libFuzzer) | It looks for inputs by following the execution paths and so is strong at deep defects. It needs the nightly toolchain and a separate run, so it cannot go into the basic checks. Not added this time |
 
-### 구현 내용
+### What was implemented
 
-`crates/source-postgres/src/pgoutput_properties.rs`에 속성 네 개를 뒀다. 사례 수는 속성당 2,000개이고 `PROPTEST_CASES`로 바꾼다.
+Four properties were put into `crates/source-postgres/src/pgoutput_properties.rs`. The number of cases is 2,000 per property and is changed with `PROPTEST_CASES`.
 
-| 속성 | 내용 |
+| Property | Content |
 |---|---|
-| `random_bytes_never_panic` | 임의의 상태에 있는 디코더에 임의의 바이트열을 준다. 중단하지 않는다 |
-| `follows_the_protocol` | 올바른 형식의 메시지를 임의의 순서로 준다. 디코더의 응답이 프로토콜을 따로 적은 모형과 건마다 같다. 허용되지 않는 위치의 메시지(중첩된 BEGIN, 트랜잭션 밖의 행, 알려지지 않은 테이블, 열 수가 다른 튜플)는 오류여야 하고, 행은 그 테이블에 대해 마지막으로 알려진 정의를 실어야 한다 |
-| `wrong_length_is_an_error` | 메시지를 임의의 위치에서 자르거나 뒤에 바이트를 붙이면 거부한다 |
-| `a_refused_message_changes_nothing` | 메시지의 바이트 몇 개를 바꾼다. 중단하지 않고, 거부한 경우 디코더의 상태가 그대로다 |
+| `random_bytes_never_panic` | Gives a decoder in an arbitrary state arbitrary bytes. It does not abort |
+| `follows_the_protocol` | Gives well-formed messages in arbitrary order. The decoder's answer equals, message by message, that of a model in which the protocol is written down separately. Messages at a place that is not allowed (nested BEGIN, a row outside a transaction, an unknown table, a tuple with another number of columns) must be errors, and a row must carry the last known definition of its table |
+| `wrong_length_is_an_error` | A message cut at an arbitrary place, or with bytes appended, is refused |
+| `a_refused_message_changes_nothing` | Changes a few bytes of a message. The decoder does not abort, and when it refuses, its state is as it was |
 
-이를 위해 `Decoder`에 `Debug`, `Clone`, `PartialEq`를 붙였다.
+For this, `Debug`, `Clone` and `PartialEq` were added to `Decoder`.
 
-### 속성 테스트가 찾은 결함 (1건, 수정함)
+### Defect the property tests found (1, fixed)
 
-**거부한 메시지가 상태를 바꿨다.** 디코더는 메시지를 해석하면서 상태를 바꾸고, 남는 바이트가 있는지는 마지막에 검사했다. 그래서 뒤에 바이트가 붙은 `Begin`은 오류를 돌려주면서 디코더를 트랜잭션 안으로 넣었고, `Relation`은 캐시를 바꿨고, `Commit`은 트랜잭션을 닫았다. 최소 사례는 `Begin(0)` 뒤에 바이트 `0` 하나다. 메시지를 끝까지 읽고 검사한 뒤에 적용하도록 순서를 바꿨다(`Parsed`).
+**A refused message changed the state.** The decoder changed its state while parsing the message, and checked only at the end whether bytes were left. So a `Begin` with bytes appended returned an error and yet put the decoder inside a transaction, a `Relation` changed the cache, and a `Commit` closed the transaction. The minimal case is `Begin(0)` followed by one byte `0`. The order was changed so that a message is read to its end and checked before it is applied (`Parsed`).
 
-지금의 실행 경로에서는 디코더의 오류가 실행을 끝내므로 이 상태가 쓰이지 않는다. 드러난 피해는 없으나, 오류 뒤에 디코더를 계속 쓰는 경로가 생기면 잘못된 결과로 이어질 결함이었다. 실패 사례는 `crates/source-postgres/proptest-regressions/pgoutput_properties.txt`에 저장돼 있고 저장소에 넣는다.
+On the present execution path an error of the decoder ends the run, so this state is not used. No damage showed, but it was a defect that would have led to wrong results as soon as there were a path that goes on using the decoder after an error. The failing case is stored in `crates/source-postgres/proptest-regressions/pgoutput_properties.txt` and goes into the repository.
 
-### 검증 결과
+### Results of the verification
 
-- 완료 조건 8: 수정 후 속성당 20만 사례(`PROPTEST_CASES=200000`, 릴리스 빌드, 18초)에서 실패가 없다.
-- 디코더에 일부러 넣은 오류 일곱 가지(하나씩 넣고 되돌림). 모두 검출됐다.
+- Completion condition 8: after the fix there is no failure in 200,000 cases per property (`PROPTEST_CASES=200000`, release build, 18 seconds).
+- Seven errors put into the decoder on purpose (one at a time, then undone). All were detected.
 
-| 넣은 오류 | 검출한 속성 |
+| Error put in | Property that detected it |
 |---|---|
-| 튜플의 열 수를 검사하지 않음 | `wrong_length_is_an_error` |
-| 변경 없는 TOAST 값을 NULL로 읽음 | `follows_the_protocol` |
-| UPDATE의 이전 튜플을 버림 | `follows_the_protocol` |
-| 중첩된 BEGIN을 받아들임 | `follows_the_protocol` |
-| 텍스트 길이를 검사 없이 믿음(범위 밖 접근) | `wrong_length_is_an_error` |
-| Relation을 다시 받아도 정의를 바꾸지 않음 | `follows_the_protocol` |
-| 남는 바이트를 받아들임 | `wrong_length_is_an_error` |
+| The number of columns of a tuple is not checked | `wrong_length_is_an_error` |
+| An unchanged TOAST value is read as NULL | `follows_the_protocol` |
+| The old tuple of an UPDATE is dropped | `follows_the_protocol` |
+| A nested BEGIN is accepted | `follows_the_protocol` |
+| The length of a text is trusted without a check (access out of range) | `wrong_length_is_an_error` |
+| The definition is not changed when a Relation is received again | `follows_the_protocol` |
+| Left-over bytes are accepted | `wrong_length_is_an_error` |
 
-- `make check` 통과. `make verify` 전 항목 통과: 4, 6(재시작 3회), 5, 정상 종료, 3(32,766건), 9(28초, 11 MB), 8, 7.
-- `make bench`(릴리스, 1회): 스트리밍 지연 p50 5.3 ms, p95 7.8 ms. 단일 행 트랜잭션 2만 건 0.29초, 20만 행 트랜잭션 1.94초. `measurement.md`의 값(0.28초, 2.02초)과 같은 범위다. 한 번의 실행이므로 `measurement.md`는 고치지 않았다.
+- `make check` passed. `make verify` passed in every item: 4, 6 (3 restarts), 5, orderly shutdown, 3 (32,766 events), 9 (28 seconds, 11 MB), 8, 7.
+- `make bench` (release, once): streaming latency p50 5.3 ms, p95 7.8 ms. 20,000 single-row transactions 0.29 seconds, a transaction of 200,000 rows 1.94 seconds. This is the same range as the values in `measurement.md` (0.28 seconds, 2.02 seconds). As it is a single run, `measurement.md` was not changed.
 
-### 남은 것
+### What is left
 
-- 실행 경로를 따라가는 퍼징(`cargo-fuzz`)은 하지 않았다.
-- 모형은 pgoutput 프로토콜 1의 메시지 여섯 종류만 다룬다. Type, Truncate, Origin, 스트리밍 메시지는 디코더가 "지원하지 않는 태그"로 거부하며 Phase 5에서 다룬다. 모형도 그때 넓힌다.
-- 복제 클라이언트(`pgwire-replication`)가 미리 해석해 넘기는 Begin과 Commit, 그리고 그 크레이트의 해석 코드는 이 시험의 대상이 아니다.
+- Fuzzing that follows the execution paths (`cargo-fuzz`) was not done.
+- The model covers only the six kinds of messages of pgoutput protocol 1. Type, Truncate, Origin and the streaming messages are refused by the decoder as "unsupported tag" and are dealt with in Phase 5. The model is to be widened then too.
+- Begin and Commit, which the replication client (`pgwire-replication`) interprets before it hands them over, and the parsing code of that crate are not covered by these tests.
 
-## Phase 3 완료 조건의 점검 (2026-12-19)
+## Review of the completion conditions of Phase 3 (2026-12-19)
 
-| 번호 | 조건 | 결과 | 근거 |
+| No. | Condition | Result | Basis |
 |---:|---|---|---|
-| 1 | 동작이 v0.2와 같다 | 충족 | 매 Step 뒤 `make check`와 `make verify` 통과. 의도해서 바꾼 것은 Step 5의 결함 수정 2건, Step 6의 로그 수준, Step 7의 디코더 수정이다 |
-| 2 | 의존 방향 | 충족 | `scripts/check-deps.sh` |
-| 3 | 처리량이 줄지 않았다 | 충족 | Step 3과 Step 7의 `make bench`. Step 7은 1회 실행이다 |
-| 4 | 검사기가 오류를 검출한다 | 충족 | `cdc-testkit` 단위 테스트 9개 |
-| 5 | 실행이 결정적이다 | 충족 | `a_seed_repeats_exactly` |
-| 6 | 시뮬레이션에서 불변식 유지 | 충족 | 시드 100,000개에서 위반 0건. `make check` 200개, CI 20,000개 |
-| 7 | 고장 지점이 인터페이스로 | 충족 | `check-deps.sh`의 종료 호출 검사, `verify` 조건 3 |
-| 8 | 디코더가 잘못된 입력에서 멈추지 않는다 | 충족 | 속성 네 개, 20만 사례 |
+| 1 | The behaviour is the same as v0.2 | met | `make check` and `make verify` passed after every Step. What was changed on purpose: the 2 defect fixes of Step 5, the log level of Step 6, the decoder fix of Step 7 |
+| 2 | Direction of the dependencies | met | `scripts/check-deps.sh` |
+| 3 | The throughput did not fall | met | `make bench` of Step 3 and Step 7. Step 7 is a single run |
+| 4 | The checker detects errors | met | 9 unit tests of `cdc-testkit` |
+| 5 | The execution is deterministic | met | `a_seed_repeats_exactly` |
+| 6 | The invariants hold in the simulation | met | 0 violations in 100,000 seeds. `make check` 200, CI 20,000 |
+| 7 | Crash points as an interface | met | The check for exit calls in `check-deps.sh`, condition 3 of `verify` |
+| 8 | The decoder does not stop on malformed input | met | Four properties, 200,000 cases |
 
-확인되지 않은 것: CI의 `sim` 작업과 새 의존성(`proptest`)이 GitHub의 실행 환경에서 도는지는 푸시한 뒤에 확인된다. `smoke.sh`는 Phase 3 동안 실행하지 않았다(실습 DB에 묶여 있다).
-
+What is not verified: whether the CI job `sim` and the new dependency (`proptest`) run in GitHub's environment will be known after the push. `smoke.sh` was not run during Phase 3 (it is tied to the lab database).

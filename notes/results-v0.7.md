@@ -1,10 +1,12 @@
-# v0.7(Phase 7) 실행 결과
+# Results of the runs of v0.7 (Phase 7)
 
-각 Step의 dev-log 항목이 근거로 삼는 실행의 결과 줄(`PASS`, `FAIL`, `ALL PASS`, `RESULT`)을 명령과 함께 그대로 둔다. 실패한 실행도 둔다. 커밋별 CI 실행은 끝에 있다.
+English | [한국어](results-v0.7-kr.md)
 
-## Step 1: 선행 확인 (2026-12-21)
+The result lines (`PASS`, `FAIL`, `ALL PASS`, `RESULT`) of the runs that the development log's entry of each step relies on, verbatim, with the command. Runs that failed are kept too. The CI runs of each commit are at the end.
 
-**`make snapshot-precheck`** (PostgreSQL 15–19. `FAIL types`는 세션 설정을 일부러 다르게 준 실행이며 실패해야 한다)
+## Step 1: prechecks (2026-12-21)
+
+**`make snapshot-precheck`** (PostgreSQL 15–19. `FAIL types` is a run with session settings made different on purpose, and has to fail)
 
 ```text
 server: 15.20
@@ -179,7 +181,7 @@ RESULT wal slot creation on an idle server wrote 56 bytes of WAL and took 100 ms
 ALL PASS: PostgreSQL 19: basic boundary relation ddl types chunks wal
 ```
 
-**`SNAPSHOTS=30 LOAD_SECS=75 sh experiments/snapshot-precheck/run.sh boundary`** (PostgreSQL 17. 커밋 위치가 `S`와 같은 경우를 더 보려고 스냅샷을 30번 만들었다)
+**`SNAPSHOTS=30 LOAD_SECS=75 sh experiments/snapshot-precheck/run.sh boundary`** (PostgreSQL 17. 30 snapshots were made to see more cases in which a commit's position equals `S`)
 
 ```text
 server: 17.12
@@ -218,40 +220,40 @@ PASS boundary: 408433 transactions with changes, 30 snapshots; 'at or after S' w
 ALL PASS: PostgreSQL 17: boundary
 ```
 
-**실패한 실행** (스크립트의 잘못. `dev-log-v0.7.md` Step 1의 "실수")
+**Runs that failed** (mistakes of the script; "Mistakes" of Step 1 in `dev-log-v0.7.md`)
 
-- 첫 실행: `psql -c`에 여러 문장을 주어 한 트랜잭션이 되었고 슬롯 생성과 VACUUM이 거부됐다. 경계와 Relation 검사가 0건으로 `PASS`를 냈다.
-- 두 번째 실행: 경계 검사가 변경 하나를 빼거나 더해도 `match=True`였다(판정이 무디었다). 타입 검사는 다른 부분이 넣은 행 때문에 `5 rows by pgoutput, 6 by COPY`로 실패했다.
-- PostgreSQL 15의 첫 실행: `FAIL  the snapshot cannot be imported after the connection that made it ended: got '0', expected '1'`. 15와 16은 오류 문구가 달랐다.
+- First run: several statements given to one `psql -c` became one transaction, and the creation of the slot and the VACUUM were refused. The checks of the boundary and of the Relation gave `PASS` with 0 cases.
+- Second run: the check of the boundary said `match=True` even with one change removed or added (it was not sensitive enough). The check of the types failed with `5 rows by pgoutput, 6 by COPY` because of a row inserted by another part.
+- First run on PostgreSQL 15: `FAIL  the snapshot cannot be imported after the connection that made it ended: got '0', expected '1'`. The error text is different on 15 and 16.
 
-## Step 2: 모델, 엔진의 스냅샷 단계, 시뮬레이션 (2026-12-21)
+## Step 2: the model, the snapshot phase of the engine, the simulation (2026-12-21)
 
-**`make check`** (형식, clippy, 단위 시험, 의존 규칙. 시뮬레이션 200개 시드 포함): 통과. 시험 수: `cdc-core` 14, `cdc-engine` 9, `cdc-json` 13, `cdc-testkit` 19(lib)·9(`pipeline`)·6(`simulation`).
+**`make check`** (format, clippy, unit tests, dependency rules; includes 200 seeds of the simulation): passed. Number of tests: `cdc-core` 14, `cdc-engine` 9, `cdc-json` 13, `cdc-testkit` 19 (lib), 9 (`pipeline`), 6 (`simulation`).
 
-**`make sim`** (릴리스 빌드, 시드 1–5,000)
+**`make sim`** (release build, seeds 1–5,000)
 
 ```text
 simulation: seeds 1..5001 run, 0 failed
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 3.70s
 ```
 
-**`cargo test -p cdc-testkit --test simulation -- --nocapture`** (시뮬레이션이 지나는 경우의 수)
+**`cargo test -p cdc-testkit --test simulation -- --nocapture`** (how often the simulation passes through each case)
 
 ```text
 simulation: seeds 1..201 run, 0 failed
 snapshots: 99 of 400 seeds; taken again in 74, read on in 62, lost in 30, process died in 67; a commit at the snapshot's position in 14, changes left out in 84, a table without a snapshot in 22; slot created in 184, without the answer in 22
 ```
 
-**변이** (`SIM_SEEDS=1500 cargo test --release -p cdc-testkit --test simulation seeds`, 네 번째는 `SIM_SEEDS=3000`. 모두 실패해야 하며 실패했다. `Opened`로 바꾸기 전의 코드에서 실행했다)
+**Mutations** (`SIM_SEEDS=1500 cargo test --release -p cdc-testkit --test simulation seeds`, the fourth with `SIM_SEEDS=3000`. All have to fail, and did. Run on the code of before the change to `Opened`)
 
-| 변이 | 실패한 시드 | 위반 |
+| Mutation | Seeds that failed | Violation |
 |---|---:|---|
-| Sink Actor가 거르지 않는다 | 337 / 1,500 | `Unknown` |
-| `<` 대신 `<=`로 거른다 | 64 / 1,500 | `Missing` |
-| 일련번호를 실행마다 2³²부터 매긴다 | 298 / 1,500 | `Conflict`, `Snapshot` |
-| Sink를 열기 전에 읽은 진행 상태로 일한다 | 60 / 3,000 | `Conflict`, `Snapshot` |
+| The Sink Actor does not leave anything out | 337 / 1,500 | `Unknown` |
+| Leaves out with `<=` instead of `<` | 64 / 1,500 | `Missing` |
+| Numbers from 2³² again in every run | 298 / 1,500 | `Conflict`, `Snapshot` |
+| Works with the progress read before the sink was opened | 60 / 3,000 | `Conflict`, `Snapshot` |
 
-**`make verifier-check`**: `PASS` 43줄, 끝줄 `ALL PASS`.
+**`make verifier-check`**: 43 lines `PASS`, last line `ALL PASS`.
 
 **`make kafka-sink`**
 
@@ -309,7 +311,7 @@ PASS  schemas tables=188 versions=642 events=94090 repeated=0 gaps=0 unrecorded=
 ALL PASS: crash servers down net
 ```
 
-**실패한 실행: `a87cf54`의 CI, `kafka-faults` 작업** (실행 50757684259. `make kafka-faults BIG_ROWS=100000`. 원인은 모른다. `dev-log-v0.7.md` Step 2)
+**A run that failed: CI of `a87cf54`, job `kafka-faults`** (run 50757684259; `make kafka-faults BIG_ROWS=100000`; the cause is not known; Step 2 in `dev-log-v0.7.md`)
 
 ```text
 PASS  crash: the pipeline died at four points and by a signal, and went on each time
@@ -327,9 +329,9 @@ different xid=7827 seq=5 reference=public.accounts INSERT key={"code": "r7s1k4"}
 missing xid=7827 seq=6 reference=public.accounts UPDATE key={"code": "r7s1k2"} after={"code": "r7s1k5", "origin": "r7.s1.t7.n6", "balance": 953695} sink=-
 ```
 
-## Step 2 뒤: `sim` 실패와 재현 (2026-12-22)
+## After Step 2: the failure of `sim` and its reproduction (2026-12-22)
 
-**실패한 실행: `b404170`의 CI, `sim` 작업** (실행 50771112619. `make sim SEEDS=20000 START=1040000`. 시드의 줄은 앞부분만 둔다)
+**A run that failed: CI of `b404170`, job `sim`** (run 50771112619; `make sim SEEDS=20000 START=1040000`; only the beginning of each seed's line is kept)
 
 ```text
 simulation: seeds 1040000..1060000 run, 8 failed
@@ -344,20 +346,20 @@ simulation: seeds 1040000..1060000 run, 8 failed
 test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 5 filtered out; finished in 106.82s
 ```
 
-**같은 8개 시드, 제한 시간별** (`SIM_PATIENCE_HOURS=<h> SIM_SEED=<seed> cargo test --release -p cdc-testkit --test simulation seeds -- --nocapture`)
+**The same 8 seeds with different time limits** (`SIM_PATIENCE_HOURS=<h> SIM_SEED=<seed> cargo test --release -p cdc-testkit --test simulation seeds -- --nocapture`)
 
-| 시드 | 4시간 | 40시간 | 400시간 | 40·400시간의 기록 |
+| Seed | 4 hours | 40 hours | 400 hours | Record at 40 and 400 hours |
 |---|---|---|---|---|
-| 1043589 | 실패 | 통과 | 통과 | 실패한 커밋 11, 스냅샷 20 |
-| 1050106 | 실패 | 통과 | 통과 | 27, 43 |
-| 1053119 | 실패 | 통과 | 통과 | 29, 52 |
-| 1053439 | 실패 | 통과 | 통과 | 29, 59 |
-| 1056382 | 실패 | 통과 | 통과 | 17, 31 |
-| 1058353 | 실패 | 통과 | 통과 | 32, 40 |
-| 1058632 | 실패 | 통과 | 통과 | 16, 42 |
-| 1059191 | 실패 | 통과 | 통과 | 21, 30 |
+| 1043589 | failed | passed | passed | failed commits 11, snapshots 20 |
+| 1050106 | failed | passed | passed | 27, 43 |
+| 1053119 | failed | passed | passed | 29, 52 |
+| 1053439 | failed | passed | passed | 29, 59 |
+| 1056382 | failed | passed | passed | 17, 31 |
+| 1058353 | failed | passed | passed | 32, 40 |
+| 1058632 | failed | passed | passed | 16, 42 |
+| 1059191 | failed | passed | passed | 21, 30 |
 
-**제한을 96시간으로 한 뒤**
+**After the limit was set to 96 hours**
 
 ```text
 make sim SEEDS=20000 START=1040000
@@ -368,15 +370,15 @@ simulation: seeds 2000000..2100000 run, 0 failed
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 66.40s
 ```
 
-`make check`: 통과.
+`make check`: passed.
 
-**`make kafka-faults ONLY=down`을 7번** (이벤트 누락의 재현 시도. 7번 모두 `PASS` 7줄과 `ALL PASS: down`, 누락 없음)
+**`make kafka-faults ONLY=down`, 7 times** (an attempt to reproduce the missing event; all 7 times 7 lines `PASS` and `ALL PASS: down`, nothing missing)
 
-## Step 3: PostgreSQL에서의 처음 시작 (2026-12-22)
+## Step 3: the first start on PostgreSQL (2026-12-22)
 
-**`make check`**: 통과. 시험 수: `cdc-core` 14, `cdc-engine` 9, `cdc-json` 13, `cdc-testkit` 19(lib)·10(`pipeline`)·6(`simulation`), `source-postgres` 30, `verifier` 29.
+**`make check`**: passed. Number of tests: `cdc-core` 14, `cdc-engine` 9, `cdc-json` 13, `cdc-testkit` 19 (lib), 10 (`pipeline`), 6 (`simulation`), `source-postgres` 30, `verifier` 29.
 
-**`make sim`** (릴리스 빌드, 시드 1–5,000. 엔진이 목록을 다시 읽게 한 뒤)
+**`make sim`** (release build, seeds 1–5,000; after the engine was changed to read the list again)
 
 ```text
 make sim
@@ -384,7 +386,7 @@ simulation: seeds 1..5001 run, 0 failed
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 3.68s
 ```
 
-**`make snapshot`** (PostgreSQL 17, 다섯 부분)
+**`make snapshot`** (PostgreSQL 17, five parts)
 
 ```text
 make snapshot
@@ -406,7 +408,7 @@ PASS  load: schemas tables=28 versions=68 events=68279 repeated=0 gaps=0 unrecor
 ALL PASS: rows never ddl load i7
 ```
 
-**`make snapshot ONLY=load`을 8번, `snapshot.sh`를 마지막으로 고친 뒤 1번** (9번 모두 `ALL PASS: load`, `NOTE` 줄 없음. 첫 번째와 마지막의 결과 줄)
+**`make snapshot ONLY=load`, 8 times, and once after the last change of `snapshot.sh`** (`ALL PASS: load` all 9 times, no `NOTE` line; the result lines of the first and of the last)
 
 ```text
 make snapshot ONLY=load
@@ -432,7 +434,7 @@ PASS  load: schemas tables=28 versions=68 events=68261 repeated=0 gaps=0 unrecor
 ALL PASS: load
 ```
 
-**PostgreSQL 18과 15**
+**PostgreSQL 18 and 15**
 
 ```text
 PG_VERSION=18 make snapshot ONLY="rows never ddl i7"
@@ -460,23 +462,23 @@ PASS  i7: tables and catalog of the source are the same before and after the fir
 ALL PASS: rows never ddl i7
 ```
 
-**실패한 실행**
+**Runs that failed**
 
-잠금을 스냅샷보다 먼저 잡던 코드(교착. 파이프라인의 로그: `starting the snapshot took longer than 300 s`):
+The code that took the locks before the snapshot (a deadlock; the pipeline's log: `starting the snapshot took longer than 300 s`):
 
 ```text
 make snapshot ONLY="load i7"
 FAIL  load: the snapshot was not finished
 ```
 
-`verifier snapshot`의 `repeated`와 `snapshot.sh`의 `check`를 고치기 전(검사의 결함):
+Before `repeated` of `verifier snapshot` and `check` of `snapshot.sh` were fixed (defects of the check):
 
 ```text
 make snapshot ONLY="load i7"
 FAIL  load: run 3 committed 0 transactions, the stream has 643
 ```
 
-원본 서버가 슬롯의 WAL을 디코딩하다 끝난 실행(`terminated by signal 7: Bus error`, 두 번):
+Runs in which the source server ended while decoding the WAL of the slot (`terminated by signal 7: Bus error`, twice):
 
 ```text
 make snapshot ONLY="load i7"
@@ -495,25 +497,25 @@ PASS  ddl: a table rewritten after the snapshot was made and before it was read:
 FAIL  load: the pipeline did not catch up after run 2
 ```
 
-**변이** (`PgSnapshot`이 정의를 비교하지 않게 한 코드. 실패해야 하며 실패했다)
+**Mutation** (code in which `PgSnapshot` does not compare the definitions; it has to fail, and did)
 
 ```text
 make snapshot ONLY=ddl
 FAIL  ddl: the snapshot was taken again 0 times, expected once
 ```
 
-**원본 서버의 디코딩 실패: 실험** (스크립트는 저장소에 없다. 부하 `producer load --seed 1 --sessions 4 --transactions 200 --big-rows 5000 --two-phase`의 실행 1 뒤, 실행 2(`--pause-ms 20`)가 도는 동안 슬롯 없이 `CDC_SNAPSHOT=never`로 `cdc`를 시작한다. 서버 설정 `logical_decoding_work_mem=64kB`, `max_prepared_transactions=20`, `deadlock_timeout=100ms`. 한 줄이 실행 하나다)
+**The source server failing to decode: an experiment** (the script is not in the repository. After run 1 of the load `producer load --seed 1 --sessions 4 --transactions 200 --big-rows 5000 --two-phase`, while run 2 (`--pause-ms 20`) is going on, `cdc` is started without a slot and with `CDC_SNAPSHOT=never`. Server settings `logical_decoding_work_mem=64kB`, `max_prepared_transactions=20`, `deadlock_timeout=100ms`. One line is one run)
 
-| 이미지 | 방식 | 실행 | 따라잡음 | 서버가 디코딩 실패 |
+| Image | How | Runs | Caught up | Server failed to decode |
 |---|---|---:|---:|---:|
-| `postgres:17-alpine` (17.12, musl) | 차례로 | 53 | 51 | 2 (`Bus error`) |
-| `postgres:17-alpine` | 네 묶음 동시에(부하의 인자 세 가지) | 30 | 30 | 0 |
-| `postgres:17` (17.12, Debian) | 차례로 | 16 | 16 | 0 |
-| `postgres:17` | 네 묶음 동시에 | 10 | 9 | 1 (`could not map filenumber`) |
-| `postgres:16-alpine` | 차례로 | 4 | 4 | 0 |
-| `postgres:18-alpine` | 차례로 | 4 | 4 | 0 |
+| `postgres:17-alpine` (17.12, musl) | one after the other | 53 | 51 | 2 (`Bus error`) |
+| `postgres:17-alpine` | four sets at the same time (three variants of the load's arguments) | 30 | 30 | 0 |
+| `postgres:17` (17.12, Debian) | one after the other | 16 | 16 | 0 |
+| `postgres:17` | four sets at the same time | 10 | 9 | 1 (`could not map filenumber`) |
+| `postgres:16-alpine` | one after the other | 4 | 4 | 0 |
+| `postgres:18-alpine` | one after the other | 4 | 4 | 0 |
 
-실패한 실행의 줄과 서버의 로그:
+The lines of the runs that failed, and the server's log:
 
 ```text
 17-alpine never [--two-phase]: restarting; server processes ended by a signal: 4; terminated by signal 7: Bus error
@@ -525,7 +527,7 @@ ERROR:  could not map filenumber "base/16384/16943" to relation OID
 STATEMENT:  START_REPLICATION SLOT row_lab_slot LOGICAL 0/22EB8B8 (proto_version '1', publication_names 'row_lab_pub', messages 'true')
 ```
 
-**회귀**
+**Regression**
 
 ```text
 make verifier-check
@@ -659,7 +661,7 @@ PASS  a position that moved back is reported: position_back=1
 ALL PASS: contract setup events crash batch one multi load damage
 ```
 
-**`554a53f`의 CI에서 실패한 `kafka-sink`** (실행 50936436462. 실패한 줄과 `verifier`의 줄)
+**`kafka-sink`, which failed in CI of `554a53f`** (run 50936436462; the lines that failed and the lines of `verifier`)
 
 ```text
 FAIL  load (3): the events differ from the reference
@@ -667,7 +669,7 @@ events from=0/1999588 upto=0/45976C8 reference_transactions=1430 reference_event
 kafka topics=18 partitions=50 records=186953 events=186859 schemas=71 position=0/45976C8 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 malformed=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
 ```
 
-파이프라인의 로그(토픽을 만든 시각과 그 트랜잭션):
+The pipeline's log (the time at which the topic was created, and its transaction):
 
 ```text
 2026-12-22 00:44:56.229  INFO stream{run=1}: sink_kafka::sink: schema version table=public.load_r1_s1 relation=16450 version=1 first=0/1DC5D10
@@ -675,9 +677,9 @@ kafka topics=18 partitions=50 records=186953 events=186859 schemas=71 position=0
 2026-12-22 00:44:56.269  INFO stream{run=1}: sink_kafka::sink: stored commit=0/1DC5D10 xid=928 events=19 written=19
 ```
 
-## Step 3 뒤: Kafka의 이벤트 누락, 원인과 고침 (2026-12-22)
+## After Step 3: events missing in Kafka, the cause and the fix (2026-12-22)
 
-**`4ce99b6`의 CI에서 실패한 `kafka-faults`** (실행 50974722487. `verifier`의 줄, 그리고 남은 브로커 덤프에서 그 토픽의 파티션마다 첫 묶음. 덤프의 줄은 앞에 파티션을 붙이고 `producerEpoch` 뒤를 잘랐다)
+**`kafka-faults`, which failed in CI of `4ce99b6`** (run 50974722487; the lines of `verifier`, and from the broker dump that was kept the first batch of each partition of that topic. The lines of the dump have the partition put in front and are cut after `producerEpoch`)
 
 ```text
 FAIL  the events differ from the reference
@@ -691,51 +693,51 @@ faults.public.load_r24_s0_log-1: baseOffset: 0 lastOffset: 1 count: 2 baseSequen
 faults.public.load_r24_s0_log-2: baseOffset: 0 lastOffset: 0 count: 1 baseSequence: 0 lastSequence: 0 producerId: 0 producerEpoch: 21
 ```
 
-**재현** (`cargo test -p sink-kafka --test new_topics -- --nocapture`, 따로 적지 않으면 `KAFKA_REPRO_PARTITIONS=64 KAFKA_REPRO_NEW=256`. 로컬의 임시 브로커, 실행한 순서대로. "제한"은 `docker update --cpus 0.25`. `#` 줄은 설명이고 그 아래가 출력이다. 앞쪽 실행의 줄에 `refused`가 없는 것은 그 항목을 넣기 전이어서다)
+**Reproduction** (`cargo test -p sink-kafka --test new_topics -- --nocapture`, with `KAFKA_REPRO_PARTITIONS=64 KAFKA_REPRO_NEW=256` unless noted. A local throw-away broker, in the order in which they were run. "Limited" is `docker update --cpus 0.25`. Lines with `#` are explanations, with the output below them. The lines of the earlier runs have no `refused` because that item had not been added yet)
 
 ```text
-# 제한 없음. 파티션 3, 새 테이블의 이벤트 8건, 동시 요청 5(기본값)
+# Not limited. 3 partitions, 8 events of a new table, 5 requests at a time (the default)
 RESULT prefix=n66928 rounds=300 written=3900 read=3900 missing=0 missing_first_of_topic=0
-# 제한 없음, 동시 요청 5
+# Not limited, 5 requests at a time
 RESULT prefix=n69757 rounds=20 written=5220 read=5220 missing=0 missing_first_of_topic=0
-# 여기부터 제한. 동시 요청 5
+# Limited from here on. 5 requests at a time
 RESULT prefix=n70169 rounds=30 written=7830 read=7822 missing=8 missing_first_of_topic=0
-# 동시 요청 5, debug=eos,msg,protocol: IMPLICITACK 8줄(그 합 10건)
+# 5 requests at a time, debug=eos,msg,protocol: 8 IMPLICITACK lines (10 messages in total)
 RESULT prefix=n74025 rounds=30 written=7830 read=7820 missing=10 missing_first_of_topic=1
-# 동시 요청 1(클라이언트 설정으로), debug=eos,msg: IMPLICITACK 0줄, "Not leader for partition" 9912줄
+# 1 request at a time (through a client setting), debug=eos,msg: 0 IMPLICITACK lines, 9912 lines "Not leader for partition"
 RESULT prefix=n75900 rounds=60 written=15660 read=15660 missing=0 missing_first_of_topic=0
-# 고친 Sink(동시 요청 1), debug=msg: "Not leader for partition" 8260줄
+# The fixed sink (1 request at a time), debug=msg: 8260 lines "Not leader for partition"
 RESULT prefix=n77405 rounds=40 written=10440 read=10440 missing=0 missing_first_of_topic=0
-# 고친 Sink에 설정으로 동시 요청 5, debug=msg (이 로그 수준에서는 IMPLICITACK 줄이 나오지 않는다)
+# The fixed sink with 5 requests at a time by a setting, debug=msg (no IMPLICITACK lines appear at this log level)
 RESULT prefix=n78204 rounds=30 written=7830 read=7830 missing=0 missing_first_of_topic=0
-# 새로 띄운 브로커를 곧바로 제한. 동시 요청 5: 토픽을 만드는 데서 멈춤
+# A newly started broker, limited at once. 5 requests at a time: stuck creating the topics
 called `Result::unwrap()` on an `Err` value: Error { transient: true, cause: "the topic n78903.public.t0 is not known to the broker yet" }
-# 같은 브로커, 동시 요청 5: 같음
+# The same broker, 5 requests at a time: the same
 called `Result::unwrap()` on an `Err` value: Error { transient: true, cause: "the topic n79009.public.t0 is not known to the broker yet" }
-# 같은 브로커, 동시 요청 1: 같음
+# The same broker, 1 request at a time: the same
 called `Result::unwrap()` on an `Err` value: Error { transient: true, cause: "the topic n79063.public.t0 is not known to the broker yet" }
-# 제한을 풀고 20회 실행한 뒤 다시 제한. 그 20회
+# Limit removed, run 20 times, then limited again. Those 20 runs
 RESULT prefix=n79490 rounds=20 written=5220 read=5220 missing=0 missing_first_of_topic=0
-# 동시 요청 5, debug=eos,msg: IMPLICITACK 1줄
+# 5 requests at a time, debug=eos,msg: 1 IMPLICITACK line
 RESULT prefix=n79601 rounds=30 written=7830 read=7829 missing=1 missing_first_of_topic=0
-# 동시 요청 1: IMPLICITACK 0줄
+# 1 request at a time: 0 IMPLICITACK lines
 RESULT prefix=n80480 rounds=30 written=7830 read=7830 missing=0 missing_first_of_topic=0
-# 동시 요청 5: 토픽을 만드는 데서 멈춤 (시험이 일시 오류 뒤에 다시 하도록 고치기 전)
+# 5 requests at a time: stuck creating the topics (before the test was changed to try again after a transient error)
 called `Result::unwrap()` on an `Err` value: Error { transient: true, cause: "the topic n80948.public.t0 is not known to the broker yet" }
-# 동시 요청 1: IMPLICITACK 0줄
+# 1 request at a time: 0 IMPLICITACK lines
 RESULT prefix=n80988 rounds=30 written=7830 read=7830 missing=0 missing_first_of_topic=0
-# 오프셋 검사를 넣은 뒤. 제한 없이 20회 실행한 뒤 제한. 그 20회
+# After the check of the offsets was added. Limited after 20 runs without a limit. Those 20 runs
 RESULT prefix=n82254 rounds=20 refused=0 written=5220 read=5220 missing=0 missing_first_of_topic=0
-# 동시 요청 5: IMPLICITACK 1줄
+# 5 requests at a time: 1 IMPLICITACK line
 RESULT prefix=n82368 rounds=30 refused=1 written=7830 read=7830 missing=0 missing_first_of_topic=0
 REFUSED round 10: 1 record(s) were reported as delivered without an offset from the broker; the transaction is not committed
-# 동시 요청 1: IMPLICITACK 0줄
+# 1 request at a time: 0 IMPLICITACK lines
 RESULT prefix=n82638 rounds=30 refused=0 written=7830 read=7830 missing=0 missing_first_of_topic=0
-# 동시 요청 5: IMPLICITACK 0줄
+# 5 requests at a time: 0 IMPLICITACK lines
 RESULT prefix=n82809 rounds=30 refused=0 written=7830 read=7830 missing=0 missing_first_of_topic=0
 ```
 
-잃은 파티션 하나의 클라이언트 로그(`debug=eos,msg,protocol`, 동시 요청 5):
+The client's log of one partition that lost its records (`debug=eos,msg,protocol`, 5 requests at a time):
 
 ```text
 2026-12-22 17:02:57.786 PRODUCE [thrd:127.0.0.1:55464/1]: 127.0.0.1:55464/1: n74025.public.t26 [42]: Produce MessageSet with 1 message(s) (333 bytes, ApiVersion 10, MsgVersion 2, MsgId 1, BaseSeq 0, PID{Id:3,Epoch:1}, uncompressed)
@@ -748,7 +750,7 @@ RESULT prefix=n82809 rounds=30 refused=0 written=7830 read=7830 missing=0 missin
 2026-12-22 17:02:57.875 IMPLICITACK [thrd:127.0.0.1:55464/1]: 127.0.0.1:55464/1: n74025.public.t26 [42] 1 message(s) implicitly acked by subsequent batch success (msgids 1..1, last acked 6)
 ```
 
-**`make kafka-sink ONLY="contract new"`** (고친 Sink)
+**`make kafka-sink ONLY="contract new"`** (the fixed sink)
 
 ```text
 PASS  contract: 10 scenarios on the broker: commit, what is not committed, a position that moved, one writer, a transaction open for too long, schema versions, partitions and TRUNCATE, a sink that was not set up, a record that is too large, two tables for one topic
@@ -756,7 +758,7 @@ PASS  new: rounds=20 refused=0 written=5220 read=5220 missing=0 missing_first_of
 ALL PASS: contract new
 ```
 
-**변이: 동시 요청을 5로 되돌리고 `make kafka-sink ONLY="new"` 세 번** (오프셋 검사는 그대로)
+**Mutation: back to 5 requests at a time, and `make kafka-sink ONLY="new"` three times** (the check of the offsets stays)
 
 ```text
 FAIL  new: the client took records for stored without an answer to them, 4 time(s)
@@ -765,10 +767,10 @@ ALL PASS: new
 FAIL  new: the client took records for stored without an answer to them, 2 time(s)
 ```
 
-**처리량: `make kafka-bench ONLY_BACKLOGS=1`** (동시 요청 1은 고친 Sink 그대로, 5는 `CDC_KAFKA_CLIENT=max.in.flight.requests.per.connection=5`. 차례로 1, 5, 1, 5)
+**Throughput: `make kafka-bench ONLY_BACKLOGS=1`** (1 request at a time is the fixed sink as it is, 5 is `CDC_KAFKA_CLIENT=max.in.flight.requests.per.connection=5`; in the order 1, 5, 1, 5)
 
 ```text
-# 동시 요청 1
+# 1 request at a time
 RESULT  start and one row: seconds  1.65
 RESULT  100000 single-row transactions: seconds  2.68
 RESULT  100000 single-row transactions: rows/s  37313
@@ -776,7 +778,7 @@ RESULT  100000 single-row transactions: rows/s after the start  97087
 RESULT  one transaction of 1000000 rows: seconds  5.69
 RESULT  one transaction of 1000000 rows: rows/s  175746
 RESULT  one transaction of 1000000 rows: rows/s after the start  247524
-# 동시 요청 5
+# 5 requests at a time
 RESULT  start and one row: seconds  1.61
 RESULT  100000 single-row transactions: seconds  2.61
 RESULT  100000 single-row transactions: rows/s  38314
@@ -784,7 +786,7 @@ RESULT  100000 single-row transactions: rows/s after the start  100000
 RESULT  one transaction of 1000000 rows: seconds  5.77
 RESULT  one transaction of 1000000 rows: rows/s  173310
 RESULT  one transaction of 1000000 rows: rows/s after the start  240384
-# 동시 요청 1
+# 1 request at a time
 RESULT  start and one row: seconds  1.66
 RESULT  100000 single-row transactions: seconds  2.53
 RESULT  100000 single-row transactions: rows/s  39525
@@ -792,7 +794,7 @@ RESULT  100000 single-row transactions: rows/s after the start  114942
 RESULT  one transaction of 1000000 rows: seconds  5.86
 RESULT  one transaction of 1000000 rows: rows/s  170648
 RESULT  one transaction of 1000000 rows: rows/s after the start  238095
-# 동시 요청 5
+# 5 requests at a time
 RESULT  start and one row: seconds  2.06
 RESULT  100000 single-row transactions: seconds  2.56
 RESULT  100000 single-row transactions: rows/s  39062
@@ -802,14 +804,14 @@ RESULT  one transaction of 1000000 rows: rows/s  175746
 RESULT  one transaction of 1000000 rows: rows/s after the start  275482
 ```
 
-**동시 요청 1을 넣은 뒤의 `make kafka-sink`: 실패** (계약 시험 하나. 버린 트랜잭션 다음의 커밋)
+**`make kafka-sink` after 1 request at a time was put in: failed** (one contract test: the commit that follows an abandoned transaction)
 
 ```text
 FAIL  contract: thread 'what_was_not_committed_is_not_read' (6818117) panicked at crates/sink-kafka/tests/broker.rs:284:30:
 called `Result::unwrap()` on an `Err` value: Error { transient: true, cause: "committing: skipped sequence numbers [OUT_OF_ORDER_SEQUENCE_NUMBER fatal=false retriable=false requires_abort=true]" }
 ```
 
-그 시험만 반복(`cargo test -p sink-kafka --test broker what_was_not`, 실패한 횟수): 동시 요청 1, 동시 요청 5, 그리고 버린 프로듀서를 바꾸게 한 뒤의 동시 요청 1.
+Only that test, repeated (`cargo test -p sink-kafka --test broker what_was_not`, number of failures): 1 request at a time, 5 requests at a time, and 1 request at a time after the change that replaces a producer that abandoned a transaction.
 
 ```text
 one: 4 of 25 failed
@@ -817,7 +819,7 @@ five: 0 of 25 failed
 after: 0 of 25 failed
 ```
 
-실패한 실행의 클라이언트 로그(`debug=eos,msg`, 스키마 토픽의 파티션):
+The client's log of a run that failed (`debug=eos,msg`, the partition of the schema topic):
 
 ```text
 2026-12-22 18:00:41.682 PRODUCE [thrd:127.0.0.1:55484/1]: 127.0.0.1:55484/1: t97392-uncommitted.schemas [0]: Produce MessageSet with 1 message(s) (353 bytes, ApiVersion 10, MsgVersion 2, MsgId 1, BaseSeq 0, PID{Id:51,Epoch:3}, uncompressed)
@@ -828,7 +830,7 @@ after: 0 of 25 failed
 2026-12-22 18:00:46.727 ADVBASE [thrd:127.0.0.1:55484/1]: t97392-uncommitted.schemas [0] advancing epoch base msgid to 2 due to 1 message(s) in aborted transaction
 ```
 
-**`make kafka-faults`** (동시 요청 1과 오프셋 검사를 넣은 Sink. 버린 프로듀서를 바꾸는 변경 전)
+**`make kafka-faults`** (the sink with 1 request at a time and the check of the offsets, before the change that replaces a producer that abandoned a transaction)
 
 ```text
 PASS  crash: the pipeline died at four points and by a signal, and went on each time
@@ -847,7 +849,7 @@ PASS  schemas tables=220 versions=758 events=1112264 repeated=0 gaps=0 unrecorde
 ALL PASS: crash servers down net two big
 ```
 
-**`make kafka-sink`** (마지막 코드)
+**`make kafka-sink`** (the final code)
 
 ```text
 PASS  contract: 10 scenarios on the broker: commit, what is not committed, a position that moved, one writer, a transaction open for too long, schema versions, partitions and TRUNCATE, a sink that was not set up, a record that is too large, two tables for one topic
@@ -888,7 +890,7 @@ PASS  a position that moved back is reported: position_back=1
 ALL PASS: contract new setup events crash batch one multi load damage
 ```
 
-**`make kafka-faults`** (마지막 코드)
+**`make kafka-faults`** (the final code)
 
 ```text
 PASS  crash: the pipeline died at four points and by a signal, and went on each time
@@ -907,13 +909,13 @@ PASS  schemas tables=236 versions=817 events=1121006 repeated=0 gaps=0 unrecorde
 ALL PASS: crash servers down net two big
 ```
 
-`make check`: 통과(마지막 코드. 결과 줄이 없는 명령이다).
+`make check`: passed (the final code; this command has no result lines).
 
-## Step 4: 병렬 읽기, 런타임, 측정
+## Step 4: parallel reading, the runtime, measurements
 
-**런타임을 바꾸기 전의 기준** (`6a11384`의 코드, 단일 스레드 런타임. `make bench`와 `make kafka-bench`를 번갈아 두 번씩)
+**Baseline before the runtime was changed** (the code of `6a11384`, single-threaded runtime; `make bench` and `make kafka-bench` alternating, twice each)
 
-`make bench, 1회`
+`make bench, 1st run`
 
 ```text
 RESULT  added round trip ms  0
@@ -930,7 +932,7 @@ RESULT  one transaction of 200000 rows: rows/s  95238
 RESULT  one transaction of 200000 rows: peak RSS MB  10
 ```
 
-`make kafka-bench, 1회`
+`make kafka-bench, 1st run`
 
 ```text
 RESULT  CDC_BATCH_ROWS  1000
@@ -956,7 +958,7 @@ RESULT  one transaction of 1000000 rows: peak RSS MB  19
 RESULT  events stored  1100201
 ```
 
-`make bench, 2회`
+`make bench, 2nd run`
 
 ```text
 RESULT  added round trip ms  0
@@ -973,7 +975,7 @@ RESULT  one transaction of 200000 rows: rows/s  98039
 RESULT  one transaction of 200000 rows: peak RSS MB  10
 ```
 
-`make kafka-bench, 2회`
+`make kafka-bench, 2nd run`
 
 ```text
 RESULT  CDC_BATCH_ROWS  1000
@@ -999,9 +1001,9 @@ RESULT  one transaction of 1000000 rows: peak RSS MB  18
 RESULT  events stored  1100201
 ```
 
-**런타임을 바꾼 뒤** (멀티스레드 런타임, 병렬 읽기를 넣은 코드. 같은 방법)
+**After the runtime was changed** (multi-threaded runtime, the code with parallel reading; the same method)
 
-`make bench, 1회`
+`make bench, 1st run`
 
 ```text
 RESULT  added round trip ms  0
@@ -1018,7 +1020,7 @@ RESULT  one transaction of 200000 rows: rows/s  84746
 RESULT  one transaction of 200000 rows: peak RSS MB  11
 ```
 
-`make kafka-bench, 1회`
+`make kafka-bench, 1st run`
 
 ```text
 RESULT  CDC_BATCH_ROWS  1000
@@ -1044,7 +1046,7 @@ RESULT  one transaction of 1000000 rows: peak RSS MB  21
 RESULT  events stored  1100201
 ```
 
-`make bench, 2회`
+`make bench, 2nd run`
 
 ```text
 RESULT  added round trip ms  0
@@ -1061,7 +1063,7 @@ RESULT  one transaction of 200000 rows: rows/s  94340
 RESULT  one transaction of 200000 rows: peak RSS MB  11
 ```
 
-`make kafka-bench, 2회`
+`make kafka-bench, 2nd run`
 
 ```text
 RESULT  CDC_BATCH_ROWS  1000
@@ -1087,14 +1089,14 @@ RESULT  one transaction of 1000000 rows: peak RSS MB  22
 RESULT  events stored  1100201
 ```
 
-**`make snapshot`** (병렬 읽기, 워커의 잠금에 5초 제한을 둔 첫 구현. 워커 4개. `load`에서 실패: 잠금을 기다리는 문장 때문에 스냅샷을 다섯 번 다시 찍고 파이프라인이 다시 시작했다. 앞의 `NOTE`는 Step 3에서 본 원본 서버의 오류다)
+**`make snapshot`** (parallel reading, the first implementation, with a limit of 5 seconds on the workers' locks; 4 workers. Failed in `load`: because of a statement waiting for a lock the snapshot was taken again five times and the pipeline restarted. The `NOTE` before it is the error of the source server seen in Step 3)
 
 ```text
 NOTE  load: the source server could not decode the WAL of its slot (attempt 1): was terminated by signal 7: Bus error; the part is run again
 FAIL  load: the pipeline restarted
 ```
 
-**`CDC_SNAPSHOT_WORKERS=1 make snapshot`** (같은 코드, 새 부분 `wait` 포함)
+**`CDC_SNAPSHOT_WORKERS=1 make snapshot`** (the same code, including the new part `wait`)
 
 ```text
 PASS  rows: 18600 rows of 7 tables read; state tables=7 source_rows=18600 events=18614 rebuilt_rows=18600 missing=0 extra=0 different=0
@@ -1116,7 +1118,7 @@ PASS  load: schemas tables=28 versions=68 events=68291 repeated=0 gaps=0 unrecor
 ALL PASS: rows never ddl wait load i7
 ```
 
-**`CDC_SNAPSHOT_CHUNK_BLOCKS=2 make snapshot`** (같은 코드, 워커 4개. 테이블마다 청크가 여럿이 되게 했다)
+**`CDC_SNAPSHOT_CHUNK_BLOCKS=2 make snapshot`** (the same code, 4 workers; so that every table has several chunks)
 
 ```text
 PASS  rows: 18600 rows of 7 tables read; state tables=7 source_rows=18600 events=18614 rebuilt_rows=18600 missing=0 extra=0 different=0
@@ -1138,7 +1140,7 @@ PASS  load: schemas tables=28 versions=68 events=68291 repeated=0 gaps=0 unrecor
 ALL PASS: rows never ddl wait load i7
 ```
 
-**`sh scripts/snapshot.sh` 여섯 번** (나머지 워커가 기다리지 않고 동시에 잠그게 고친 뒤. 워커 4개. 여섯 번의 마지막 줄과 첫 실행의 전체)
+**`sh scripts/snapshot.sh`, six times** (after the change that makes the other workers lock at the same time without waiting; 4 workers; the last lines of the six runs, and all of the first)
 
 ```text
 ALL PASS: rows never ddl wait load i7
@@ -1169,13 +1171,13 @@ PASS  load: schemas tables=28 versions=68 events=68291 repeated=0 gaps=0 unrecor
 ALL PASS: rows never ddl wait load i7
 ```
 
-**변이: 나머지 워커의 잠금을 기다리는 잠금으로 되돌리고 `ONLY=wait sh scripts/snapshot.sh`**
+**Mutation: the locks of the other workers wait again, and `ONLY=wait sh scripts/snapshot.sh`**
 
 ```text
 FAIL  wait: the snapshot was not finished
 ```
 
-**`make snapshot-bench`, 첫 실행** (200만 행. 스크립트의 오류로 `wal`과 `frozen`이 청크 4,096블록으로 실행됐다: 그 두 부분의 RSS는 기본 설정의 값이 아니다)
+**`make snapshot-bench`, first run** (2 million rows. Through an error of the script `wal` and `frozen` ran with chunks of 4,096 blocks: the RSS of those two parts is not that of the default settings)
 
 ```text
 RESULT  rows  2000000
@@ -1213,7 +1215,7 @@ RESULT  4 readers, the sink paused for 20 s: peak RSS MB  378
 FAIL  frozen: peak RSS 378 MB, the bound is 300 MB
 ```
 
-**`make snapshot-bench`** (스크립트를 고친 뒤. 200만 행, 32,787블록)
+**`make snapshot-bench`** (after the script was fixed; 2 million rows, 32,787 blocks)
 
 ```text
 RESULT  rows  2000000
@@ -1263,7 +1265,7 @@ PASS  frozen: 2000000 rows with the sink paused for 20 s: peak RSS 62 MB, below 
 DONE
 ```
 
-**`ROWS=10000000 ONLY="copy frozen" sh scripts/snapshot-bench.sh`** (조건 8)
+**`ROWS=10000000 ONLY="copy frozen" sh scripts/snapshot-bench.sh`** (condition 8)
 
 ```text
 RESULT  rows  10000000
@@ -1277,7 +1279,7 @@ PASS  frozen: 10000000 rows with the sink paused for 20 s: peak RSS 63 MB, below
 DONE
 ```
 
-**회귀** (Step 4의 마지막 코드. `make sim` 뒤에 `make verify BIG_ROWS=100000 ROUNDS=6 QUIET_SECS=120`과 `make kafka-sink`를 함께, 이어서 `make faults`, `make snapshot`)
+**Regression** (the final code of Step 4. After `make sim`, `make verify BIG_ROWS=100000 ROUNDS=6 QUIET_SECS=120` and `make kafka-sink` together, then `make faults`, `make snapshot`)
 
 `make sim`
 
@@ -1320,7 +1322,7 @@ PASS  i7 idle source: 0 bytes of WAL in 45 s without the pipeline, 0 with it; th
 ALL PASS: 4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi ddl load i7
 ```
 
-`make kafka-sink` (`make verify`와 함께 돌았다): **실패**
+`make kafka-sink` (it ran together with `make verify`): **failed**
 
 ```text
 PASS  contract: 10 scenarios on the broker: commit, what is not committed, a position that moved, one writer, a transaction open for too long, schema versions, partitions and TRUNCATE, a sink that was not set up, a record that is too large, two tables for one topic
@@ -1330,7 +1332,7 @@ PASS  events: 46 events of three tables in topics of 3 partitions; no key and pa
 FAIL  crash mid-sink: a consumer of everything reads 0 events that were sent, expected 6
 ```
 
-`make kafka-sink ONLY="crash"` 다섯 번, 다른 실행 없이
+`make kafka-sink ONLY="crash"`, five times, with nothing else running
 
 ```text
 ALL PASS: crash
@@ -1340,7 +1342,7 @@ ALL PASS: crash
 ALL PASS: crash
 ```
 
-`make kafka-sink`, 다른 실행 없이
+`make kafka-sink`, with nothing else running
 
 ```text
 PASS  contract: 10 scenarios on the broker: commit, what is not committed, a position that moved, one writer, a transaction open for too long, schema versions, partitions and TRUNCATE, a sink that was not set up, a record that is too large, two tables for one topic
@@ -1391,15 +1393,15 @@ PASS  load: schemas tables=28 versions=68 events=68287 repeated=0 gaps=0 unrecor
 ALL PASS: rows never ddl wait load i7
 ```
 
-**`make kafka-sink`의 실패의 원인: `new`가 브로커의 CPU 제한을 풀지 않았다**
+**The cause of the failure of `make kafka-sink`: `new` did not remove the broker's CPU limit**
 
-`make kafka-sink`, 다른 실행 없이 두 번째(멈춘 시간을 스크립트가 재게 한 뒤)
+`make kafka-sink`, with nothing else running, the second time (after the script was changed to measure how long it stood still)
 
 ```text
 FAIL  one: the pipeline was stopped for 52 s while another one took the sink; the check needs less than 45 s
 ```
 
-`make kafka-sink ONLY="one"` 세 번: 통과(109, 111, 109초)
+`make kafka-sink ONLY="one"`, three times: passed (109, 111, 109 s)
 
 ```text
 ALL PASS: one
@@ -1407,7 +1409,7 @@ ALL PASS: one
 ALL PASS: one
 ```
 
-`make kafka-sink ONLY="new one"` (파이프라인을 멈춘 뒤 각 단계가 끝난 시각)
+`make kafka-sink ONLY="new one"` (when each step ended after the pipeline was stopped)
 
 ```text
 FAIL  one: the pipeline was stopped for 47 s while another one took the sink; the check needs less than 45 s
@@ -1418,7 +1420,7 @@ FAIL  one: the pipeline was stopped for 47 s while another one took the sink; th
 47 s after the stop: producer with the sink's id
 ```
 
-새 브로커에서 `kafka-topics.sh --list` 한 번의 시간, 그리고 `docker update --cpus 0` 뒤의 `docker inspect -f '{{.HostConfig.NanoCpus}} {{.HostConfig.CpuQuota}} {{.HostConfig.CpuPeriod}}'`
+The time of one `kafka-topics.sh --list` on a new broker, and `docker inspect -f '{{.HostConfig.NanoCpus}} {{.HostConfig.CpuQuota}} {{.HostConfig.CpuPeriod}}'` after `docker update --cpus 0`
 
 ```text
 fresh: 1 s
@@ -1429,7 +1431,7 @@ with 1280 partitions: 35 s
 again: 39 s
 ```
 
-`make kafka-sink` (제한을 CPU 수로 되돌리고 값을 확인하게 고친 뒤)
+`make kafka-sink` (after the change that sets the limit back to the number of CPUs and checks the value)
 
 ```text
 PASS  contract: 10 scenarios on the broker: commit, what is not committed, a position that moved, one writer, a transaction open for too long, schema versions, partitions and TRUNCATE, a sink that was not set up, a record that is too large, two tables for one topic
@@ -1470,7 +1472,7 @@ PASS  a position that moved back is reported: position_back=1
 ALL PASS: contract new setup events crash batch one multi load damage
 ```
 
-`make kafka-faults` (런타임을 멀티스레드로 바꾼 뒤의 Kafka 경로, 2026-12-24)
+`make kafka-faults` (the Kafka path after the runtime became multi-threaded, 2026-12-24)
 
 ```text
 PASS  crash: the pipeline died at four points and by a signal, and went on each time
@@ -1489,9 +1491,9 @@ PASS  schemas tables=212 versions=723 events=1108747 repeated=0 gaps=0 unrecorde
 ALL PASS: crash servers down net two big
 ```
 
-## Step 5: 중단과 재개, 고장 주입
+## Step 5: interruption and going on, fault injection
 
-`make snapshot ONLY=crash` (첫 실행, 2026-12-24)
+`make snapshot ONLY=crash` (first run, 2026-12-24)
 
 ```text
 PASS  crash slot (after-slot): the sink had 0 0 7 tables done, copying, pending; the next start read 7 tables and none that was done; 0 changes made meanwhile came from the stream, the others from the snapshot; state tables=7 source_rows=18596 events=18613 rebuilt_rows=18596 missing=0 extra=0 different=0
@@ -1511,7 +1513,7 @@ PASS  crash end-stored: snapshot tables=7 done=7 reads=18600 unpaired=0 mismatch
 ALL PASS: crash
 ```
 
-`make snapshot-faults` (첫 전체 실행. `net`의 실패는 시험의 시간 문제였다: 지연을 준 10초 동안 스냅샷이 끝났다)
+`make snapshot-faults` (the first full run. The failure of `net` was a matter of timing in the test: the snapshot finished within the 10 seconds in which latency was added)
 
 ```text
 PASS  reader: a reading connection ended by the server: 1 restarts; snap_a was not read again (20001 rows); snap_b was begun 2 times and has 28351 READ events for 20018 rows; state tables=6 source_rows=40431 events=49254 rebuilt_rows=40431 missing=0 extra=0 different=0
@@ -1525,7 +1527,7 @@ PASS  two: snapshot tables=6 done=6 reads=43100 unpaired=0 mismatch=0 stray=0 re
 FAIL  net: snap_b was begun 1 times, expected 2 or more
 ```
 
-`make snapshot-faults ONLY="net long"` (`net`의 순서와 속도 제한을 고친 뒤. 이때의 `long`은 트랜잭션 25초였다)
+`make snapshot-faults ONLY="net long"` (after the order and the rate limit in `net` were fixed; `long` was still a transaction of 25 seconds)
 
 ```text
 PASS  net: source and sink 300 ms late, then reset: 2 restarts; snap_a was not read again (19998 rows); snap_b was begun 3 times and has 33892 READ events for 19993 rows; state tables=6 source_rows=40571 events=55543 rebuilt_rows=40571 missing=0 extra=0 different=0
@@ -1535,13 +1537,13 @@ PASS  long: snapshot tables=6 done=6 reads=40391 unpaired=0 mismatch=0 stray=0 r
 ALL PASS: net long
 ```
 
-`ONLY=long sh scripts/snapshot-faults.sh` (트랜잭션을 60초로 늘린 뒤, 고치기 전)
+`ONLY=long sh scripts/snapshot-faults.sh` (after the transaction was made 60 seconds long, before the fix)
 
 ```text
 FAIL  long: the pipeline ended while a transaction was open: 2026-12-24 22:20:50.314 ERROR cdc: replication slot row_lab_slot is in use by another connection (server process 146) after 30 s: another pipeline is running on this slot
 ```
 
-같은 명령 (포기한 슬롯 생성의 서버 프로세스를 끝내게 고친 뒤, 임시 슬롯의 경우를 더한 뒤)
+The same command (after the fix that ends the server process of a slot creation that was given up, and after the case of the temporary slot was added)
 
 ```text
 PASS  long: a transaction open for 60 s: creating the replication slot was given up 6 times and tried again, 1 slots at most meanwhile; state tables=6 source_rows=40616 events=41181 rebuilt_rows=40616 missing=0 extra=0 different=0
@@ -1551,13 +1553,13 @@ PASS  long.snapshot: snapshot tables=6 done=6 reads=40598 unpaired=0 mismatch=0 
 ALL PASS: long
 ```
 
-같은 명령, 고친 것을 끄고 임시 슬롯의 경우만 (변이)
+The same command with the fix turned off, only the case of the temporary slot (a mutation)
 
 ```text
 FAIL  long.snapshot: 7 slots at a time while the pipeline waited
 ```
 
-`make snapshot` (마지막 코드. `load`의 청크를 8블록으로 줄인 뒤)
+`make snapshot` (the final code, after the chunks in `load` were reduced to 8 blocks)
 
 ```text
 PASS  rows: 18600 rows of 7 tables read; state tables=7 source_rows=18600 events=18614 rebuilt_rows=18600 missing=0 extra=0 different=0
@@ -1593,7 +1595,7 @@ PASS  load: schemas tables=28 versions=68 events=68279 repeated=0 gaps=0 unrecor
 ALL PASS: rows never ddl wait load i7 crash
 ```
 
-`make snapshot-faults` (마지막 코드)
+`make snapshot-faults` (the final code)
 
 ```text
 PASS  reader: a reading connection ended by the server: 1 restarts; snap_a was not read again (20000 rows); snap_b was begun 2 times and has 28360 READ events for 20008 rows; state tables=6 source_rows=40433 events=49294 rebuilt_rows=40433 missing=0 extra=0 different=0
@@ -1613,9 +1615,9 @@ PASS  long.snapshot: snapshot tables=6 done=6 reads=40578 unpaired=0 mismatch=0 
 ALL PASS: reader source down two net long
 ```
 
-`make check`: 통과.
+`make check`: passed.
 
-`make faults ONLY=crash`, 이어서 `make kafka-sink ONLY=crash` (`--crash-at`을 바꾼 뒤의 회귀)
+`make faults ONLY=crash`, then `make kafka-sink ONLY=crash` (regression after `--crash-at` was changed)
 
 ```text
 PASS  crash: the pipeline died at four points and by a signal, and went on each time
@@ -1630,17 +1632,17 @@ PASS  crash: kafka topics=4 partitions=8 records=28 events=28 schemas=2 position
 ALL PASS: crash
 ```
 
-## Step 6: `cdc snapshot`, 테이블을 지정한 재스냅샷 (2026-12-24)
+## Step 6: `cdc snapshot`, a new snapshot of chosen tables (2026-12-24)
 
-시뮬레이션에 재요청을 넣은 첫 실행(`cargo test --release -p cdc-testkit --test simulation seeds`, 시드 200개): **실패**. 시드 129, 136, 181에서 Sink가 같은 키의 다른 이벤트를 받았고(`Conflict`), 검사기가 `a row of the snapshot twice`를 보고했다. 그 실행의 출력은 남기지 않았다. 원인과 고침은 `dev-log-v0.7.md`의 Step 6에 있다.
+The first run after requests were added to the simulation (`cargo test --release -p cdc-testkit --test simulation seeds`, 200 seeds): **failed**. With seeds 129, 136 and 181 the sink received different events with the same key (`Conflict`), and the checker reported `a row of the snapshot twice`. The output of that run was not kept. The cause and the fix are in Step 6 of `dev-log-v0.7.md`.
 
-고친 뒤 `make sim` (시드 5,000개. 요청을 거두는 상태를 넣은 뒤 다시 실행한 것)
+`make sim` after the fix (5,000 seeds; run again after the state for withdrawn requests was added)
 
 ```text
 simulation: seeds 1..5001 run, 0 failed
 ```
 
-`cargo test --release -p cdc-testkit --test simulation -- --nocapture` (시드가 지나는 경로를 세는 시험 둘)
+`cargo test --release -p cdc-testkit --test simulation -- --nocapture` (the two tests that count the paths the seeds take)
 
 ```text
 asked for again: in 77 of 400 seeds, more than once in 22; changes the sink held already in 40, changes only in the new rows in 63; a snapshot at the position of the one before in 11; asked for while not done in 32; withdrawn for a table the publication does not have in 5
@@ -1648,9 +1650,9 @@ snapshots: 134 of 400 seeds; taken again in 94, read on in 93, lost in 40, proce
 test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.04s
 ```
 
-`make snapshot ONLY=again`의 첫 실행은 통과했다(아래 전체 실행의 `again` 줄과 같은 내용). 그 뒤 검사의 순서만 바꿨다(`events`를 `snapshot`보다 먼저).
+The first run of `make snapshot ONLY=again` passed (the same as the `again` lines of the full run below). After that only the order of the checks was changed (`events` before `snapshot`).
 
-변이: 엔진이 스냅샷 이전의 변경을 버리지 않게 한 코드(`sink_actor.rs`의 조건에 `&& current.commit_lsn == 0`)로 `make snapshot ONLY=again`. **실패해야 하고 실패했다.**
+Mutation: `make snapshot ONLY=again` with code in which the engine does not leave out the changes from before the snapshot (`&& current.commit_lsn == 0` added to the condition in `sink_actor.rs`). **It has to fail, and did.**
 
 ```text
 PASS  again: sql/sink.sql, run twice on a sink as Step 5 created it, keeps the record of 3 tables and replaces its checks (row_snapshots_made,row_snapshots_numbered,row_snapshots_state); a table asked for again and a withdrawn request are taken, three records that make no sense are not
@@ -1658,7 +1660,7 @@ PASS  again: refused, with the pipeline left running: before the first start, no
 FAIL  again: the events differ from the reference: events from=0/20E2668 upto=0/20E3D58 reference_transactions=3 reference_events=13 sink_transactions=3 sink_events=13 missing=0 extra=5 different=3 misordered=0 before_snapshot=5
 ```
 
-같은 변이, `events` 검사를 뺀 스크립트 사본: `verifier snapshot`이 실패했다(`FAIL` 줄은 남기지 않았고, 검증기가 낸 줄은 다음과 같다).
+The same mutation with a copy of the script without the check `events`: `verifier snapshot` failed (the `FAIL` line was not kept; the lines the verifier printed are these).
 
 ```text
 early table=public.orders commit=0/20E3B08 index=0 op=UPDATE before the snapshot of 0/20E3B70
@@ -1668,9 +1670,9 @@ early table=public.orders commit=0/20E3B08 index=3 op=INSERT before the snapshot
 early table=public.accounts commit=0/20E3B08 index=4 op=DELETE before the snapshot of 0/20E3B70
 ```
 
-회귀: 한 번에 차례로 실행했다(`make check && make snapshot && make snapshot-faults && make verifier-check && make kafka-sink ONLY="multi load" && make verify BIG_ROWS=100000 ROUNDS=6 QUIET_SECS=120`). 모두 통과.
+Regression: run one after the other in one go (`make check && make snapshot && make snapshot-faults && make verifier-check && make kafka-sink ONLY="multi load" && make verify BIG_ROWS=100000 ROUNDS=6 QUIET_SECS=120`). All passed.
 
-`make check`: 통과.
+`make check`: passed.
 
 `make snapshot`
 
@@ -1841,9 +1843,9 @@ PASS  i7 idle source: 0 bytes of WAL in 45 s without the pipeline, 0 with it; th
 ALL PASS: 4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi ddl load i7
 ```
 
-## Step 6 뒤: CI의 `sim` 실패와 재현 (2026-12-25)
+## After Step 6: the failure of `sim` in CI and its reproduction (2026-12-25)
 
-CI 51613189494의 `sim` (`make sim SEEDS=20000 START=1160000`)
+`sim` of CI 51613189494 (`make sim SEEDS=20000 START=1160000`)
 
 ```text
 simulation: seeds 1160000..1180000 run, 3 failed
@@ -1852,9 +1854,9 @@ simulation: seeds 1160000..1180000 run, 3 failed
   seed 1179333 (TransactionalLog, SlotOnly, batch of 1 rows, ...): life 3 made no progress
 ```
 
-(고장의 설정 `Faults { … }`는 줄였다.) 세 시드 모두 로컬에서 같은 결과로 재현됐다.
+(The settings of the faults, `Faults { … }`, were shortened.) All three seeds were reproduced locally with the same result.
 
-고친 뒤 `make sim SEEDS=20000 START=1160000`, `START=1`, `START=2000000`
+After the fix, `make sim SEEDS=20000 START=1160000`, `START=1`, `START=2000000`
 
 ```text
 simulation: seeds 1160000..1180000 run, 0 failed
@@ -1862,18 +1864,18 @@ simulation: seeds 1..20001 run, 0 failed
 simulation: seeds 2000000..2020000 run, 0 failed
 ```
 
-같은 변경 뒤 `cargo test --workspace`: **실패 하나**(`the_batch_limit_closes_a_commit_at_a_transaction_boundary`, `Transactional [39, 10, 10]`). 시험의 가운데 한도를 30에서 8로 바꾼 뒤 통과(`dev-log-v0.7.md`).
+`cargo test --workspace` after the same change: **one failure** (`the_batch_limit_closes_a_commit_at_a_transaction_boundary`, `Transactional [39, 10, 10]`). It passed after the middle limit of the test was changed from 30 to 8 (`dev-log-v0.7.md`).
 
-시험 `a_sink_that_does_not_compare_its_position_is_caught`도 같은 변경 뒤 `make check`에서 **실패**했다.
+The test `a_sink_that_does_not_compare_its_position_is_caught` **failed** in `make check` after the same change too.
 
 ```text
 careless sink: an event stored twice in 1 of 300 seeds
 test result: FAILED. 6 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 33.73s
 ```
 
-그 시험의 포기되는 커밋을 4번에 한 번으로 올린 뒤: `careless sink: an event stored twice in 30 of 300 seeds`.
+After the commits that are given up in that test were raised to one in 4: `careless sink: an event stored twice in 30 of 300 seeds`.
 
-두 시험을 고친 뒤의 회귀 (`make check && make snapshot ONLY="rows again crash" && make faults ONLY=crash && make kafka-sink ONLY="crash one"`): `make check` 통과, 이어서
+Regression after the two tests were fixed (`make check && make snapshot ONLY="rows again crash" && make faults ONLY=crash && make kafka-sink ONLY="crash one"`): `make check` passed, then
 
 ```text
 PASS  rows: 18600 rows of 7 tables read; state tables=7 source_rows=18600 events=18614 rebuilt_rows=18600 missing=0 extra=0 different=0
@@ -1920,18 +1922,18 @@ PASS  one: a pipeline whose sink another pipeline opened ended as superseded at 
 ALL PASS: crash one
 ```
 
-끝으로 `make sim SEEDS=20000 START=1160000`을 한 번 더: `simulation: seeds 1160000..1180000 run, 0 failed`.
+Finally `make sim SEEDS=20000 START=1160000` once more: `simulation: seeds 1160000..1180000 run, 0 failed`.
 
-## Step 7: Kafka Sink의 스냅샷, `verifier kafka`, `verifier-check` (2026-12-25)
+## Step 7: snapshots of the Kafka sink, `verifier kafka`, `verifier-check` (2026-12-25)
 
-`make kafka-sink ONLY="contract"` (새 시나리오를 넣은 뒤)
+`make kafka-sink ONLY="contract"` (after the new scenarios were added)
 
 ```text
 PASS  contract: 11 scenarios on the broker: commit, what is not committed, a position that moved, one writer, a transaction open for too long, schema versions, partitions and TRUNCATE, a sink that was not set up, a record that is too large, two tables for one topic, the record of snapshots
 ALL PASS: contract
 ```
 
-변이(스냅샷 이벤트에도 위치 규칙 `floor`를 적용하는 Sink)에서 `make kafka-sink ONLY="contract"`: **실패**(기대한 결과). 코드는 되돌렸다.
+`make kafka-sink ONLY="contract"` with a mutation (a sink that applies the position rule `floor` to snapshot events too): **failed** (the expected result). The code was put back.
 
 ```text
 FAIL  contract: thread 'the_record_of_snapshots_is_stored_with_its_events' (8639941) panicked at crates/sink-kafka/tests/broker.rs:718:5:
@@ -1939,24 +1941,24 @@ test the_record_of_snapshots_is_stored_with_its_events ... FAILED
 test result: FAILED. 10 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 29.28s
 ```
 
-`make kafka-sink ONLY="snapshot"`: 네 번 실패한 뒤 회귀에서 통과했다. 실패는 모두 스크립트의 잘못이다(`dev-log-v0.7.md`의 Step 7 "실수").
+`make kafka-sink ONLY="snapshot"`: it failed four times and then passed in the regression. All the failures were mistakes of the script ("Mistakes" of Step 7 in `dev-log-v0.7.md`).
 
-1. 첫 실행: 처음 시작의 검사 여덟 줄이 통과한 뒤 스크립트가 끝났다. 새 함수 `ended`가 같은 이름의 기존 함수에 가려졌다.
+1. First run: the script ended after the eight lines of the checks of the first start had passed. The new function `ended` was hidden by an existing function of the same name.
 
 ```text
 scripts/kafka-sink.sh: line 432: taken: unbound variable
 ```
 
-2. 둘째 실행: **실패**. 부하의 DDL이 스냅샷을 다섯 번 무효로 만들어 처음 시작이 한 번 다시 시작했고(`restarting in 0.8s error=taking the snapshot: these tables were changed (DDL or TRUNCATE) each of the 5 times a snapshot was made: load_r2_s0, load_r2_s2, load_r2_s4 attempt=1`), 검사가 재시작 0번을 요구했다. `FAIL` 줄은 남기지 않았다(출력을 끝의 40줄로 잘라 읽었다).
+2. Second run: **failed**. The load's DDL made the snapshot invalid five times, so the first start began again once (`restarting in 0.8s error=taking the snapshot: these tables were changed (DDL or TRUNCATE) each of the 5 times a snapshot was made: load_r2_s0, load_r2_s2, load_r2_s4 attempt=1`), and the check demanded 0 restarts. The `FAIL` line was not kept (the output was read cut to its last 40 lines).
 
-3. 셋째 실행: **실패**. 변수 `at`을 `caught_up`이 덮어썼다. 그 앞의 줄은 모두 통과했다.
+3. Third run: **failed**. `caught_up` overwrote the variable `at`. All the lines before that passed.
 
 ```text
 PASS  snapshot: run 1 before the slot (1427 transactions), run 2 during the snapshot (266 of 1410 in the stream), run 3 after it (1406); 391092 READ events of 28 tables in 3 partitions, up to 557 chunks a table; the first start began again 1 time(s) for tables that DDL kept changing
 FAIL  snapshot: the record (done, positions, asked for at 0/C480600) is: 28 2 0
 ```
 
-4. 넷째 실행: **실패**. 부분의 검사는 모두 통과했고, 재실행 루프가 손상 검사가 남긴 `rc=1`을 읽었다.
+4. Fourth run: **failed**. All the checks of the part passed, and the loop that runs the part again read `rc=1`, which the damage check had left behind.
 
 ```text
 PASS  snapshot: run 1 before the slot (1430 transactions), run 2 during the snapshot (855 of 1409 in the stream), run 3 after it (1396); 236441 READ events of 28 tables in 3 partitions, up to 399 chunks a table; the first start began again 0 time(s) for tables that DDL kept changing
@@ -1976,7 +1978,7 @@ PASS  snapshot: a SNAPSHOT_END that is in one partition only is reported: snapsh
 FAIL  snapshot: the source server could not decode the WAL of its slot, 1 times
 ```
 
-`make kafka-faults ONLY="snapshot"` (부분만 실행. 부하가 한 번 돈 작은 원본)
+`make kafka-faults ONLY="snapshot"` (only this part; a small source on which the load had run once)
 
 ```text
 PASS  load: 1 runs, 0 reconnects of its sessions, 0 transactions with unknown outcome; the pipeline restarted 0 times
@@ -1992,7 +1994,7 @@ PASS  state tables=12 source_rows=102635 events=206134 rebuilt_rows=102635 missi
 ALL PASS: snapshot
 ```
 
-`make verifier-check`: 첫 실행 **실패**(`SNAPSHOT_END`를 지운 손상에서 `gaps`도 기대했다. 지운 표식이 그 위치의 마지막 번호여서 빈 번호가 없다)
+`make verifier-check`: first run **failed** (for the damage that deletes a `SNAPSHOT_END`, `gaps` was expected too; the deleted marker had the last number of its position, so no number is missing)
 
 ```text
 FAIL  a marker removed: gaps=0
@@ -2000,9 +2002,9 @@ snapshot tables=4 done=4 reads=90 unpaired=0 mismatch=1 stray=0 repeated=0 early
 mismatch table=public.accounts state=done, and a SNAPSHOT_BEGIN without an end follows
 ```
 
-### 회귀
+### Regression
 
-`make check && make sim SEEDS=20000 && make verifier-check && make snapshot && make kafka-sink && make kafka-faults` (01:59–03:07, 모두 종료 코드 0)
+`make check && make sim SEEDS=20000 && make verifier-check && make snapshot && make kafka-sink && make kafka-faults` (01:59–03:07, exit code 0 for all)
 
 `make sim SEEDS=20000`
 
@@ -2010,7 +2012,7 @@ mismatch table=public.accounts state=done, and a SNAPSHOT_BEGIN without an end f
 simulation: seeds 1..20001 run, 0 failed
 ```
 
-`make verifier-check` (스냅샷의 부분. 앞의 줄은 전과 같다)
+`make verifier-check` (the part about snapshots; the lines before it are as before)
 
 ```text
 PASS  undamaged snapshots: snapshot tables=4 done=4 reads=90 unpaired=0 mismatch=0 stray=0 repeated=0 early=0 gaps=0
@@ -2034,7 +2036,7 @@ NOTE  load: the source server could not decode the WAL of its slot (attempt 1): 
 ALL PASS: rows never ddl wait load i7 crash again
 ```
 
-`make kafka-sink` (`contract`와 `snapshot`의 줄. 28분 34초)
+`make kafka-sink` (the lines of `contract` and `snapshot`; 28 min 34 s)
 
 ```text
 PASS  contract: 11 scenarios on the broker: commit, what is not committed, a position that moved, one writer, a transaction open for too long, schema versions, partitions and TRUNCATE, a sink that was not set up, a record that is too large, two tables for one topic, the record of snapshots
@@ -2055,7 +2057,7 @@ PASS  snapshot: a SNAPSHOT_END that is in one partition only is reported: snapsh
 ALL PASS: contract new setup events crash batch one multi load damage snapshot
 ```
 
-`make kafka-faults` (끝의 검사와 `snapshot`의 줄. 32분 9초)
+`make kafka-faults` (the checks at the end and the lines of `snapshot`; 32 min 9 s)
 
 ```text
 PASS  load: 29 runs, 4 reconnects of its sessions, 0 transactions with unknown outcome; the pipeline restarted 18 times
@@ -2066,9 +2068,9 @@ PASS  state tables=236 source_rows=1198039 events=2419190 rebuilt_rows=1198039 m
 ALL PASS: crash servers down net two big snapshot
 ```
 
-### 회귀 뒤: `snapshot` 부분의 부하를 줄였다
+### After the regression: the load of the part `snapshot` was reduced
 
-CI의 `kafka-sink` 작업은 제한이 45분이었고 전에 18분이 걸렸다. 위의 부하(세션 6개, 트랜잭션 300개, 큰 테이블 2만 행)로는 이 부분이 로컬에서 약 15분이다. 부하를 `make snapshot`의 `load`와 같게(세션 4개, 200개, 5,000행) 줄이고 두 Kafka 작업의 제한을 60분으로 올렸다.
+The CI job `kafka-sink` had a limit of 45 minutes and took 18 minutes before. With the load above (6 sessions, 300 transactions, 20,000 rows in the large table) this part takes about 15 minutes locally. The load was reduced to that of `load` in `make snapshot` (4 sessions, 200 transactions, 5,000 rows), and the limit of the two Kafka jobs was raised to 60 minutes.
 
 `make kafka-sink ONLY="snapshot"` (03:09–03:16)
 
@@ -2090,22 +2092,22 @@ PASS  snapshot: a SNAPSHOT_END that is in one partition only is reported: snapsh
 ALL PASS: snapshot
 ```
 
-## Step 7 뒤: 파이프라인이 커밋하는 동안의 요청 (2026-12-25)
+## After Step 7: a request while the pipeline commits (2026-12-25)
 
-CI 실행 51643404810(`a476d04`)의 실패 줄:
+The lines that failed in CI run 51643404810 (`a476d04`):
 
 ```text
 FAIL  snapshot: run 2 was not on both sides of the snapshot: 0 of 635 transactions in the stream
 FAIL  snapshot: the request was refused: 2026-12-24 18:44:25.842 ERROR cdc: the sink's position moved from 0/8F669C0 to 0/8F66A00 before this sink was opened
 ```
 
-`make kafka-faults ONLY="snapshot"`, 요청하는 동안 원본에 쓰는 부하를 넣고 다시 열지 않는 코드(`REQUEST_ATTEMPTS = 1`)에서: **실패**(기대한 결과)
+`make kafka-faults ONLY="snapshot"` with a load that writes to the source during the request, and with code that does not open the sink again (`REQUEST_ATTEMPTS = 1`): **failed** (the expected result)
 
 ```text
 FAIL  snapshot: the request was refused: 2026-12-25 03:52:55.399 ERROR cdc: the sink's position moved from 0/2CD5B40 to 0/2CD6258 before this sink was opened
 ```
 
-같은 명령, 고친 코드
+The same command, the fixed code
 
 ```text
 PASS  snapshot: 12 tables asked for again while the pipeline committed (the request opened the sink 2 time(s)); the pipeline killed and the broker restarted while they were read at 100 kB/s (1 snapshots of a table given up, 0 restarts of the pipeline after the broker's)
@@ -2115,7 +2117,7 @@ PASS  state tables=12 source_rows=102773 events=206331 rebuilt_rows=102773 missi
 ALL PASS: snapshot
 ```
 
-`make kafka-sink ONLY="snapshot"` (`SNAP_PAUSE_MS=100`; 첫 줄과 끝 줄)
+`make kafka-sink ONLY="snapshot"` (`SNAP_PAUSE_MS=100`; the first and the last lines)
 
 ```text
 PASS  snapshot: run 1 before the slot (639 transactions), run 2 during the snapshot (542 of 635 in the stream), run 3 after it (640); 21934 READ events of 20 tables in 3 partitions, up to 33 chunks a table; the first start began again 0 time(s) for tables that DDL kept changing
@@ -2124,7 +2126,7 @@ ALL PASS: snapshot
 
 ## Step 8: PostgreSQL 15–19 (2026-12-25)
 
-`make versions VERSIONS="15 16 18 19" CHECKS="verifier-check snapshot"` (첫 실행: 16과 19에서 **실패**. 둘 다 검사의 잘못)
+`make versions VERSIONS="15 16 18 19" CHECKS="verifier-check snapshot"` (first run: **failed** on 16 and 19; both mistakes of the check)
 
 ```text
 PASS  PostgreSQL 15 verifier-check (36 s): ALL PASS
@@ -2137,27 +2139,27 @@ PASS  PostgreSQL 19 verifier-check (33 s): ALL PASS
 FAIL  PostgreSQL 19 snapshot (6 s): FAIL  rows: the sink has a position before the first start
 ```
 
-`PG_VERSION=16 make snapshot ONLY=i7`을 되풀이: 고치기 전 10번 중 3번 **실패**
+`PG_VERSION=16 make snapshot ONLY=i7`, repeated: before the fix 3 of 10 **failed**
 
 ```text
 FAIL  i7: the first start made the source write 6176 bytes of WAL: Standby:RUNNING_XACTS x2
 first record is after 0/21AE000, at 0/21AF7B0, skipping over 6064 bytes
 ```
 
-고친 뒤 10번 모두 통과
+After the fix all 10 passed
 
 ```text
 PASS  i7: tables and catalog of the source are the same before and after the first start; no transaction ID was used; 112 bytes of WAL (two slots created: Standby:RUNNING_XACTS x2 ); 18600 rows read; no session left
 ```
 
-`make versions VERSIONS="16 19" CHECKS="snapshot"` (고친 뒤)
+`make versions VERSIONS="16 19" CHECKS="snapshot"` (after the fix)
 
 ```text
 PASS  PostgreSQL 16 snapshot (259 s): ALL PASS: rows never ddl wait load i7 crash again
 PASS  PostgreSQL 19 snapshot (256 s): ALL PASS: rows never ddl wait load i7 crash again
 ```
 
-`make versions` (전체, 04:06–06:07)
+`make versions` (all, 04:06–06:07)
 
 ```text
 PASS  PostgreSQL 15 verifier-check (35 s): ALL PASS
@@ -2182,7 +2184,7 @@ PASS  PostgreSQL 19 faults (524 s): ALL PASS: crash servers down net
 PASS  PostgreSQL 19 snapshot (272 s): ALL PASS: rows never ddl wait load i7 crash again
 ```
 
-검토 수정분, 별도의 작업 트리에서: `make kafka-faults ONLY="snapshot"`, `make kafka-sink ONLY="contract new setup events crash snapshot"`
+The changes after the review, in a separate working tree: `make kafka-faults ONLY="snapshot"`, `make kafka-sink ONLY="contract new setup events crash snapshot"`
 
 ```text
 PASS  snapshot: 12 tables asked for again while the pipeline committed (the request opened the sink 2 time(s)); the pipeline killed and the broker restarted while they were read at 100 kB/s (1 snapshots of a table given up, 0 restarts of the pipeline after the broker's)
@@ -2190,35 +2192,35 @@ ALL PASS: snapshot
 ALL PASS: contract new setup events crash snapshot
 ```
 
-## Step 8 뒤: `caught_up`이 테이블을 기다리지 않았다 (2026-12-25)
+## After Step 8: `caught_up` did not wait for the tables (2026-12-25)
 
-CI 실행 51667543874(`e9a2c9c`)의 `snapshot` 작업:
+The job `snapshot` of CI run 51667543874 (`e9a2c9c`):
 
 ```text
 FAIL  again: the record of snapshots (tables, done, positions) is: 7 2 1
 ```
 
-`make snapshot` (고친 뒤)
+`make snapshot` (after the fix)
 
 ```text
 ALL PASS: rows never ddl wait load i7 crash again
 ```
 
-`CDC_SNAPSHOT_TEST_PAUSE_MS=3000 make snapshot ONLY=again`: 고친 스크립트
+`CDC_SNAPSHOT_TEST_PAUSE_MS=3000 make snapshot ONLY=again`: the fixed script
 
 ```text
 ALL PASS: again
 ```
 
-같은 명령, 고치기 전의 스크립트: **실패**(기대한 결과)
+The same command with the script of before the fix: **failed** (the expected result)
 
 ```text
 FAIL  again: the slots of the source are: row_lab_slot false,row_lab_slot_snapshot_36417_1 true
 ```
 
-## Phase 7의 PR 뒤: 같은 커밋(`0455842`)의 두 CI 실행 (2026-12-25)
+## After the PR of Phase 7: two CI runs of the same commit (`0455842`) (2026-12-25)
 
-실행 51676351211(pull_request): 일곱 작업 통과. 실행 51676295041(push): `kafka-faults`, `snapshot` **실패**.
+Run 51676351211 (pull_request): seven jobs passed. Run 51676295041 (push): `kafka-faults` and `snapshot` **failed**.
 
 ```text
 FAIL  the verifier reports the Kafka sink (exit code 1): kafka topics=271 partitions=807 records=237748 events=236554 schemas=911 position=0/7FFEB30 uncommitted=643 duplicated=22 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 ahead=0 position_back=1 schema_twice=0 changed=0 unknown_topics=0
@@ -2226,13 +2228,13 @@ position_back: offset 344: 0/1FC5400 generation 8 after 0/1FC60A8 generation 7
 duplicated: faults.public.load_r3_s1 [1] offset 5: 0/1FC6070#1 again
 ```
 
-브로커의 로그(같은 실행)
+The broker's log (the same run)
 
 ```text
 [2026-12-24 22:15:44,615] INFO [Transaction Marker Channel Manager 1]: Couldn't find leader endpoint for partitions Set(faults.public.load_r3_s1-1, faults.public.orders-0, faults.checkpoint-0) while trying to send transaction markers for pg-row-cdc.faults, these partitions are likely deleted already and hence can be skipped (kafka.coordinator.transaction.TransactionMarkerChannelManager)
 ```
 
-`snapshot` 작업
+The job `snapshot`
 
 ```text
 NOTE  load: the source server could not decode the WAL of its slot (attempt 1): could not map filenumber "base/16384/16947" to relation OID; the part is run again
@@ -2243,23 +2245,23 @@ FAIL  load: the source server could not decode the WAL of its slot, 4 times
 
 ## CI
 
-| 커밋 | 내용 | 실행 | 결과 |
+| Commit | Content | Run | Result |
 |---|---|---|---|
-| `b9b259f` | PR #8의 병합(`main`) | 50727407705 | 여섯 작업 통과 |
-| `a87cf54` | Step 1 | 50757684259 | **실패**: `kafka-faults`(이벤트 1건이 Kafka에 없다). `check`, `sim`, `verify`, `faults`, `kafka-sink`는 통과 |
-| `b404170` | Step 2 | 50771112619 | **실패**: `sim`(8개 시드가 제한 시간 안에 끝나지 않았다. 시뮬레이션의 제한이 짧았다). `check`, `verify`, `faults`, `kafka-sink`, `kafka-faults`는 통과 |
-| `554a53f` | Step 2 뒤 | 50936436462 | **실패**: `kafka-sink`(`load (3)`: 이벤트 1건이 Kafka에 없다. 새 토픽의 첫 레코드). `check`, `sim`, `verify`, `faults`, `kafka-faults`는 통과 |
-| `4ce99b6` | Step 3 | 50974722487 | **실패**: `kafka-faults`(이벤트 1건이 Kafka에 없다. 새 토픽의 첫 레코드. 브로커 덤프가 남았다). `check`, `sim`, `verify`, `faults`, `kafka-sink`는 통과 |
-| `db6e406`, `6a11384` | Step 3 뒤: Kafka의 누락을 고침, README | 51023643523 | 여섯 작업 통과. `new`가 CI에서 처음 돌았다: `rounds=20 refused=0 written=5220 read=5220 missing=0`, 브로커의 거절 2,870번. `kafka-sink` 작업은 18분 14초 |
-| `011e21c` | Step 4 | 51590233090 | 여섯 작업 통과 |
-| `8dcb89f` | Step 5 | 51599609621 | 여섯 작업 통과 |
-| `4c6a5d1` | Step 6 | 51613189494 | **실패**: `sim`(20,000개 시드 중 3개: 1163813 요청과 스냅샷 사이의 이벤트 5건이 Sink에 있다, 1175831과 1179333 `made no progress`). `check`, `verify`, `faults`, `kafka-sink`, `kafka-faults`는 통과 |
-| `37ba1fe` | Step 6 뒤: 시작 검사와 열기 사이의 요청 | 51620696700 | 여섯 작업 통과 |
-| `a476d04` | Step 7 | 51643404810 | **실패**: `kafka-sink`(`snapshot`: 실행 2가 슬롯보다 먼저 끝났다. 검사의 잘못), `kafka-faults`(`snapshot`: 파이프라인이 커밋하는 사이의 요청이 거부됐다. 결함). `check`, `sim`, `verify`, `faults`는 통과 |
-| `685a148` | Step 7 뒤: 파이프라인이 커밋하는 동안의 요청 | 51649718384 | 여섯 작업 통과. `kafka-sink` 24분, `kafka-faults` 27분 |
-| `227b063`(브랜치 `v0.7-step7-review`. `v0.7-snapshot`에는 `d4b72c5`) | Step 7 뒤: 검토에서 찾은 둘 | 51652559743 | 여섯 작업 통과 |
-| `e9a2c9c` | Step 8 | 51667543874 | **실패**: `snapshot`(새 작업의 첫 실행. `again`이 스냅샷 도중에 기록을 읽었다. 검사의 잘못). 다른 여섯 작업은 통과 |
-| `11d8e86` | Step 8 뒤: `caught_up`이 테이블도 기다린다 | 51672403399 | 일곱 작업 통과. `snapshot` 작업은 6분, `kafka-sink` 24분, `kafka-faults` 27분 |
-| `0455842` | CI 결과 한 줄 | 51676351211(pull_request), 51676295041(push) | pull_request: 일곱 작업 통과. push: **실패**: `kafka-faults`(브로커가 강제 종료 뒤 트랜잭션을 표식 없이 완료했다: 이벤트 22건이 두 번, 위치 레코드가 뒤로), `snapshot`(`load`: 원본 서버가 슬롯의 WAL을 디코딩하지 못했다, 네 번 연속) |
-| `e255a1c` | PR 뒤의 기록 | 51681374822(push), 51681380574(pull_request) | push: 일곱 작업 통과. pull_request: **실패**: `snapshot`(`load: the pipeline restarted`. 설계된 재시작을 실패로 판정했다. 검사의 잘못) |
-| `832ab3c` | Step 8 뒤: `load`가 설계된 재시작을 허용한다 | 51685424465(push), 51685433314(pull_request) | 두 실행 모두 일곱 작업 통과 |
+| `b9b259f` | Merge of PR #8 (`main`) | 50727407705 | six jobs passed |
+| `a87cf54` | Step 1 | 50757684259 | **failed**: `kafka-faults` (1 event is not in Kafka). `check`, `sim`, `verify`, `faults`, `kafka-sink` passed |
+| `b404170` | Step 2 | 50771112619 | **failed**: `sim` (8 seeds did not finish within the time limit; the limit of the simulation was too short). `check`, `verify`, `faults`, `kafka-sink`, `kafka-faults` passed |
+| `554a53f` | After Step 2 | 50936436462 | **failed**: `kafka-sink` (`load (3)`: 1 event is not in Kafka; the first record of a new topic). `check`, `sim`, `verify`, `faults`, `kafka-faults` passed |
+| `4ce99b6` | Step 3 | 50974722487 | **failed**: `kafka-faults` (1 event is not in Kafka; the first record of a new topic; a broker dump was kept). `check`, `sim`, `verify`, `faults`, `kafka-sink` passed |
+| `db6e406`, `6a11384` | After Step 3: the loss in Kafka fixed, README | 51023643523 | six jobs passed. `new` ran in CI for the first time: `rounds=20 refused=0 written=5220 read=5220 missing=0`, 2,870 refusals by the broker. The job `kafka-sink` took 18 min 14 s |
+| `011e21c` | Step 4 | 51590233090 | six jobs passed |
+| `8dcb89f` | Step 5 | 51599609621 | six jobs passed |
+| `4c6a5d1` | Step 6 | 51613189494 | **failed**: `sim` (3 of 20,000 seeds: 1163813, 5 events from between the request and the snapshot are in the sink; 1175831 and 1179333, `made no progress`). `check`, `verify`, `faults`, `kafka-sink`, `kafka-faults` passed |
+| `37ba1fe` | After Step 6: a request between the start check and the opening | 51620696700 | six jobs passed |
+| `a476d04` | Step 7 | 51643404810 | **failed**: `kafka-sink` (`snapshot`: run 2 ended before the slot was made; a mistake of the check), `kafka-faults` (`snapshot`: a request made while the pipeline was committing was refused; a defect). `check`, `sim`, `verify`, `faults` passed |
+| `685a148` | After Step 7: a request while the pipeline commits | 51649718384 | six jobs passed. `kafka-sink` 24 min, `kafka-faults` 27 min |
+| `227b063` (branch `v0.7-step7-review`; `d4b72c5` on `v0.7-snapshot`) | After Step 7: the two things found in the review | 51652559743 | six jobs passed |
+| `e9a2c9c` | Step 8 | 51667543874 | **failed**: `snapshot` (the first run of the new job; `again` read the record in the middle of a snapshot; a mistake of the check). The other six jobs passed |
+| `11d8e86` | After Step 8: `caught_up` waits for the tables too | 51672403399 | seven jobs passed. The job `snapshot` took 6 min, `kafka-sink` 24 min, `kafka-faults` 27 min |
+| `0455842` | One line of CI results | 51676351211(pull_request), 51676295041(push) | pull_request: seven jobs passed. push: **failed**: `kafka-faults` (after a kill the broker completed a transaction without its markers: 22 events twice, the position record went back), `snapshot` (`load`: the source server could not decode the WAL of the slot, four times in a row) |
+| `e255a1c` | The record after the PR | 51681374822(push), 51681380574(pull_request) | push: seven jobs passed. pull_request: **failed**: `snapshot` (`load: the pipeline restarted`; a restart that is part of the design was judged a failure; a mistake of the check) |
+| `832ab3c` | After Step 8: `load` allows the restart that is part of the design | 51685424465(push), 51685433314(pull_request) | seven jobs passed in both runs |

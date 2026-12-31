@@ -1,24 +1,26 @@
-# 처음 시작하기
+# Getting started
 
-| 항목 | 기준 |
+English | [한국어](quickstart-kr.md)
+
+| Item | Description |
 |---|---|
-| 독자 | 자신의 PostgreSQL에 `cdc`를 처음 연결하는 운영자 |
-| 용도 | 빌드에서 첫 대조까지의 명령. 설정의 뜻과 장애의 절차는 `operations.md`에 있다 |
-| 확인 | `make quickstart`가 이 문서의 코드 블록을 위에서부터 그대로 실행한다. 바꾸는 것은 서버의 주소와 빌드 종류뿐이다 |
+| Reader | An operator connecting `cdc` to their own PostgreSQL for the first time |
+| Purpose | The commands from the build to the first comparison. What the settings mean and what to do about failures is in `operations.md` |
+| Verification | `make quickstart` runs the code blocks of this document as they stand, from top to bottom. Only the addresses of the servers and the kind of build are replaced |
 
-**필요한 것.** Rust 1.88 이상, C 컴파일러, make, perl(빌드), `psql`. PostgreSQL 15–19의 원본(`wal_level = logical`)과, Sink로 쓸 다른 PostgreSQL 서버 또는 Kafka 클러스터. 예의 주소 `source.example:5432`, `sink.example:5432`, `kafka.example:9092`와 비밀번호를 자신의 것으로 바꾼다.
+**What you need.** Rust 1.88 or later, a C compiler, make, perl (for the build), `psql`. A source running PostgreSQL 15–19 (`wal_level = logical`), and another PostgreSQL server or a Kafka cluster to use as the sink. Replace the example addresses `source.example:5432`, `sink.example:5432`, `kafka.example:9092` and the passwords with your own.
 
-## 1. 빌드
+## 1. Build
 
 ```sh
 cargo build --release --locked
 ```
 
-실행 파일은 `target/release/cdc`(파이프라인)와 `target/release/verifier`(대조)다.
+The executables are `target/release/cdc` (the pipeline) and `target/release/verifier` (the comparison).
 
-## 2. 원본의 준비
+## 2. Preparing the source
 
-원본의 관리자가 원본의 데이터베이스에서 실행한다. 여기서는 데이터베이스 `shop`의 테이블 둘을 전달한다.
+An administrator of the source runs this in the source's database. Here two tables of the database `shop` are delivered.
 
 ```sql source
 CREATE ROLE cdc_replicator LOGIN REPLICATION PASSWORD 'change-me-1';
@@ -28,11 +30,11 @@ CREATE PUBLICATION shop_pub FOR TABLE public.orders, public.order_items
 GRANT SELECT ON public.orders, public.order_items TO cdc_replicator, cdc_verifier;
 ```
 
-`pg_hba.conf`는 두 역할의 일반 접속과 `replication` 접속을 허용해야 한다. 슬롯은 만들지 않는다.
+`pg_hba.conf` must allow both ordinary connections and `replication` connections for the two roles. Do not create a slot.
 
-## 3. Sink의 준비
+## 3. Preparing the sink
 
-Sink 서버의 관리자가 실행한다. `shop_events`에는 이벤트가, `shop_verify`에는 대조의 작업 테이블이 들어간다.
+An administrator of the sink server runs this. `shop_events` holds the events, `shop_verify` the working tables of the comparison.
 
 ```sql sink
 CREATE ROLE cdc_sink LOGIN PASSWORD 'change-me-3';
@@ -40,9 +42,9 @@ CREATE DATABASE shop_events OWNER cdc_sink;
 CREATE DATABASE shop_verify OWNER cdc_sink;
 ```
 
-## 4. 설정
+## 4. Settings
 
-비밀번호는 소유자만 읽는 파일에 둔다.
+Keep the passwords in files that only their owner can read.
 
 ```sh
 umask 077
@@ -65,18 +67,18 @@ END
 target/release/cdc --config cdc.toml config
 ```
 
-다른 호스트의 서버에는 URL에 `?sslmode=verify-full&sslrootcert=/경로/ca.crt`를 붙인다(`operations.md` 7장).
+For a server on another host, append `?sslmode=verify-full&sslrootcert=/path/ca.crt` to the URL (`operations.md`, chapter 7).
 
-## 5. 초기화와 첫 시작
+## 5. Initialisation and first start
 
-`status`는 이때 종료 코드 1과 `attention no pipeline has started on this sink`를 낸다. 다른 `attention` 줄이 있으면 먼저 해결한다.
+At this point `status` gives exit code 1 and `attention no pipeline has started on this sink`. If there are other `attention` lines, resolve them first.
 
 ```sh
 target/release/cdc --config cdc.toml setup sink
 target/release/cdc --config cdc.toml status || true
 ```
 
-파이프라인을 시작한다. 첫 시작은 슬롯을 만들고, 이미 있던 행을 스냅샷으로 전달한 뒤 변경을 따라간다. 운영에서는 끝나면 다시 시작하는 프로세스 관리자 아래에 둔다.
+Start the pipeline. The first start creates the slot, delivers the rows that already exist as a snapshot, and then follows the changes. In production, run it under a process manager that starts it again when it ends.
 
 ```sh
 nohup target/release/cdc --config cdc.toml > cdc.log 2>&1 &
@@ -86,11 +88,11 @@ curl -fsS http://127.0.0.1:9187/health
 target/release/cdc --config cdc.toml status
 ```
 
-`/health`의 답은 `streaming`(스냅샷이 끝나지 않았으면 `snapshot`)이고, `status`의 종료 코드는 0이다.
+The answer of `/health` is `streaming` (`snapshot` if the snapshot has not finished), and the exit code of `status` is 0.
 
-## 6. 대조
+## 6. Comparison
 
-원본에 쓰기가 계속되는 동안 실행해도 된다. 종료 코드 0과 `missing=0 extra=0 different=0`이면 Sink의 이벤트로 원본의 테이블이 복원된다.
+This may be run while the source is still being written to. Exit code 0 and `missing=0 extra=0 different=0` mean that the source's tables can be rebuilt from the events in the sink.
 
 ```sh
 export VERIFIER_SLOT=shop_cdc VERIFIER_PUBLICATION=shop_pub
@@ -100,7 +102,7 @@ export VERIFIER_WORK_URL="postgresql://cdc_sink:change-me-3@sink.example:5432/sh
 target/release/verifier state --online --wait 60
 ```
 
-## 7. 이벤트 보기
+## 7. Looking at the events
 
 ```sql events
 SELECT s.table_name, e.event->>'op' AS op, count(*)
@@ -108,17 +110,17 @@ FROM row_events e JOIN row_schemas s ON s.relation_oid = e.relation_oid AND s.ve
 GROUP BY 1, 2 ORDER BY 1, 2;
 ```
 
-## 8. 멈추기
+## 8. Stopping
 
-`TERM` 신호를 받으면 하던 커밋을 마치고 끝난다. 다시 시작하면 Sink의 위치에서 이어 간다. **멈춘 동안 원본은 슬롯의 WAL을 지우지 못한다.** 더 쓰지 않을 때는 파이프라인을 멈춘 뒤 원본에서 슬롯을 지운다(9장의 끝).
+On a `TERM` signal the pipeline finishes the commit in progress and ends. When started again, it continues from the position in the sink. **While it is stopped, the source cannot remove the slot's WAL.** When you no longer use it, stop the pipeline and then drop the slot at the source (end of chapter 9).
 
 ```sh
 kill -TERM "$(cat cdc.pid)"
 ```
 
-## 9. Kafka로 전달하기
+## 9. Delivering to Kafka
 
-같은 원본을 Kafka로도 전달하려면 Sink마다 슬롯과 설정 파일을 따로 둔다. 형식은 처음에 정하며 나중에 바꿀 수 없다(`operations.md` 10장). 브로커가 셋 이상이면 `replication = 3`으로 한다.
+To deliver the same source to Kafka as well, use a separate slot and settings file for each sink. The format is chosen at the beginning and cannot be changed later (`operations.md`, chapter 10). With three or more brokers, use `replication = 3`.
 
 ```sh
 cat > kafka.toml <<'END'
@@ -141,9 +143,9 @@ target/release/cdc --config kafka.toml --once
 target/release/cdc --config kafka.toml inspect --last 1
 ```
 
-`--once`는 원본의 지금 위치까지 전달하고 끝난다. 계속 전달하려면 5장처럼 실행한다. 소비자는 `isolation.level=read_committed`로 토픽 `shop.public.orders`를 읽는다.
+`--once` delivers up to the source's current position and ends. To keep delivering, run it as in chapter 5. A consumer reads the topic `shop.public.orders` with `isolation.level=read_committed`.
 
-쓰지 않게 된 슬롯을 지운다. 지운 뒤에는 그 Sink로 이어 갈 수 없다.
+Drop the slots that are no longer used. After that, those sinks cannot be continued.
 
 ```sql source
 SELECT pg_drop_replication_slot('shop_kafka');

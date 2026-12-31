@@ -1,173 +1,175 @@
-# v1.0(Phase 10) 개발 기록
+# v1.0 (Phase 10) development log
 
-명세는 `v1.0-spec.md`다. 끝낸 Step마다 한 것, 명세와 달라진 것, 확인한 것, 실행하지 않은 것, 실수를 적는다. 결과 줄은 `results-v1.0.md`에 있다.
+English | [한국어](dev-log-v1.0-kr.md)
 
-## Step 1: 스펙 확정, 선행 확인 (2026-12-27)
+The spec is `v1.0-spec.md`. For each finished step this records what was done, what differs from the spec, what was verified, what was not run, and mistakes. The result lines are in `results-v1.0.md`.
 
-### 한 것
+## Step 1: the spec settled, prechecks (2026-12-27)
 
-- `notes/v1.0-spec.md`. 이름은 `pg-row-cdc`, 라이선스는 아직 부여하지 않기로 소유자가 정했다. 나머지 결정은 제안대로다.
-- 작업 장비를 맥북에서 맥미니로 옮겼다. 실험실의 컨테이너를 새로 만들었다.
-- 저장소의 비밀 검색과 푸시 보호를 켰다.
-- 선행 확인 다섯(`v1.0-spec.md` 8.1). 레코드의 원문은 `experiments/v10-precheck/`에 있다.
+### What was done
 
-### 선행 확인이 바꾼 설계
+- `notes/v1.0-spec.md`. The name is `pg-row-cdc`; the owner decided not to grant a licence yet. The other decisions are as proposed.
+- The working machine was moved from the MacBook to the Mac mini. The containers of the lab were created anew.
+- Secret scanning and push protection were switched on for the repository.
+- Five prechecks (`v1.0-spec.md` 8.1). The original text of the records is in `experiments/v10-precheck/`.
 
-- 이벤트에 행의 LSN을 더한다. 커밋의 LSN만 쓰면 `lsn`으로 순서를 가리는 소비자가 한 트랜잭션 안의 뒤 변경을 버릴 수 있다.
-- 스냅샷의 표식을 `<접두사>.snapshots`에 시도마다 다른 키로 남긴다.
-- 헤더에 `schema_version`을 더한다.
+### Design changed by the prechecks
 
-### 실행하지 않은 것
+- The LSN of the row is added to the event. With the LSN of the commit only, a consumer that decides the order by `lsn` can discard the later changes within one transaction.
+- The markers of a snapshot are left in `<prefix>.snapshots` with a different key for each attempt.
+- `schema_version` is added to the headers.
 
-- 이 장비에서 `make faults`, `make kafka-faults`, `make kafka-cluster`, `make snapshot`, `make ops`, `make verify`를 아직 돌리지 않았다. 코드는 CI가 통과한 `cfa3bab`과 같다.
-- Debezium의 레코드는 PostgreSQL 17에서만 봤다. `NOTHING` 테이블의 UPDATE와 DELETE는 만들지 않았다(서버가 거부한다).
+### What was not run
 
-## Step 2: 이름과 README (2026-12-27)
+- `make faults`, `make kafka-faults`, `make kafka-cluster`, `make snapshot`, `make ops` and `make verify` have not been run on this machine yet. The code is the same as `cfa3bab`, which passed CI.
+- Debezium's records were seen on PostgreSQL 17 only. UPDATE and DELETE of a `NOTHING` table were not made (the server refuses them).
 
-- README의 제목을 `pg-row-cdc`로 바꾸고, 사용 허락이 없다는 절을 더했다. 단계의 수가 Phase 7에서 멈춰 있던 첫 문단과 표를 고쳤다.
-- 저장소, 로컬 디렉터리, 컨테이너와 Compose 프로젝트의 이름은 그대로다. `Cargo.toml`의 버전은 Step 9에서 올린다.
+## Step 2: name and README (2026-12-27)
 
-## Step 3: 삭제 표식, 지정한 키 (2026-12-27)
+- The title of the README was changed to `pg-row-cdc`, and a section saying that no permission to use is granted was added. The first paragraph and the table, in which the number of phases had stopped at Phase 7, were corrected.
+- The names of the repository, the local directory, the containers and the Compose project stay as they are. The version in `Cargo.toml` is raised in Step 9.
 
-### 한 것
+## Step 3: tombstones, configured keys (2026-12-27)
 
-- `cdc_core::Encoder::encode`가 레코드의 목록을 돌려준다. 값이 없는 레코드(삭제 표식)를 허용하고, `sink-kafka`는 한 이벤트의 레코드를 같은 Kafka 트랜잭션으로 쓴다. 둘째 레코드부터 헤더 `part`가 있다.
-- 설정 둘. `sink.kafka.tombstones`(`CDC_KAFKA_TOMBSTONES`, 기본 0), `sink.kafka.keys`(`CDC_KAFKA_KEYS=스키마.테이블=컬럼+컬럼,…`). 지정한 키는 레코드의 키만 정한다. 값의 `"key"`는 식별자를 뜻하므로 `null` 그대로다.
-- **지정한 키는 바꿀 수 없다.** 위치 레코드에 `keys`를 적고, Sink가 이미 이벤트를 가진 테이블의 키가 달라지면(없던 것을 더하는 경우도) 시작을 거부한다. 스펙에는 없던 규칙이다. 허용하면 한 행의 변경이 두 파티션으로 갈라진다(I3). 지정한 키가 없으면 위치 레코드의 바이트는 v0.9와 같다.
-- `verifier kafka`: 결과 필드 `tombstones`, 손상의 종류 `tombstone_missing`, `tombstone_stray`. 표식은 같은 파티션에서 그 DELETE의 바로 다음 레코드여야 한다. 표식의 누락은 `VERIFIER_KAFKA_TOMBSTONES=1`일 때만 센다(설정이 꺼진 Sink에서는 정상이다). 지정한 키는 위치 레코드에서 읽고, 키의 값은 이벤트의 행에서 따로 계산한다.
-- `make kafka-sink`의 부분 `tombstones`, 계약 시험 하나. CI가 `v1.*` 브랜치에서도 돈다.
+### What was done
 
-### 확인한 것
+- `cdc_core::Encoder::encode` returns a list of records. A record without a value (a tombstone) is allowed, and `sink-kafka` writes the records of one event in the same Kafka transaction. From the second record on there is the header `part`.
+- Two settings: `sink.kafka.tombstones` (`CDC_KAFKA_TOMBSTONES`, default 0) and `sink.kafka.keys` (`CDC_KAFKA_KEYS=schema.table=column+column,…`). A configured key determines only the key of the record. `"key"` in the value means the replica identity, so it stays `null`.
+- **A configured key cannot be changed.** `keys` is written into the position record, and the start is refused when the key of a table that the sink already has events of differs (also when one is added where there was none). This rule was not in the spec. If it were allowed, the changes of one row would be split over two partitions (I3). Without configured keys the bytes of the position record are the same as in v0.9.
+- `verifier kafka`: the result field `tombstones`, the kinds of damage `tombstone_missing` and `tombstone_stray`. A tombstone must be the record directly after its DELETE in the same partition. Missing tombstones are counted only with `VERIFIER_KAFKA_TOMBSTONES=1` (in a sink with the setting off this is normal). The configured keys are read from the position record, and the value of the key is computed separately from the row of the event.
+- The part `tombstones` of `make kafka-sink`, one contract test. CI also runs on `v1.*` branches.
 
-조건 2(기본 형식의 바이트): 고정된 기대값의 단위 테스트가 바뀌지 않고 통과한다. 조건 1은 이 장비에서 `make check`, `make sim` 20,000 시드, `make kafka-sink`의 모든 부분까지다. 나머지는 CI에서 본다.
+### What was verified
 
-### 남는 것
+Condition 2 (the bytes of the native format): the unit tests with fixed expected values pass unchanged. Condition 1 on this machine covers `make check`, `make sim` with 20,000 seeds and all parts of `make kafka-sink`. The rest is seen in CI.
 
-- 지정한 컬럼이 행마다 유일한지 확인하지 않는다.
-- `FULL`인 테이블의 식별자가 `DEFAULT`로 바뀌면 그때부터 키는 식별자를 따른다. 지정한 컬럼과 다르면 한 행의 키가 바뀐다.
+### What remains
 
-## Step 4: Debezium 형식 (2026-12-27)
+- It is not checked whether the configured columns are unique for each row.
+- When the replica identity of a `FULL` table changes to `DEFAULT`, the key follows the replica identity from then on. If it differs from the configured columns, the key of a row changes.
 
-### 한 것
+## Step 4: the Debezium format (2026-12-27)
 
-- 크레이트 `cdc-debezium`: `cdc-core`에만 의존하는 인코더. 스키마 버전과 스냅샷의 표식은 넘겨받은 기존 인코더가 쓴다.
-- 행의 LSN을 이벤트에 더했다(`RowEvent.lsn`). 기본 형식의 레코드에는 나타나지 않는다.
-- 설정 `sink.kafka.format`. 위치 레코드에 `format`을 적으며, 기본 형식이면 적지 않는다(위치 레코드의 바이트가 v0.9와 같다). `cdc status`에 `format=`.
-- 스냅샷의 표식은 `<접두사>.snapshots`에 `<OID>/<LSN>/<순번>`을 키로 쓴다. 진행 상태를 읽는 쪽은 숫자만으로 된 키만 읽는다.
-- `experiments/debezium-compare/records.sh`, `records.py`: 한 원본을 Debezium과 `cdc`가 함께 읽고 레코드를 하나씩 비교한다. 약 50초. CI에는 넣지 않았다(이미지가 크다).
-- `make kafka-sink`의 부분 `format`(조건 5와 표식).
-- `operations.md` 10장: 설정, 타입의 표, 다른 점의 목록.
+### What was done
 
-### 비교가 고친 것
+- The crate `cdc-debezium`: an encoder that depends on `cdc-core` only. Schema versions and snapshot markers are written by the existing encoder it is handed.
+- The LSN of the row was added to the event (`RowEvent.lsn`). It does not appear in the records of the native format.
+- The setting `sink.kafka.format`. `format` is written into the position record, but not for the native format (the bytes of the position record are the same as in v0.9). `format=` in `cdc status`.
+- The snapshot markers are written to `<prefix>.snapshots` with `<OID>/<LSN>/<index>` as the key. Whoever reads the progress reads only keys that consist of digits.
+- `experiments/debezium-compare/records.sh`, `records.py`: Debezium and `cdc` read one source together and the records are compared one by one. About 50 seconds. Not put into CI (the image is large).
+- The part `format` of `make kafka-sink` (condition 5 and the markers).
+- `operations.md` section 10: the settings, the table of types, the list of differences.
 
-선행 확인의 레코드에 없던 타입과 경우를 비교에 더했고, 인코더의 다음 규칙이 틀린 것으로 나왔다.
+### What the comparison corrected
 
-- `bit(n)`, `varbit`: 끝의 0 바이트를 쓰지 않는다. `varbit(1)`은 불리언이 아니라 바이트다.
-- `timetz`의 `24:00:00+00`은 `24:00:00Z`다.
-- enum 배열은 JSON 배열이다.
-- 오지 않은 TOAST 값의 표현이 원소의 타입에 따라 다르다. `FULL`인 테이블에서는 이전 행의 값을 쓴다.
+Types and cases that were not in the records of the precheck were added to the comparison, and the following rules of the encoder turned out to be wrong.
 
-허용한 차이가 스펙 8.1의 목록보다 늘었다: Debezium이 컬럼을 빼거나 null로 쓰는 타입을 더 찾았다. 값을 잃는 쪽을 따라 하지 않고 서버의 값을 싣는다. `box`는 유일하게 Debezium이 값을 제대로 싣는데 다르게 쓰는 타입이다.
+- `bit(n)`, `varbit`: trailing 0 bytes are not written. `varbit(1)` is bytes, not a boolean.
+- `24:00:00+00` of `timetz` is `24:00:00Z`.
+- An array of an enum is a JSON array.
+- The representation of a TOAST value that did not arrive differs by the type of the element. For a `FULL` table the value of the old row is used.
 
-### 확인한 것
+The allowed differences have become more than the list in 8.1 of the spec: more types were found that Debezium leaves out as a column or writes as null. The side that loses values is not imitated; the server's value is carried. `box` is the only type that Debezium carries correctly and that is written differently.
 
-- 조건 3: 테이블 9, 레코드 59개, 목록에 없는 차이 0.
-- 조건 5: 기본 형식의 Sink를 `debezium`으로 여는 시도 셋(파이프라인, `setup sink`, `snapshot`)이 거부되고 위치 레코드와 토픽이 그대로다. 반대 방향은 파이프라인만 확인했다.
+### What was verified
 
-### 실행하지 않은 것
+- Condition 3: 9 tables, 59 records, 0 differences that are not in the list.
+- Condition 5: three attempts to open a sink of the native format with `debezium` (the pipeline, `setup sink`, `snapshot`) are refused, and the position record and the topics stay as they were. The opposite direction was verified for the pipeline only.
 
-- 비교는 PostgreSQL 17에서만 했다. `line`, `lseg`, `path`, `polygon`, `circle`은 비교하지 않았다.
-- 부하와 고장 주입은 Step 5다. 그때까지 이 형식의 누락과 중복은 확인되지 않은 상태다.
+### What was not run
 
-### 실수
+- The comparison was made on PostgreSQL 17 only. `line`, `lseg`, `path`, `polygon` and `circle` were not compared.
+- Load and fault injection are Step 5. Until then, loss and duplicates in this format are unverified.
 
-- 비교 스크립트의 첫 실행은 끝나지 않아 멈췄다. 도착을 확인하는 소비자의 제한 시간 3초가 짧아 레코드를 하나도 읽지 못했다. 오프셋과 `cdc inspect`로 바꿨다.
-- 슬롯이 활성인 것을 Debezium의 스냅샷이 끝난 것으로 보았다. 스냅샷이 읽기 전에 변경과 `TRUNCATE`가 먼저 들어가 레코드가 어긋났다. 이제 로그의 `Starting streaming`을 기다린다.
-- Step 3의 CI에서 `kafka-sink`가 실패했다. `tombstones`가 쓰는 예제 `kafka_put`을 뒤의 부분에서만 빌드했고, 이 장비에는 이전 실행이 남긴 것이 있어 드러나지 않았다. 스크립트가 시작할 때 빌드한다. 이 장비에서 통과한 것이 깨끗한 환경에서도 통과한다는 뜻은 아니다.
+### Mistakes
 
-## Step 5: `verifier`의 Debezium 해석, 부하와 고장 주입 (2026-12-27)
+- The first run of the comparison script did not finish and was stopped. The time limit of 3 seconds of the consumer that checks the arrival was too short, and it did not read a single record. It was replaced by the offsets and `cdc inspect`.
+- An active slot was taken to mean that Debezium's snapshot was finished. Changes and a `TRUNCATE` went in before the snapshot read, and the records did not match. Now the script waits for `Starting streaming` in the log.
+- `kafka-sink` failed in the CI of Step 3. The example `kafka_put` that `tombstones` uses was built only in a later part, and on this machine one left by an earlier run existed, so it did not show. The script builds it when it starts. That something passed on this machine does not mean that it passes in a clean environment.
 
-### 한 것
+## Step 5: `verifier` reads the Debezium format, load and fault injection (2026-12-27)
 
-- `apps/verifier/src/debezium.rs`: Debezium 레코드를 기본 형식의 이벤트로 되돌린다. `operations.md` 10장의 표를 보고 따로 썼으며 파이프라인의 코드를 쓰지 않는다. 되돌린 뒤의 대조(`state`, `events`, `snapshot`, `journal`, `schemas`)는 바뀌지 않았다.
-- 형식은 위치 레코드에서 읽는다. 열의 타입은 레코드에 없으므로 헤더 `oid`, `schema_version`이 가리키는 스키마 버전에서 얻는다.
-- 키가 바뀐 `UPDATE`의 두 레코드를 하나의 이벤트로 합친다. 서로 다른 파티션에 있을 수 있다. 짝이 없거나 서로 다른 키를 가리키면 결과의 새 필드 `halves`에 센다.
-- 이 형식에서만 하는 확인: `source`의 이름과 위치가 헤더, 스키마 버전과 맞는지, 한 트랜잭션 안에서 `source.lsn`이 줄지 않는지, 키가 행의 값과 같은지. 틀리면 `malformed`다.
-- `make kafka-sink`의 부분 `debezium`(타입, 일부러 만든 손상, 부하)과 `dsnapshot`(스냅샷). `FORMAT=debezium make kafka-faults`. CI의 `kafka-faults`는 두 형식으로 한 번씩 돈다.
+### What was done
 
-### 비교하지 못하는 것
+- `apps/verifier/src/debezium.rs`: turns Debezium records back into events of the native format. It was written separately from the table in `operations.md` section 10 and does not use code of the pipeline. The comparisons after that (`state`, `events`, `snapshot`, `journal`, `schemas`) are unchanged.
+- The format is read from the position record. The types of the columns are not in the records, so they are taken from the schema version that the headers `oid` and `schema_version` point to.
+- The two records of an `UPDATE` with a changed key are joined to one event. They can be in different partitions. When there is no counterpart, or the two point to different keys, it is counted in the new field `halves` of the result.
+- Checks made in this format only: whether the names and the position in `source` agree with the headers and the schema version, whether `source.lsn` does not decrease within one transaction, whether the key equals the values of the row. If not, it is `malformed`.
+- The parts `debezium` (types, damage made on purpose, load) and `dsnapshot` (the snapshot) of `make kafka-sink`. `FORMAT=debezium make kafka-faults`. `kafka-faults` in CI runs once in each of the two formats.
 
-- 원본의 텍스트가 남지 않는 타입(`timetz`, `varbit`, `money`, 실수의 배열)과 되돌리는 규칙을 만들지 않은 타입(`bit`, `point`). 이런 열이 있으면 대조를 거부한다. 차이로 보고하면 결함과 구별되지 않고, 넘어가면 확인하지 않은 것이 확인한 것으로 보인다.
-- `TRUNCATE`의 옵션. 형식에 자리가 없다.
+### What cannot be compared
 
-### 검사가 찾은 것
+- Types whose text in the source is not kept (`timetz`, `varbit`, `money`, arrays of floats) and types for which no rule to turn them back was made (`bit`, `point`). With such a column the comparison is refused. If it were reported as a difference it could not be told from a defect, and if it were passed over, something that was not verified would look verified.
+- The options of a `TRUNCATE`. The format has no place for them.
 
-- **스냅샷 표식의 키가 헤더와 달랐다.** 키에는 스냅샷의 위치가, 헤더 `lsn`에는 그보다 1 작은 이벤트의 위치가 있었다. 문서의 `<LSN>`은 어느 쪽인지 적지 않았다. 키를 헤더와 같은 값으로 고치고 문서에 적었다. Step 4의 단위 테스트는 이전 값을 기대값으로 두고 있었으므로 함께 고쳤다. 이 형식은 아직 배포되지 않았다.
-- `verifier`가 실수의 `-0`을 `0`으로 되돌렸다. `jsonb`가 부호를 지우기 때문이며, 기본 형식은 텍스트로 싣는다. `verifier`를 고쳤다. 레코드는 옳았다.
+### What the checks found
 
-## Step 6: 보안 점검 (2026-12-27)
+- **The key of the snapshot markers differed from the header.** The key had the position of the snapshot, the header `lsn` the position of the event, which is smaller by 1. `<LSN>` in the document did not say which of the two. The key was changed to the same value as the header, and this was written into the document. The unit test of Step 4 had the earlier value as its expected value and was corrected too. This format has not been released yet.
+- `verifier` turned `-0` of a float back into `0`. The reason is that `jsonb` removes the sign; the native format carries it as text. `verifier` was corrected. The records were right.
 
-결과와 남긴 것은 `security-review.md`에 있다. 여기에는 바뀐 것과 결정만 적는다.
+## Step 6: security review (2026-12-27)
 
-### 한 것
+The results and what was left are in `security-review.md`. Only the changes and the decisions are recorded here.
 
-- `deny.toml`, `make deny`, CI 작업 `deny`. CI의 액션을 커밋으로 지정했다.
-- `scripts/security.sh`, `make security`: 부분 `secrets`, `admin`, `names`, `roles`. CI에서는 `ops` 작업의 한 단계다.
-- 설정 `admin.allow_remote`. 관리 주소의 연결 수, 시간, 요청 크기의 한도.
-- 비밀번호가 드러나는 다섯 경로를 고쳤다.
-- `openssl-src`를 `400.1.0+4.1.0`에서 `400.0.3+4.0.4`로 내렸다.
-- 작업 공간 전체에 `unsafe_code = "forbid"`.
+### What was done
+
+- `deny.toml`, `make deny`, the CI job `deny`. The actions of CI were pinned to commits.
+- `scripts/security.sh`, `make security`: the parts `secrets`, `admin`, `names`, `roles`. In CI it is a step of the job `ops`.
+- The setting `admin.allow_remote`. Limits for the number of connections, the time and the size of a request of the admin address.
+- Five paths on which a password was shown were fixed.
+- `openssl-src` was lowered from `400.1.0+4.1.0` to `400.0.3+4.0.4`.
+- `unsafe_code = "forbid"` in the whole workspace.
 - `SECURITY.md`.
 
-### 결정
+### Decisions
 
-- **OpenSSL의 더 낮은 판을 골랐다.** 4.1.1을 담은 크레이트가 없고 4.0.4가 같은 날의 수정을 담고 있다. 결함이 이 프로그램에 닿지 않더라도, 알려진 취약점이 있는 판을 담고 이유를 설명하는 것보다 낫다.
-- **`cargo-deny`는 액션이 아니라 배포된 실행 파일을 체크섬으로 확인해 쓴다.** 신뢰하는 액션을 늘리지 않는다.
-- 원격 관리 주소의 거부는 v0.9의 설정과 호환되지 않는 변경이다. 스펙의 결정 7대로 1.0 전에 한다.
+- **The lower release of OpenSSL was chosen.** No crate contains 4.1.1, and 4.0.4 contains the fixes of the same day. Even if the defect does not reach this program, this is better than carrying a release with a known vulnerability and explaining why.
+- **`cargo-deny` is used not as an action but as the released executable, checked by its checksum.** The number of trusted actions is not increased.
+- Refusing a remote admin address is a change that is not compatible with the settings of v0.9. It is made before 1.0, following decision 7 of the spec.
 
-## Step 7: 호환성 범위 (2026-12-27)
+## Step 7: the compatibility range (2026-12-27)
 
-### 한 것
+### What was done
 
-- 스크립트가 원본과 Sink의 PostgreSQL 버전을 따로 받는다(`PG_SOURCE_VERSION`, `PG_SINK_VERSION`). Kafka 4.2에서 이름이 바뀐 콘솔 도구의 옵션을 브로커의 버전에 맞춘다.
-- `scripts/takeover.sh`, `make takeover`: v0.9의 `cdc`로 Sink를 만들고 부하 중에 강제 종료한 뒤 이 버전이 이어받는다. 테이블 하나를 다시 읽고, v0.9로 한 번 되돌렸다가 다시 이 버전으로 끝낸다.
-- 결과의 표와 v1.x 동안 바꾸지 않는 것은 `operations.md` 8장에 있다.
+- The scripts take the PostgreSQL versions of the source and the sink separately (`PG_SOURCE_VERSION`, `PG_SINK_VERSION`). The options of the console tools whose names changed in Kafka 4.2 are chosen by the version of the broker.
+- `scripts/takeover.sh`, `make takeover`: a sink is created with the `cdc` of v0.9, the pipeline is killed under load, and this version takes over. One table is read again, the sink is given back to v0.9 once, and this version finishes.
+- The table of results and what does not change during v1.x are in `operations.md` section 8.
 
-### 확인한 것
+### What was verified
 
-- 원본 15와 Sink 19, 원본 19와 Sink 15에서 부하의 대조, 강제 종료, 스냅샷. 엔진을 고칠 것이 없었다.
-- Kafka 3.9.2와 4.0.2에서 `make kafka-sink`의 여덟 부분(`contract setup events crash multi tombstones debezium snapshot`).
-- Rust 1.88에서 빌드와 단위 테스트.
-- v0.9의 두 Sink를 이어받은 뒤의 대조. 차이 0.
+- Source 15 with sink 19, and source 19 with sink 15: the comparison of the load, kills, the snapshot. Nothing in the engine had to be fixed.
+- Eight parts of `make kafka-sink` (`contract setup events crash multi tombstones debezium snapshot`) on Kafka 3.9.2 and 4.0.2.
+- The build and the unit tests with Rust 1.88.
+- The comparison after both sinks of v0.9 were taken over. 0 differences.
 
-### 실행하지 않은 것
+### What was not run
 
-- 섞은 버전에서 네트워크 고장, 운영 기능, Kafka Sink. 3.9.2와 4.0.2에서 고장 주입과 브로커 세 대.
-- v0.9보다 앞선 버전의 Sink. `make takeover`는 CI에 없다(이전 버전의 실행 파일이 필요하다).
+- With mixed versions: network faults, the functions for operation, the Kafka sink. With 3.9.2 and 4.0.2: fault injection and three brokers.
+- Sinks of versions before v0.9. `make takeover` is not in CI (it needs the executables of the earlier version).
 
-### 실수
+### Mistakes
 
-- 이전 브로커의 첫 실행은 `events`에서 아무 말 없이 끝났다. 엔진이 아니라 콘솔 도구의 옵션 이름 때문이었다.
-- `takeover`의 첫 판은 테이블을 다시 읽은 뒤에 저널을 비교해 실패했다. 다시 읽은 행은 `INSERT`와 `READ`에 모두 있으므로 저널은 그 전에 비교한다.
+- The first run on an earlier broker ended in `events` without any message. The reason was not the engine but the names of the options of the console tools.
+- The first version of `takeover` compared the journal after the table had been read again, and failed. Rows that were read again are in both `INSERT` and `READ`, so the journal is compared before that.
 
-## Step 8: 운영 문서 (2026-12-27)
+## Step 8: the operator's documents (2026-12-27)
 
-- `notes/quickstart.md`: 빌드에서 첫 대조, 멈추기, Kafka로 전달하기까지.
-- `scripts/quickstart.sh`, `make quickstart`: 문서의 코드 블록 11개를 뽑아 차례로 실행한다. 바꾸는 것은 주소와 빌드 종류뿐이다. 명령을 스크립트에 옮겨 적지 않았으므로 문서를 고치면 검사도 바뀐다. CI의 `ops` 작업에 넣었다.
-- README와 `operations.md`를 지금 상태에 맞췄다. README에는 Phase 8 때의 문장이 남아 있었다(현재 단계의 스펙, CI 작업의 수, 삭제 표식을 쓰지 않는다는 문장, Kafka를 브로커 한 대에서만 검증했다는 문장).
+- `notes/quickstart.md`: from the build to the first comparison, stopping, and delivering to Kafka.
+- `scripts/quickstart.sh`, `make quickstart`: takes the 11 code blocks out of the document and runs them in order. Only the addresses and the kind of build are replaced. The commands were not copied into the script, so changing the document changes the check. It was put into the job `ops` of CI.
+- The README and `operations.md` were brought to the present state. The README still had sentences from the time of Phase 8 (the spec of the current phase, the number of CI jobs, the sentence that no tombstones are written, the sentence that Kafka was verified on one broker only).
 
-## Step 9: `1.0.0-rc.1` (2026-12-27 시작)
+## Step 9: `1.0.0-rc.1` (begun 2026-12-27)
 
-- 버전을 `0.4.0`에서 `1.0.0-rc.1`로 올렸다. `0.4.0`은 Phase 4부터 바뀌지 않은 번호였다. `cdc --version`과 `cdc --help`를 더했다(전에는 없었다).
-- 전체 검사: `make check`, `deny`, `sim`(20,000 시드), `versions`(PostgreSQL 15–19의 다섯 검사, 25개), `kafka-sink`, `kafka-faults`(기본 형식, 100만 행), `kafka-cluster`, `snapshot-faults`, `disk-full`, Debezium과의 레코드 비교. 모두 통과했다. 세 묶음을 동시에 실행했다. Debezium 형식의 `kafka-faults`는 이 버전에서는 CI(10만 행)로만 실행했다. 100만 행은 Step 5의 코드로 실행했다.
-- GitHub의 비공개 취약점 신고를 켰다. `SECURITY.md`가 안내하는 방법이다.
-- 장시간 실행은 `target/rc1-bin`에 따로 둔 실행 파일로 한다. 도중에 다시 빌드해도 실행 중인 것이 바뀌지 않는다. 6시간과 72시간은 같은 실행 파일과 같은 기록을 쓰므로 6시간에 통과한 주기는 72시간에 포함된다.
-- 6시간 실행: 13주기 모두 통과했다(22,792초, 실패와 재실행 0). 운영 중 대조 52회가 모두 일치했고 중복과 뒤로 간 위치는 0이다. 같은 프로세스가 두 시간 넘게 산 구간(`steady`)에서 RSS는 15–20 MB, 파일 서술자는 17개와 38–40개로 늘지 않았다. 보통 주기의 길이는 22–45분이다.
-- 72시간 실행을 이어서 시작했다(2026-12-28 06시).
-- 72시간 실행: 145주기 모두 통과했다(259,364초. 6시간 실행의 13주기 포함). 실패, 재실행, 중단은 0이다.
-  - 대조: 운영 중 대조 580회가 모두 일치했고, 하지 못한 것은 0이다. 중복과 뒤로 간 위치는 0이다. 저널의 커밋된 트랜잭션 4,859,506개를 두 Sink에서 확인했다. 부하 생성기가 커밋의 결과를 알지 못한 것은 8개다(고장 순간의 연결 끊김).
-  - 고장: 주기마다 원본, PostgreSQL Sink의 재시작, 브로커 하나의 강제 종료, 느린 네트워크, 양쪽의 단절. 49주기에는 두 파이프라인의 강제 종료와 테이블을 다시 읽는 요청도 있었다.
-  - 자원: 새 프로세스가 스냅샷을 읽은 주기(`hard`)에서 RSS 16–30 MB, 프로세스를 그대로 둔 주기(`steady`)에서 14–18 MB(PostgreSQL)와 16–29 MB(Kafka). 29 MB는 한 번이고 같은 프로세스가 다음 주기에 20 MB였다. 파일 서술자는 17개와 38–40개, 주기 끝에 슬롯이 붙잡은 WAL은 5 MB 이하였다.
-  - 브로커 세 대에서 부하 중 강제 종료의 합계는 189회가 되었다(Phase 9의 44회와 145회). 표식 없이 완료된 트랜잭션(`operations.md` 9장)은 나타나지 않았다.
-- **72시간 실행이 말하지 않는 것.** 서버와 파이프라인은 여섯 주기마다 새로 만든다. 한 프로세스가 산 시간은 최대 2시간 17분(8,198초)이고, 한 Sink의 이벤트는 최대 약 240만 개다. 며칠 동안 한 프로세스에 쌓이는 것은 이 실행으로 확인하지 못했다. 부하는 생성기의 것이고, Kafka Sink는 기본 형식이었다(Debezium 형식의 장시간 실행은 하지 않았다). PostgreSQL은 17 한 버전이다.
-- 버전을 `1.0.0`으로 바꿨다. `1.0.0-rc.1` 뒤로 바뀐 것은 문서와 번호뿐이다.
+- The version was raised from `0.4.0` to `1.0.0-rc.1`. `0.4.0` was a number that had not changed since Phase 4. `cdc --version` and `cdc --help` were added (they did not exist before).
+- All checks: `make check`, `deny`, `sim` (20,000 seeds), `versions` (five checks on PostgreSQL 15–19, 25 in all), `kafka-sink`, `kafka-faults` (native format, 1 million rows), `kafka-cluster`, `snapshot-faults`, `disk-full`, the comparison of records with Debezium. All passed. They were run in three groups at the same time. `kafka-faults` in the Debezium format was run for this version in CI only (100,000 rows). The run with 1 million rows was made with the code of Step 5.
+- Private vulnerability reporting was switched on in GitHub. It is the way that `SECURITY.md` names.
+- The long run uses executables kept separately in `target/rc1-bin`. Building again meanwhile does not change what is running. The 6 hours and the 72 hours use the same executables and the same record, so the cycles that passed in the 6 hours are part of the 72 hours.
+- 6-hour run: all 13 cycles passed (22,792 seconds, 0 failures and repeated runs). All 52 comparisons while the source was written to matched, and duplicates and positions that went back are 0. In the stretches where the same process lived for more than two hours (`steady`), RSS was 15–20 MB and the file descriptors were 17 and 38–40, without growth. An ordinary cycle takes 22–45 minutes.
+- The 72-hour run was started as a continuation (2026-12-28, 06:00).
+- 72-hour run: all 145 cycles passed (259,364 seconds, including the 13 cycles of the 6-hour run). Failures, repeated runs and interruptions are 0.
+  - Comparison: all 580 comparisons while the source was written to matched, and 0 could not be made. Duplicates and positions that went back are 0. 4,859,506 committed transactions of the journal were verified in both sinks. For 8 transactions the load generator did not learn the result of the commit (connections cut at the moment of a fault).
+  - Faults: in each cycle a restart of the source and of the PostgreSQL sink, a kill of one broker, a slow network, and a disconnection on both sides. In 49 cycles there were also kills of both pipelines and a request to read a table again.
+  - Resources: RSS was 16–30 MB in the cycles in which a new process read the snapshot (`hard`), and 14–18 MB (PostgreSQL) and 16–29 MB (Kafka) in the cycles in which the process was left as it was (`steady`). 29 MB occurred once, and the same process had 20 MB in the next cycle. File descriptors were 17 and 38–40, and the WAL held by the slots at the end of a cycle was 5 MB or less.
+  - The total of kills under load on three brokers became 189 (44 in Phase 9 and 145). The transaction completed without its markers (`operations.md` section 9) did not appear.
+- **What the 72-hour run does not say.** The servers and the pipelines are made anew every six cycles. The longest time one process lived is 2 hours 17 minutes (8,198 seconds), and one sink has at most about 2.4 million events. What accumulates in one process over several days could not be verified with this run. The load is that of the generator, and the Kafka sink used the native format (no long run was made with the Debezium format). PostgreSQL is one version, 17.
+- The version was changed to `1.0.0`. After `1.0.0-rc.1` only documents and the number changed.

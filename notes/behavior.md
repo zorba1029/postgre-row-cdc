@@ -1,75 +1,77 @@
-# 동작 규칙과 한계
+# Rules of behaviour and limits
 
-| 항목 | 기준 |
+English | [한국어](behavior-kr.md)
+
+| Item | Description |
 |---|---|
-| 독자 | `cdc`가 전달한 이벤트를 받는 프로그램을 만들거나, 도입을 검토하는 개발자 |
-| 용도 | 무엇이 보장되고 무엇이 전달되지 않는지, 소비자가 지켜야 할 것이 무엇인지 확인한다 |
-| 다루지 않는 것 | 설정과 장애의 절차는 `operations.md`, 설계의 이유는 단계별 스펙(`v0.N-spec.md`)에 있다 |
+| Reader | A developer who writes a program that receives the events delivered by `cdc`, or who considers adopting it |
+| Purpose | Find out what is guaranteed, what is not delivered, and what a consumer has to do |
+| Not covered | Settings and procedures for failures are in `operations.md`, the reasons for the design in the spec of each phase (`v0.N-spec.md`) |
 
-**요약.** 커밋된 변경은 최소 한 번 전달되고, 이벤트마다 키 `(commit_lsn, event_index)`가 있어 중복을 알아볼 수 있다. 원본에는 아무것도 쓰지 않는다. DDL 자체는 전달하지 않으며, 기존 행을 바꾸는 DDL 뒤에는 테이블을 다시 읽어야 한다.
+**Summary.** Committed changes are delivered at least once, and every event has the key `(commit_lsn, event_index)`, by which duplicates can be recognised. Nothing is written to the source. DDL itself is not delivered, and after DDL that changes existing rows the table has to be read again.
 
-## 1. 전달과 위치
+## 1. Delivery and position
 
-- 이벤트와 체크포인트는 Sink의 한 트랜잭션으로 저장하고, 저장이 확인된 위치만 원본에 보고한다.
-- 재시작 위치는 Sink의 체크포인트가 결정한다. PostgreSQL Sink는 같은 커밋 LSN과 순번을 다시 삽입하지 않는다.
-- 트랜잭션은 원본에서 커밋된 뒤에 통째로 온다. 진행 중인 트랜잭션의 스트리밍과 2단계 커밋의 준비 단계는 쓰지 않는다.
-- 지원하지 않는 복제 메시지를 받으면 오류로 끝나며 그 트랜잭션을 확인하지 않는다.
-- 묶음은 1,000행(`CDC_BATCH_ROWS`) 또는 50 ms(`CDC_BATCH_AGE_MS`)에서, 원본 트랜잭션의 끝에 맞춰 커밋한다. PostgreSQL Sink의 트랜잭션 하나는 서버와의 왕복 2회이고, 2,000행(`CDC_SINK_INSERT_ROWS`)을 넘으면 2,000행마다 1회가 더 든다.
+- Events and checkpoint are stored in one transaction of the sink, and only positions confirmed as stored are reported to the source.
+- The checkpoint in the sink decides where a restart begins. The PostgreSQL sink does not insert the same commit LSN and index again.
+- A transaction arrives as a whole, after it has been committed at the source. Streaming of transactions in progress and the prepare phase of two-phase commit are not used.
+- When an unsupported replication message is received, the run ends with an error and that transaction is not acknowledged.
+- A batch is committed at 1,000 rows (`CDC_BATCH_ROWS`) or 50 ms (`CDC_BATCH_AGE_MS`), at the end of a source transaction. One transaction of the PostgreSQL sink takes 2 round trips to the server; above 2,000 rows (`CDC_SINK_INSERT_ROWS`), it takes 1 more for every 2,000 rows.
 
-## 2. 원본
+## 2. Source
 
-- `cdc`는 원본에 아무것도 쓰지 않는다. 복제 권한과 Publication 테이블의 `SELECT` 권한(초기 스냅샷용)만 있는 계정으로 접속한다.
-- 대상은 Publication 하나에 든 테이블 전부이고 슬롯은 하나다. 이름은 설정으로 정한다(실습 환경은 `row_lab_pub`, `row_lab_slot`).
-- `cdc`가 멈춰 있는 동안 슬롯이 WAL을 붙잡는다. 오래 멈추면 원본의 디스크가 찰 수 있다.
-- 원본이 대기 서버로 넘어가면 시작 검사가 거부한다. 이어 가는 방법은 조사만 했다([failover-report.md](failover-report.md)).
+- `cdc` writes nothing to the source. It connects with an account that has only the replication privilege and `SELECT` on the tables of the publication (for the initial snapshot).
+- It covers all tables of one publication and uses one slot. The names are settings (in the lab `row_lab_pub`, `row_lab_slot`).
+- While `cdc` is stopped, the slot holds the WAL. If it is stopped for long, the source's disk can fill up.
+- When the source fails over to a standby, the start check refuses it. How to continue has only been investigated ([failover-report.md](failover-report.md)).
 
-## 3. 이벤트의 내용
+## 3. Contents of the events
 
-- **복제 식별자.** 네 가지(`DEFAULT`, `USING INDEX`, `FULL`, `NOTHING`)를 다룬다. `FULL`은 이전 행 전체를 WAL에 남기므로 WAL 사용량이 늘 수 있다.
-- **바뀌지 않은 큰 값(TOAST).** 식별자가 `FULL`이 아닌 테이블의 UPDATE에서는 전달되지 않으며, 이벤트의 `unchanged`에 그 컬럼의 이름이 실린다.
-- **TRUNCATE.** 테이블마다 이벤트 하나로 전달한다.
-- **값.** 정수와 실수는 JSON 수, 불리언은 JSON 불리언, SQL NULL은 JSON null이다. 그 밖의 타입(`numeric`, 시각, `jsonb`, 배열 등)은 PostgreSQL의 텍스트 표현이다. `NaN`, 무한대, `-0`은 텍스트로 싣는다.
-- **스키마 변경.** 그 테이블의 다음 변경과 함께 새 스키마 버전을 기록하고, 이벤트는 `(relation_oid, schema_version)`으로 자기의 스키마를 가리킨다. DDL 자체는 전달하지 않는다.
-- **기존 행을 바꾸는 DDL.** 기본값이 있는 컬럼 추가나 컬럼 이름 변경 뒤에는 이벤트만으로 원본의 상태를 다시 만들 수 없다([v0.5-spec.md](v0.5-spec.md) 3.7). `cdc snapshot`으로 그 테이블을 다시 읽는다.
+- **Replica identity.** All four (`DEFAULT`, `USING INDEX`, `FULL`, `NOTHING`) are handled. `FULL` writes the whole previous row to the WAL, so WAL usage can grow.
+- **Large values that did not change (TOAST).** In an UPDATE of a table whose replica identity is not `FULL` they are not delivered, and the names of those columns are listed in `unchanged` of the event.
+- **TRUNCATE.** Delivered as one event per table.
+- **Values.** Integers and floating-point numbers are JSON numbers, booleans are JSON booleans, SQL NULL is JSON null. All other types (`numeric`, dates and times, `jsonb`, arrays and so on) are in PostgreSQL's text representation. `NaN`, infinities and `-0` are written as text.
+- **Schema changes.** A new schema version is recorded together with the next change of that table, and an event points to its schema with `(relation_oid, schema_version)`. DDL itself is not delivered.
+- **DDL that changes existing rows.** After a column with a default is added or a column is renamed, the state of the source cannot be rebuilt from the events alone ([v0.5-spec.md](v0.5-spec.md) 3.7). Read that table again with `cdc snapshot`.
 
-Debezium 호환 형식의 표현은 [operations.md](operations.md) 10장에 있다.
+How values are represented in the Debezium-compatible format is in [operations.md](operations.md), chapter 10.
 
-## 4. 초기 스냅샷
+## 4. Initial snapshot
 
-- 일반 테이블만 읽는다. 파티션 테이블이나 상속된 테이블이 있는 테이블, 행 필터, 컬럼 목록, 게시된 생성 컬럼이 Publication에 있으면 거부한다.
-- 슬롯 없이 처음 시작하면(실습 환경에서는 `cdc setup source --no-slot`으로 준비한다) 기존 행을 `READ` 이벤트로 전달한 뒤 변경을 잇는다. 슬롯을 먼저 만들었으면 슬롯을 만든 뒤에 커밋된 변경부터 전달한다.
-- 중단되면 끝난 테이블은 건너뛰고, 읽던 테이블은 새 스냅샷으로 처음부터 다시 읽는다.
-- 이미 쓰고 있는 Sink에서는 `cdc snapshot <스키마.테이블>…`(전체는 `--all`)로 다시 읽게 한다. 실행 중인 파이프라인은 다음 커밋이나 유휴 확인(`CDC_IDLE_CHECK_SECS`, 기본 10초)에서 `superseded`로 끝나고, 다음에 시작한 파이프라인이 그 테이블들을 읽은 뒤 스트림을 잇는다. Publication에 나중에 넣은 테이블의 기존 행이 필요할 때도 쓴다.
-- **소비자는 `SNAPSHOT_BEGIN`에서 그 테이블에 대해 가진 것을 버려야 한다.** 중단된 스냅샷이 쓴 `READ`는 Sink에 남으므로, 유효한 것은 마지막 `SNAPSHOT_BEGIN` 뒤의 것이다.
-- 스냅샷이 끝나야 변경의 전달이 시작된다. 측정한 구성에서는 Sink 쓰기가 병목이어서 읽기 연결 수(`CDC_SNAPSHOT_WORKERS`, 기본 4)가 전체 시간을 바꾸지 않는다.
+- Only plain tables are read. A publication that contains a partitioned table, a table that other tables inherit from, a row filter, a column list or published generated columns is refused.
+- On a first start without a slot (in the lab, prepare it with `cdc setup source --no-slot`), the existing rows are delivered as `READ` events and the changes follow. If the slot was created beforehand, delivery begins with the changes committed after the slot was created.
+- After an interruption, tables that are done are skipped, and the table that was being read is read again from the beginning under a new snapshot.
+- In a sink that is already in use, `cdc snapshot <schema.table>…` (`--all` for all tables) has tables read again. The running pipeline ends as `superseded` at its next commit or idle check (`CDC_IDLE_CHECK_SECS`, default 10 seconds), and the pipeline started next reads those tables and then continues the stream. Use it also when you need the existing rows of a table that was added to the publication later.
+- **At `SNAPSHOT_BEGIN` a consumer must discard what it holds of that table.** The `READ` events written by an interrupted snapshot remain in the sink, so the valid ones are those after the last `SNAPSHOT_BEGIN`.
+- Delivery of changes begins only when the snapshot has finished. In the configurations measured, writing to the sink was the bottleneck, so the number of reading connections (`CDC_SNAPSHOT_WORKERS`, default 4) does not change the total time.
 
-## 5. Kafka Sink
+## 5. Kafka sink
 
-- 엔진의 커밋 하나가 Kafka 트랜잭션 하나이며 이벤트, 새 스키마 버전, 위치 레코드를 함께 쓴다.
-- **소비자는 `isolation.level=read_committed`로 읽어야 한다.** 그렇게 읽으면 아래의 알려진 결함을 빼고 중복이 없다.
-- 이벤트는 테이블마다 `<접두어>.<스키마>.<테이블>` 토픽에 쓴다. 키는 행의 식별자다. 테이블 사이의 순서는 토픽만으로는 알 수 없다.
-- 식별자가 `FULL`이나 `NOTHING`인 테이블은 키가 없어 파티션 0만 쓴다. 키로 쓸 컬럼은 `sink.kafka.keys`로 정할 수 있다.
-- TRUNCATE와 표식 `SNAPSHOT_BEGIN`, `SNAPSHOT_END`는 모든 파티션에 하나씩 쓴다.
-- 삭제 표식(tombstone)은 `sink.kafka.tombstones`로 정한다. 기본 형식에서는 꺼져 있고 Debezium 형식에서는 켜져 있다.
-- `cdc setup sink`가 만드는 토픽은 `<접두어>.checkpoint`(위치), `<접두어>.schemas`(스키마 버전), `<접두어>.snapshots`(스냅샷의 진행 상태)다.
-- 원본 트랜잭션 하나는 Kafka 트랜잭션의 제한 시간(기본 15분) 안에 다 써져야 한다. 넘는 트랜잭션은 통과하지 못한다.
-- **알려진 결함.** 커밋 도중에 강제 종료된 브로커가 다시 뜨면서 트랜잭션을 그 표식 없이 완료로 기록한 경우가 CI에서 두 번 있었다(Kafka 4.4.0, 브로커 한 대, 복제 없음). 그 트랜잭션의 이벤트가 토픽에 두 번 쓰였고, 잃은 것은 없다. `verifier kafka`가 `duplicated`로 보고한다. 고치지 않았다([dev-log-v0.7.md](dev-log-v0.7.md), [v0.6-spec.md](v0.6-spec.md) 6장).
+- One commit of the engine is one Kafka transaction, which writes the events, new schema versions and the position record together.
+- **A consumer must read with `isolation.level=read_committed`.** Read that way, there are no duplicates, except for the known defect below.
+- Events are written to one topic per table, `<prefix>.<schema>.<table>`. The key is the row's identity. The order between tables cannot be told from the topics alone.
+- Tables whose replica identity is `FULL` or `NOTHING` have no key and use partition 0 only. The columns to use as key can be set with `sink.kafka.keys`.
+- TRUNCATE and the markers `SNAPSHOT_BEGIN` and `SNAPSHOT_END` are written once to every partition.
+- Tombstones are controlled by `sink.kafka.tombstones`. They are off in the default format and on in the Debezium format.
+- The topics that `cdc setup sink` creates are `<prefix>.checkpoint` (position), `<prefix>.schemas` (schema versions) and `<prefix>.snapshots` (progress of the snapshots).
+- One source transaction has to be written completely within the time limit of a Kafka transaction (default 15 minutes). A transaction that exceeds it does not get through.
+- **Known defect.** Twice in CI, a broker that was killed during a commit recorded the transaction as complete without its markers when it came up again (Kafka 4.4.0, one broker, no replication). The events of that transaction were written to the topic twice; nothing was lost. `verifier kafka` reports this as `duplicated`. It is not fixed ([dev-log-v0.7.md](dev-log-v0.7.md), [v0.6-spec.md](v0.6-spec.md), chapter 6).
 
-## 6. 시작, 재시작, 종료
+## 6. Start, restart, end
 
-- 시작할 때 원본과 Sink의 짝을 검사한다. Sink에 위치가 있는데 슬롯이 없거나, 슬롯이 무효화됐거나 체크포인트보다 앞서 있거나, Sink가 다른 원본의 것이거나 초기화되지 않았으면 재시도하지 않고 끝난다.
-- Sink 하나는 슬롯 하나의 것이다. 다른 슬롯 이름으로는 거부된다.
-- Sink 하나에 쓰는 `cdc`는 하나다. 나중에 Sink를 연 쪽이 남고, 밀려난 쪽은 `superseded`로 끝난다.
-- 접속이 끊기거나 상대가 응답하지 않으면 1–30초 간격으로 Sink의 체크포인트부터 다시 시작한다. 밖으로 나가는 호출에는 시간 제한이 있다(Sink 호출 30초, 시작 상태 조회와 열기 10초). 원본이 `wal_sender_timeout` 동안 아무것도 보내지 않으면 연결이 끊긴 것으로 본다.
-- 설정은 시작할 때만 읽는다.
-- 저장 형식이 Phase 4의 것(형식 1)인 Sink는 쓸 수 없다. `cdc setup sink`가 알려 주며, Sink를 비우고 슬롯을 다시 만들어야 한다.
+- At the start, the pairing of source and sink is checked. If the sink has a position but there is no slot, if the slot has been invalidated or is ahead of the checkpoint, or if the sink belongs to another source or has not been initialised, the run ends without retrying.
+- A sink belongs to one slot. It is refused under another slot name.
+- Only one `cdc` writes to a sink. The one that opened the sink last stays, and the superseded one ends as `superseded`.
+- When a connection is lost or the other side does not answer, the pipeline starts again from the sink's checkpoint, at intervals of 1–30 seconds. Calls to the outside have time limits (sink calls 30 seconds, reading the start state and opening 10 seconds). If the source sends nothing for `wal_sender_timeout`, the connection is taken for lost.
+- Settings are read at the start only.
+- A sink whose storage format is that of Phase 4 (format 1) cannot be used. `cdc setup sink` says so; the sink has to be emptied and the slot created again.
 
-## 7. 보안과 대조
+## 7. Security and comparison
 
-- PostgreSQL 접속의 TLS는 `disable`(기본), `require`, `verify-full`만 받는다. 클라이언트 인증서는 지원하지 않는다.
-- 관리 주소(`/metrics` 등)에는 인증이 없다. 로컬이 아닌 주소는 `admin.allow_remote = 1`이 있어야 연다.
-- 운영 중 대조(`verifier state --online`)는 테이블 전체를 복사하고, 그동안 그 테이블의 `TRUNCATE`와 `ALTER TABLE`이 기다린다.
+- For TLS of PostgreSQL connections only `disable` (default), `require` and `verify-full` are accepted. Client certificates are not supported.
+- The admin address (`/metrics` and others) has no authentication. An address that is not local is opened only with `admin.allow_remote = 1`.
+- The comparison while the source is written to (`verifier state --online`) copies the whole tables, and meanwhile `TRUNCATE` and `ALTER TABLE` on those tables wait.
 
-## 8. 더 볼 것
+## 8. See also
 
-확인하지 않은 구성과 남은 한계는 [operations.md](operations.md) 9장에, 단계별로 남긴 것은 [v0.4](v0.4-spec.md), [v0.5](v0.5-spec.md), [v0.6](v0.6-spec.md), [v0.7](v0.7-spec.md), [v0.8](v0.8-spec.md) 스펙의 6장에 있다.
+Configurations that were not verified and the remaining limits are in [operations.md](operations.md), chapter 9; what each phase left open is in chapter 6 of the specs [v0.4](v0.4-spec.md), [v0.5](v0.5-spec.md), [v0.6](v0.6-spec.md), [v0.7](v0.7-spec.md) and [v0.8](v0.8-spec.md).
