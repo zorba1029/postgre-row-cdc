@@ -1,45 +1,47 @@
-# 직접 해 본 시험의 기록 (Phase 5 Step 3 시점)
+# Record of a test done by hand (as of Phase 5 Step 3)
 
-- 날짜: 2026-12-19. 코드: 브랜치 `v0.5-generalization`, 커밋 `64d0f06`(Step 3)과 같은 내용.
-- 독자: 이 프로젝트를 나중에 다시 보는 사람. 용도: 터미널 두 개로 파이프라인을 직접 돌려 보고, 화면에 나온 줄이 무엇을 뜻하는지 확인한다.
-- 이 문서의 출력은 그날 실제로 나온 것이다. LSN, xid, 시각은 실행할 때마다 달라진다.
+English | [한국어](test-phase5-step3-kr.md)
 
-## 요약
+- Date: 2026-12-19. Code: branch `v0.5-generalization`, the same content as commit `64d0f06` (Step 3).
+- Reader: someone who looks at this project again later. Purpose: to run the pipeline by hand in two terminals and see what the lines on the screen mean.
+- The output in this document is what was actually printed that day. LSNs, xids and times differ from run to run.
 
-원본 서버의 `orders`에 변경을 만들면 `cdc`가 그것을 Sink 서버의 `row_events`에 JSON 이벤트로 저장한다. 손으로 만든 변경 7건과 부하 생성기의 변경 36,185건이 모두 저장됐고, `verifier`의 세 대조에서 차이가 0이었다. 이 시험으로 눈으로 확인한 것은 다음 다섯 가지다.
+## Summary
 
-1. 값이 타입을 가진다: `"id":4`, `"total_cents":1200`이 문자열이 아니라 수다.
-2. 저장되는 이벤트가 2판이다: `v`, `op`, `key`, `before`, `after`. 테이블 이름은 이벤트 안에 없다.
-3. 이벤트가 스키마의 판 `(relation_oid, version)`을 가리키고, 판은 그것을 처음 쓰는 이벤트와 같은 트랜잭션에 저장된다.
-4. 논리 메시지(`pg_logical_emit_message`)가 와도 엔진이 멈추지 않는다.
-5. 원본과 Sink가 일치한다: 빠진 것, 남는 것, 다른 것, 순서가 바뀐 것이 없다.
+When changes are made to `orders` on the source server, `cdc` stores them as JSON events in `row_events` on the sink server. The 7 changes made by hand and the 36,185 changes of the load generator were all stored, and the three comparisons of `verifier` found 0 differences. The test showed the following five things directly.
 
-## 전체 흐름
+1. Values have types: `"id":4` and `"total_cents":1200` are numbers, not strings.
+2. The stored event is of format 2: `v`, `op`, `key`, `before`, `after`. The table name is not in the event.
+3. An event points to a schema version `(relation_oid, version)`, and the version is stored in the same transaction as the first event that uses it.
+4. The engine does not stop when a logical message (`pg_logical_emit_message`) arrives.
+5. The source and the sink agree: nothing is missing, extra, different or out of order.
+
+## The whole flow
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant T2 as 터미널 2<br/>producer, psql, verifier
-    participant SRC as 원본 서버 :55472<br/>row_lab.orders
-    participant CDC as 터미널 1<br/>cdc (엔진)
-    participant SNK as Sink 서버 :55476<br/>row_events, row_schemas, row_checkpoint
+    participant T2 as Terminal 2<br/>producer, psql, verifier
+    participant SRC as Source server :55472<br/>row_lab.orders
+    participant CDC as Terminal 1<br/>cdc (engine)
+    participant SNK as Sink server :55476<br/>row_events, row_schemas, row_checkpoint
 
-    T2->>SRC: INSERT / UPDATE / DELETE (커밋)
-    SRC-->>CDC: WAL의 변경 (논리 복제, pgoutput)<br/>Relation, Begin, Insert…, Commit
-    Note over CDC: 디코더가 컬럼 타입에 따라 값을 바꾼다<br/>(int8 → 수, text → 문자열)
-    CDC->>SNK: 한 트랜잭션으로 저장<br/>(새 판이면 row_schemas) + row_events + row_checkpoint
-    SNK-->>CDC: 커밋됨
-    CDC-->>SRC: 저장이 끝난 위치를 보고 (슬롯 전진)
-    T2->>SNK: cdc inspect, psql로 조회
-    T2->>SRC: verifier: 원본과 기준 슬롯을 읽음
-    T2->>SNK: verifier: 저장된 이벤트를 읽어 비교
+    T2->>SRC: INSERT / UPDATE / DELETE (commit)
+    SRC-->>CDC: changes in the WAL (logical replication, pgoutput)<br/>Relation, Begin, Insert…, Commit
+    Note over CDC: the decoder converts values by column type<br/>(int8 → number, text → string)
+    CDC->>SNK: stored in one transaction<br/>(row_schemas if the version is new) + row_events + row_checkpoint
+    SNK-->>CDC: committed
+    CDC-->>SRC: reports the position that has been stored (the slot advances)
+    T2->>SNK: queries with cdc inspect, psql
+    T2->>SRC: verifier: reads the source and the reference slot
+    T2->>SNK: verifier: reads the stored events and compares
 ```
 
-핵심 규칙은 5번과 6번의 순서다. 원본 서버에 보고하는 위치는 Sink가 저장을 끝낸 위치뿐이다(불변식 I5). 그래서 엔진이 중간에 죽어도 저장되지 않은 변경은 다시 전달된다.
+The central rule is the order of numbers 5 and 6. The only position reported to the source server is one that the sink has finished storing (invariant I5). So even if the engine dies in the middle, changes that were not stored are delivered again.
 
-## 준비: 시험용 환경
+## Preparation: the environment of the test
 
-기본 실습 환경(55432/55436)은 쓰지 않았다. 그 Sink에는 Phase 4의 1판 이벤트가 있어서, 지금 코드의 `cdc setup`은 거기서 멈추고 지우라고 알린다. 대신 다른 포트에 별도의 Compose 프로젝트를 띄웠다.
+The default lab (55432/55436) was not used. Its sink holds events of format 1 from Phase 4, so `cdc setup` of the present code stops there and says that they are to be deleted. Instead, a separate Compose project was started on other ports.
 
 ```sh
 cd ~/fun/rust-projects/postgres-cdc/postgres-row-cdc
@@ -58,22 +60,22 @@ export PAGER=cat
 ./target/debug/cdc setup
 ```
 
-- `export` 줄은 터미널마다 실행해야 한다.
-- `cdc setup`은 원본에 테이블, publication, 슬롯, 역할을 만들고 Sink에 테이블과 체크포인트를 만든다.
-- `PAGER=cat`이 없으면 `psql`이 넓은 결과를 `less`로 보여 주고, 나오면 화면에 아무것도 남지 않는다.
+- The `export` lines have to be run in each terminal.
+- `cdc setup` creates the tables, the publication, the slot and the roles on the source, and the tables and the checkpoint in the sink.
+- Without `PAGER=cat`, `psql` shows wide results in `less`, and nothing is left on the screen after leaving it.
 
-그날 겪은 일 두 가지.
+Two things that happened that day.
 
-- 처음에 포트 55452/55456을 썼다가 `Bind for 127.0.0.1:55456 failed: port is already allocated`가 났다. 55456은 `make faults`의 프록시가 쓰는 포트다. 스크립트들이 쓰는 포트는 55433–55466 범위와 55492에 흩어져 있으므로 그 밖의 번호를 골라야 한다. 반쯤 만들어진 환경은 `docker compose -p postgres-row-cdc-55452-55456 down -v`로 지웠다.
-- `psql`이 없어서 `zsh: command not found: psql`이 났다. `brew install libpq` 후 `brew link --force libpq`로 설치했다. 설치하지 않으려면 `docker exec -i postgres-row-cdc-55472-55476-source-1 psql -U postgres -d row_lab -c "..."`처럼 컨테이너 안의 것을 쓴다.
+- Ports 55452/55456 were used first, and `Bind for 127.0.0.1:55456 failed: port is already allocated` was the result. 55456 is a port used by the proxy of `make faults`. The ports the scripts use are scattered over the range 55433–55466 and 55492, so numbers outside these have to be chosen. The half-made environment was removed with `docker compose -p postgres-row-cdc-55452-55456 down -v`.
+- `psql` was not installed, which gave `zsh: command not found: psql`. It was installed with `brew install libpq` and then `brew link --force libpq`. To do without installing it, use the one inside the container, as in `docker exec -i postgres-row-cdc-55472-55476-source-1 psql -U postgres -d row_lab -c "..."`.
 
-## 1. 엔진 실행 (터미널 1)
+## 1. Running the engine (terminal 1)
 
 ```sh
 RUST_LOG=info,sink_postgres=debug ./target/debug/cdc
 ```
 
-`sink_postgres=debug`는 행마다 `event` 줄을 보기 위한 것이다. 기본 수준(`info`)에서는 트랜잭션마다 `stored` 한 줄만 나온다.
+`sink_postgres=debug` is there to show an `event` line for each row. At the default level (`info`) only one `stored` line is printed for each transaction.
 
 ```text
 17:34:37.819  INFO stream{run=1}: cdc_engine::supervisor: consumer ready: public.orders mode=streaming start=0/197DBE8
@@ -81,18 +83,18 @@ RUST_LOG=info,sink_postgres=debug ./target/debug/cdc
 17:34:37.856 DEBUG stream{run=1}: sink_postgres::sink: sink opened generation=1 floor=0/197DBE8 tables=0
 ```
 
-| 줄 | 뜻 |
+| Line | Meaning |
 |---|---|
-| `consumer ready … start=0/197DBE8` | Sink의 체크포인트에서 읽기를 시작한다. 슬롯의 위치가 아니라 Sink의 위치가 기준이다 |
-| `stream{run=1}` | 두 Actor의 첫 번째 생애. 재시작하면 `run=2`가 된다 |
-| `sink opened generation=1` | 이 Sink를 연 첫 번째 파이프라인. 열 때마다 1씩 오르고, 커밋할 때 세대를 확인한다(Sink 하나에 파이프라인 하나) |
-| `floor=0/197DBE8` | 열 때 읽은 체크포인트. 이보다 앞에서 커밋된 트랜잭션이 다시 전달되면 쓰지 않는다 |
-| `tables=0` | 저장된 스키마 판이 아직 없다 |
+| `consumer ready … start=0/197DBE8` | Reading starts from the checkpoint of the sink. The position of the sink decides, not that of the slot |
+| `stream{run=1}` | The first life of the two actors. After a restart it is `run=2` |
+| `sink opened generation=1` | The first pipeline that opened this sink. The number goes up by 1 with each opening, and the generation is checked at commit (one pipeline per sink) |
+| `floor=0/197DBE8` | The checkpoint read at the opening. Transactions committed before it are not written when they are delivered again |
+| `tables=0` | No schema version is stored yet |
 
-## 2. 변경 만들기 (터미널 2)
+## 2. Making changes (terminal 2)
 
 ```sh
-id=$(./target/debug/producer create "서울" 1200)
+id=$(./target/debug/producer create "Seoul" 1200)
 psql "$CDC_SOURCE_ADMIN_URL" -c "UPDATE orders SET status='paid' WHERE id=$id"
 psql "$CDC_SOURCE_ADMIN_URL" -c "DELETE FROM orders WHERE id=$id"
 psql "$CDC_SOURCE_ADMIN_URL" -c "SELECT pg_logical_emit_message(true, 'lab', 'hello')"
@@ -107,60 +109,60 @@ DELETE 1
 (1 row)
 ```
 
-`producer create`는 만든 주문의 id만 표준 출력에 낸다(그래서 `id=$(...)`로 받을 수 있다). `0/19C9C28`은 논리 메시지가 WAL에 기록된 위치다.
+`producer create` prints only the id of the order it made to standard output (so it can be taken with `id=$(...)`). `0/19C9C28` is the position at which the logical message was written to the WAL.
 
-그날은 `psql`을 설치하기 전에 `producer create`를 몇 번 더 실행했기 때문에 주문이 네 개 만들어졌다.
+That day `producer create` had been run a few more times before `psql` was installed, so four orders were made.
 
-| id | 한 일 | 원본에 남은 상태 |
+| id | What was done | State left in the source |
 |---|---|---|
 | 1 | INSERT | `created` |
 | 2 | INSERT, UPDATE | `paid` |
 | 3 | INSERT | `created` |
-| 4 | INSERT, UPDATE, DELETE | 없음 |
+| 4 | INSERT, UPDATE, DELETE | none |
 
-### 터미널 1에 나온 것
+### What terminal 1 printed
 
-첫 이벤트. 스키마의 판이 만들어진다.
+The first event. The schema version is made.
 
 ```text
 17:34:58.240  INFO stream{run=1}: sink_postgres::sink: schema version table=public.orders relation=16386 version=1 first=0/19C5A28
 17:34:58.241 DEBUG stream{run=1}: sink_postgres::sink: rows sent rows=1
-17:34:58.241 DEBUG stream{run=1}: sink_postgres::sink: event op=INSERT table=public.orders commit=0/19C5A28 index=0 key=null before=null after={"customer":"서울","id":1,"note":null,"origin":null,"status":"created","total_cents":1200}
+17:34:58.241 DEBUG stream{run=1}: sink_postgres::sink: event op=INSERT table=public.orders commit=0/19C5A28 index=0 key=null before=null after={"customer":"Seoul","id":1,"note":null,"origin":null,"status":"created","total_cents":1200}
 17:34:58.244  INFO stream{run=1}: sink_postgres::sink: stored commit=0/19C5A28 xid=755 events=1 inserted=1
 ```
 
-id 4의 INSERT, UPDATE, DELETE.
+The INSERT, UPDATE and DELETE of id 4.
 
 ```text
-17:41:54.822 DEBUG … event op=INSERT table=public.orders commit=0/19C9A70 index=0 key=null before=null after={"customer":"서울","id":4,"note":null,"origin":null,"status":"created","total_cents":1200}
+17:41:54.822 DEBUG … event op=INSERT table=public.orders commit=0/19C9A70 index=0 key=null before=null after={"customer":"Seoul","id":4,"note":null,"origin":null,"status":"created","total_cents":1200}
 17:41:54.826  INFO … stored commit=0/19C9A70 xid=759 events=1 inserted=1
-17:41:54.866 DEBUG … event op=UPDATE table=public.orders commit=0/19C9B28 index=0 key=null before={"customer":"서울","id":4,"note":null,"origin":null,"status":"created","total_cents":1200} after={"customer":"서울","id":4,"note":null,"origin":null,"status":"paid","total_cents":1200}
+17:41:54.866 DEBUG … event op=UPDATE table=public.orders commit=0/19C9B28 index=0 key=null before={"customer":"Seoul","id":4,"note":null,"origin":null,"status":"created","total_cents":1200} after={"customer":"Seoul","id":4,"note":null,"origin":null,"status":"paid","total_cents":1200}
 17:41:54.870  INFO … stored commit=0/19C9B28 xid=760 events=1 inserted=1
-17:41:54.894 DEBUG … event op=DELETE table=public.orders commit=0/19C9BB8 index=0 key=null before={"customer":"서울","id":4,"note":null,"origin":null,"status":"paid","total_cents":1200} after=null
+17:41:54.894 DEBUG … event op=DELETE table=public.orders commit=0/19C9BB8 index=0 key=null before={"customer":"Seoul","id":4,"note":null,"origin":null,"status":"paid","total_cents":1200} after=null
 17:41:54.898  INFO … stored commit=0/19C9BB8 xid=761 events=1 inserted=1
 ```
 
-읽는 법.
+How to read it.
 
-| 부분 | 뜻 |
+| Part | Meaning |
 |---|---|
-| `schema version … version=1 first=0/19C5A28` | `orders`의 1판을 만들었다. `first`가 바로 아래 `stored commit=`과 같다. 판과 그 판을 처음 쓰는 이벤트가 같은 Sink 트랜잭션에 들어갔다는 뜻이다. 이후의 이벤트는 같은 판을 가리키므로 이 줄은 다시 나오지 않는다 |
-| `commit=0/19C9A70 index=0` | 이벤트의 키. 원본 트랜잭션의 커밋 위치와 그 안의 순번이다. 같은 키가 다시 오면 `ON CONFLICT DO NOTHING`으로 걸러진다 |
-| `"id":4`, `"total_cents":1200` | `int8` 컬럼의 값이 수로 실린다. Phase 4까지는 `"id":"4"`였다 |
-| `key=null` | `orders`의 복제 식별자가 `FULL`이기 때문이다. 이 경우 키 대신 `before`에 행 전체가 온다 |
-| `before`, `after` | INSERT는 `after`만, DELETE는 `before`만, UPDATE는 둘 다 |
-| `table=public.orders` | 로그에만 있다. 저장되는 이벤트에는 테이블 이름이 없고 `relation_oid`와 `schema_version` 열이 그것을 가리킨다 |
-| `stored … events=1 inserted=1` | 원본 트랜잭션 하나의 저장이 끝났다. 다시 전달된 트랜잭션이면 `inserted=0`이 된다 |
-| 메시지 뒤에 줄이 없음 | 논리 메시지는 버려진다. 버렸다는 줄은 `source_postgres`의 debug 로그(`logical message dropped`)여서 이 설정에서는 보이지 않는다. `ERROR`나 `restarting`이 없으면 정상이다 |
+| `schema version … version=1 first=0/19C5A28` | Version 1 of `orders` was made. `first` is equal to `stored commit=` just below. This means that the version and the first event that uses it went into the same sink transaction. Later events point to the same version, so this line does not appear again |
+| `commit=0/19C9A70 index=0` | The key of the event: the commit position of the source transaction and the number within it. If the same key comes again, `ON CONFLICT DO NOTHING` filters it out |
+| `"id":4`, `"total_cents":1200` | Values of `int8` columns are carried as numbers. Up to Phase 4 it was `"id":"4"` |
+| `key=null` | Because the replica identity of `orders` is `FULL`. In that case the whole row comes in `before` instead of a key |
+| `before`, `after` | INSERT has only `after`, DELETE only `before`, UPDATE both |
+| `table=public.orders` | Only in the log. The stored event has no table name; the columns `relation_oid` and `schema_version` point to it |
+| `stored … events=1 inserted=1` | One source transaction has been stored. For a transaction that is delivered again it is `inserted=0` |
+| No line after the message | Logical messages are dropped. The line that says so is in the debug log of `source_postgres` (`logical message dropped`), so it is not visible with these settings. If there is no `ERROR` or `restarting`, this is normal |
 
-## 3. 저장된 것 보기 (터미널 2)
+## 3. Looking at what was stored (terminal 2)
 
 ```sh
 ./target/debug/cdc inspect
 ```
 
 ```text
-0/19C5A28 #0 public.orders v1 {"v": 2, "op": "INSERT", "key": null, "after": {"id": 1, "note": null, "origin": null, "status": "created", "customer": "서울", "total_cents": 1200}, "before": null}
+0/19C5A28 #0 public.orders v1 {"v": 2, "op": "INSERT", "key": null, "after": {"id": 1, "note": null, "origin": null, "status": "created", "customer": "Seoul", "total_cents": 1200}, "before": null}
 0/19C9458 #0 public.orders v1 {"v": 2, "op": "INSERT", "key": null, "after": {"id": 2, …}, "before": null}
 0/19C9548 #0 public.orders v1 {"v": 2, "op": "UPDATE", "key": null, "after": {"id": 2, … "status": "paid", …}, "before": {"id": 2, … "status": "created", …}}
 0/19C9610 #0 public.orders v1 {"v": 2, "op": "INSERT", "key": null, "after": {"id": 3, …}, "before": null}
@@ -169,7 +171,7 @@ id 4의 INSERT, UPDATE, DELETE.
 0/19C9BB8 #0 public.orders v1 {"v": 2, "op": "DELETE", "key": null, "after": null, "before": {"id": 4, … "status": "paid", …}}
 ```
 
-7줄이다(INSERT 4, UPDATE 2, DELETE 1). 줄의 구성은 `커밋 위치 #순번 테이블 v판 이벤트`이고, `public.orders v1`은 `row_schemas`와 조인해서 붙인 것이다. JSON 안의 키 순서가 로그와 다른 것은 `jsonb`가 키를 자기 순서로 저장하기 때문이다.
+There are 7 lines (INSERT 4, UPDATE 2, DELETE 1). A line consists of `commit position #number table v<version> event`, and `public.orders v1` was added by a join with `row_schemas`. The keys in the JSON are in another order than in the log because `jsonb` stores keys in its own order.
 
 ```sh
 psql "$CDC_SINK_URL" -c "SELECT relation_oid, version, table_name, replica_identity, first_commit_lsn FROM row_schemas"
@@ -181,7 +183,7 @@ psql "$CDC_SINK_URL" -c "SELECT relation_oid, version, table_name, replica_ident
         16386 |       1 | orders     | f                | 0/19C5A28
 ```
 
-`columns` 열에는 여섯 컬럼이 테이블의 순서대로 기록돼 있다(`-x`를 주고 `jsonb_pretty(columns)`로 보면 읽기 쉽다).
+The column `columns` holds the six columns in the order of the table (it is easier to read with `-x` and `jsonb_pretty(columns)`).
 
 | name | type | type_oid | key |
 |---|---|---|---|
@@ -192,7 +194,7 @@ psql "$CDC_SINK_URL" -c "SELECT relation_oid, version, table_name, replica_ident
 | note | text | 25 | true |
 | origin | text | 25 | true |
 
-모든 컬럼의 `key`가 `true`인 것은 식별자가 `FULL`일 때 서버가 그렇게 표시하기 때문이다. 그래서 이벤트의 `key`를 정할 때는 이 표시가 아니라 `replica_identity`(`f`)를 본다.
+The `key` of every column is `true` because the server marks them so when the identity is `FULL`. For this reason the `key` of an event is decided by `replica_identity` (`f`), not by this mark.
 
 ```sh
 psql "$CDC_SINK_URL" -c "SELECT commit_lsn, event_index, xid, schema_version, commit_time, event->>'op' AS op FROM row_events ORDER BY 1, 2"
@@ -210,10 +212,10 @@ psql "$CDC_SINK_URL" -c "SELECT commit_lsn, event_index, xid, schema_version, co
  0/19C9BB8  |           0 | 761 |              1 | 2026-12-19 08:41:54.887175+00 | DELETE
 ```
 
-- `xid` 755–761은 엔진 로그의 `stored … xid=`와 같다.
-- `commit_time`은 원본에서 그 트랜잭션이 커밋된 시각이다(UTC). 첫 줄 `08:34:58.235`는 한국 시간 17:34:58.235이고, 엔진이 `stored`를 찍은 것은 17:34:58.244다. 차이 약 9 ms가 그 이벤트의 전달 지연이다.
+- The `xid` values 755–761 are the same as `stored … xid=` in the engine's log.
+- `commit_time` is the time at which the transaction was committed on the source (UTC). `08:34:58.235` in the first line is 17:34:58.235 Korean time, and the engine printed `stored` at 17:34:58.244. The difference of about 9 ms is the delivery latency of that event.
 
-## 4. 검증 (터미널 2)
+## 4. Verification (terminal 2)
 
 ```sh
 ./target/debug/verifier reference start
@@ -224,35 +226,35 @@ sleep 3
 ./target/debug/verifier journal /tmp/journal.jsonl
 ```
 
-`verifier`는 저장된 이벤트를 서로 다른 세 기준과 비교한다. 파이프라인과 코드를 공유하지 않는다.
+`verifier` compares the stored events with three different references. It shares no code with the pipeline.
 
 ```mermaid
 flowchart LR
-    subgraph 원본 서버
-        O[(orders<br/>현재 상태)]
-        R[기준 슬롯<br/>test_decoding]
+    subgraph Source server
+        O[(orders<br/>current state)]
+        R[reference slot<br/>test_decoding]
     end
-    J[/journal.jsonl<br/>producer load의 기록/]
-    subgraph Sink 서버
+    J[/journal.jsonl<br/>written by producer load/]
+    subgraph Sink server
         E[(row_events)]
     end
-    E -- "이벤트를 차례로 적용해<br/>테이블을 다시 만든다" --> S{{state}}
+    E -- "applies the events in order<br/>and rebuilds the table" --> S{{state}}
     O --> S
-    R -- "서버가 따로 디코딩한 변경" --> V{{events}}
+    R -- "changes decoded separately by the server" --> V{{events}}
     E --> V
-    J -- "커밋·롤백의 기록" --> W{{journal}}
+    J -- "record of commits and rollbacks" --> W{{journal}}
     E --> W
 ```
 
-| 대조 | 기준 | 잡아내는 것 |
+| Comparison | Reference | What it catches |
 |---|---|---|
-| `state` | 원본 테이블의 현재 상태 | 최종 결과가 달라지는 누락, 중복, 값의 차이 |
-| `events` | 같은 WAL을 서버가 `test_decoding`으로 디코딩한 것 | 건별 누락, 추가, 값의 차이, 순서 |
-| `journal` | 부하 생성기가 적은 각 트랜잭션의 결과 | 커밋된 것이 없거나 두 번 있음, 롤백된 것이 있음 |
+| `state` | The current state of the source's table | Omissions, duplicates and differing values that change the final result |
+| `events` | The same WAL decoded by the server with `test_decoding` | For each change: omissions, additions, differing values, order |
+| `journal` | The outcome of each transaction as written by the load generator | Something committed is absent or present twice, something rolled back is present |
 
-`reference start`를 부하보다 먼저 실행하는 이유는, 기준 슬롯이 만들어진 뒤의 변경만 서버가 보관하기 때문이다.
+`reference start` is run before the load because the server keeps only the changes made after the reference slot was created.
 
-### 터미널 2의 결과
+### The result in terminal 2
 
 ```text
 reference slot=verifier_reference from=0/19C9DD0
@@ -265,21 +267,21 @@ events from=0/19C9DD0 upto=0/2131860 reference_transactions=243 reference_events
 journal transactions=279 committed=243 rolled_back=36 unknown=0 missing=0 duplicated=0 rolled_back_present=0 undone_present=0 statement_rows=0 unrecorded=0
 ```
 
-`INFO`로 시작하는 줄은 표준 오류의 로그이고, 나머지는 표준 출력의 결과 줄이다. 스크립트는 결과 줄의 `필드=값`만 읽는다.
+The lines that begin with `INFO` are the log on standard error; the others are the result lines on standard output. Scripts read only `field=value` of the result lines.
 
-| 줄 | 뜻 |
+| Line | Meaning |
 |---|---|
-| `load` | 세션 3개가 100개씩, 300개 트랜잭션을 5.9초에 실행했다. 커밋 264, 롤백 36. `unknown=0`은 결과를 알 수 없는 트랜잭션이 없다는 뜻이다. `failed=1`은 실패한 문장이 하나 있었다는 뜻이고, 그 트랜잭션의 결과도 기록대로 판정됐다 |
-| `state` | 이벤트 36,192개로 다시 만든 테이블이 35,716행이고 원본도 35,716행이다. 빠진 행, 남는 행, 다른 행이 없다 |
-| `events` | 기준 243개 트랜잭션·36,185개 변경과 Sink의 것이 수가 같고, 빠진 것·남는 것·다른 것·순서가 바뀐 것이 없다 |
-| `journal` | 커밋된 243개는 Sink에 한 번씩 있고(`missing=0 duplicated=0`), 롤백된 36개는 없다(`rolled_back_present=0`). 세이브포인트로 되돌린 문장의 행도 없다(`undone_present=0`) |
+| `load` | 3 sessions with 100 each ran 300 transactions in 5.9 seconds. 264 committed, 36 rolled back. `unknown=0` means that there is no transaction whose outcome is not known. `failed=1` means that one statement failed, and the outcome of its transaction was judged as recorded too |
+| `state` | The table rebuilt from 36,192 events has 35,716 rows, and the source has 35,716 rows too. No row is missing, extra or different |
+| `events` | The 243 transactions and 36,185 changes of the reference and those of the sink are equal in number, and nothing is missing, extra, different or out of order |
+| `journal` | The 243 committed ones are in the sink once each (`missing=0 duplicated=0`), and the 36 rolled back ones are not (`rolled_back_present=0`). The rows of statements undone with a savepoint are not there either (`undone_present=0`) |
 
-숫자가 서로 다른 두 곳.
+Two places where the numbers differ.
 
-- **36,192와 36,185.** `state`는 Sink의 모든 이벤트를 쓰고, `events`는 `reference start` 이후의 구간(`from=0/19C9DD0`)만 본다. 차이 7은 그 전에 손으로 만든 이벤트다.
-- **커밋 264와 243.** `load`의 21개 트랜잭션은 `orders`에 표지 행을 남기지 않아 `journal`의 대조 대상이 아니다. 전체도 300과 279로 같은 21만큼 다르고, 243은 `events`의 기준 트랜잭션 수와 같다.
+- **36,192 and 36,185.** `state` uses every event in the sink, and `events` looks only at the range after `reference start` (`from=0/19C9DD0`). The difference of 7 is the events made by hand before that.
+- **264 commits and 243.** 21 transactions of `load` leave no marker row in `orders` and are not compared by `journal`. The totals, 300 and 279, differ by the same 21, and 243 is equal to the number of reference transactions of `events`.
 
-### 그동안 터미널 1
+### Terminal 1 in the meantime
 
 ```text
 17:51:21.386 DEBUG … event op=INSERT table=public.orders commit=0/21312E8 index=4 key=null before=null after={"customer":"c1","id":1001000000020189,"note":null,"origin":"r1.s1.t99.n4","status":"created","total_cents":81909}
@@ -288,13 +290,13 @@ journal transactions=279 committed=243 rolled_back=36 unknown=0 missing=0 duplic
 17:51:21.392  INFO … stored commit=0/21312E8 xid=1531 events=7 inserted=7
 ```
 
-- 세 줄의 `commit=`이 같다. 한 원본 트랜잭션의 변경이고, `index`가 그 안의 순서다. `stored … events=7`이 그 트랜잭션 전체다.
-- `origin`의 `r1.s1.t99.n4`는 부하 생성기가 행에 적는 출처다: 실행 1, 세션 1, 트랜잭션 99, 문장 4. `journal` 대조가 이것으로 행과 트랜잭션을 잇는다.
-- `1001000000020189` 같은 큰 `bigint`도 수로 실린다.
+- The three lines have the same `commit=`. They are changes of one source transaction, and `index` is the order within it. `stored … events=7` is that whole transaction.
+- `r1.s1.t99.n4` in `origin` is the origin that the load generator writes into a row: run 1, session 1, transaction 99, statement 4. The `journal` comparison uses it to connect rows with transactions.
+- A large `bigint` such as `1001000000020189` is carried as a number too.
 
-## 5. 엔진 끝내기 (터미널 1)
+## 5. Ending the engine (terminal 1)
 
-터미널 1에서 Ctrl-C를 눌렀다.
+Ctrl-C was pressed in terminal 1.
 
 ```text
 17:51:21.392  INFO stream{run=1}: sink_postgres::sink: stored commit=0/21312E8 xid=1531 events=7 inserted=7
@@ -302,14 +304,14 @@ journal transactions=279 committed=243 rolled_back=36 unknown=0 missing=0 duplic
 18:01:34.288  INFO stream{run=1}: cdc_engine::supervisor: consumer stopped
 ```
 
-| 줄 | 뜻 |
+| Line | Meaning |
 |---|---|
-| `stop requested; storing what was received` | 종료 신호를 받았다. 새 변경을 읽는 것을 멈추고, 이미 받은 것을 Sink에 저장한다 |
-| `consumer stopped` | 저장과 위치 보고를 마치고 두 Actor가 끝났다. 종료 코드는 0이다 |
+| `stop requested; storing what was received` | The signal to end was received. The engine stops reading new changes and stores in the sink what it has already received |
+| `consumer stopped` | Storing and reporting the position are finished and the two actors have ended. The exit code is 0 |
 
-엔진은 신호를 받고 바로 죽지 않고 정리한 뒤 끝난다. 두 줄의 시각이 같은 것은 저장할 것이 남아 있지 않았기 때문이다. 마지막 `stored`가 17:51이었고 그 뒤 10분 동안 원본에 변경이 없었다.
+The engine does not die at once on the signal; it finishes its work first and then ends. The two lines have the same time because nothing was left to store. The last `stored` was at 17:51, and there was no change on the source in the 10 minutes after it.
 
-이렇게 끝난 뒤에는 원본의 슬롯 위치와 Sink의 체크포인트가 같아야 한다(`make verify`의 `graceful stop` 검사가 보는 조건). 터미널 2에서 확인했다.
+After such an end, the slot position on the source and the checkpoint of the sink must be equal (the condition that the `graceful stop` check of `make verify` looks at). This was checked in terminal 2.
 
 ```sh
 psql "$CDC_SOURCE_ADMIN_URL" -c "SELECT confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name='row_lab_slot'"
@@ -326,37 +328,37 @@ psql "$CDC_SINK_URL" -c "SELECT end_lsn, generation, owner FROM row_checkpoint"
  0/2144B20 |          1 | 18f29aaf04099b70-37269
 ```
 
-두 값이 `0/2144B20`으로 같다.
+The two values are equal: `0/2144B20`.
 
-| 값 | 뜻 |
+| Value | Meaning |
 |---|---|
-| `confirmed_flush_lsn` | 엔진이 원본 서버에 "여기까지 저장했다"고 보고한 위치. 서버는 이보다 앞의 WAL을 지워도 된다 |
-| `end_lsn` | Sink가 이벤트와 같은 트랜잭션으로 저장한 체크포인트. 다음 실행은 여기서 시작한다 |
-| `generation` | 이 Sink를 연 횟수. 엔진을 다시 실행하면 2가 된다 |
-| `owner` | 이 Sink를 연 엔진 프로세스가 정한 이름. 다른 파이프라인이 Sink를 열면 이 값이 바뀌고, 먼저 있던 쪽은 커밋할 때 그것을 알아차리고 `superseded`로 끝난다 |
+| `confirmed_flush_lsn` | The position that the engine reported to the source server as "stored up to here". The server may delete the WAL before it |
+| `end_lsn` | The checkpoint that the sink stored in the same transaction as the events. The next run starts here |
+| `generation` | How many times this sink was opened. When the engine is run again it becomes 2 |
+| `owner` | The name chosen by the engine process that opened this sink. When another pipeline opens the sink this value changes, and the earlier one notices it at its commit and ends as `superseded` |
 
-위치가 마지막 이벤트(`0/21312E8`)보다 뒤에 있는 것도 정상이다. 부하가 끝난 뒤에도 원본의 WAL은 조금씩 늘어난다(`verifier`의 기준 슬롯 작업, 서버의 체크포인트 등). `orders`에 변경이 없는 동안에는 엔진이 서버의 keepalive를 받아 최대 10초에 한 번씩 위치만 전진시킨다. 그래서 테이블이 조용해도 슬롯이 WAL을 붙잡아 두지 않는다.
+It is also normal that the position lies after the last event (`0/21312E8`). The WAL of the source keeps growing a little after the load has ended (the work of the `verifier`'s reference slot, the server's checkpoints and so on). While there is no change to `orders`, the engine receives the server's keepalives and advances only the position, at most once every 10 seconds. So the slot does not hold back the WAL even when the table is quiet.
 
-## 6. 재시작 뒤의 판 (이날은 실행하지 않음)
+## 6. The version after a restart (not run that day)
 
-엔진을 다시 실행한 뒤, 주문을 하나 더 만든다.
+Run the engine again, then make one more order.
 
 ```sh
-./target/debug/producer create "부산" 500
+./target/debug/producer create "Busan" 500
 psql "$CDC_SINK_URL" -c "SELECT relation_oid, version, first_commit_lsn FROM row_schemas"
 ```
 
-기대하는 것: 엔진의 첫 부분이 `sink opened generation=2 … tables=1`이고 `schema version` 줄이 나오지 않으며, `row_schemas`는 여전히 1판 하나다. 다시 연 Sink가 저장된 판을 읽어 이어 가기 때문이다. 이 경로는 `make verify`의 `schema` 검사가 충돌 12회 뒤에 확인한다.
+What is expected: the engine's first lines contain `sink opened generation=2 … tables=1`, no `schema version` line appears, and `row_schemas` still has version 1 only. The reopened sink reads the stored version and goes on from it. This path is verified by the `schema` check of `make verify` after 12 crashes.
 
-## 7. 정리
+## 7. Cleaning up
 
-엔진이 끝난 상태에서 실행한다. 이 시험용 환경과 그 데이터만 지워진다.
+Run this when the engine has ended. Only this test environment and its data are deleted.
 
 ```sh
 docker compose -p postgres-row-cdc-55472-55476 down -v
 ```
 
-## 이 시험이 보여 주지 않는 것
+## What this test does not show
 
-- 장애 상황(엔진의 충돌, 서버 재시작, 네트워크 단절)은 `make verify`와 `make faults`가 다룬다.
-- `orders` 이외의 테이블, 다른 복제 식별자, TRUNCATE, 스키마 변경은 Step 4와 5의 범위다. 지금의 엔진은 `orders` 외의 테이블의 변경에서 멈춘다. 다른 타입의 값을 눈으로 보려면 테이블을 publication에 넣고, 엔진을 끈 채 `./target/debug/cdc tap --once`를 쓴다(저장 없이 이벤트만 보여 준다).
+- Failures (a crash of the engine, a server restart, a network interruption) are covered by `make verify` and `make faults`.
+- Tables other than `orders`, other replica identities, TRUNCATE and schema changes belong to Steps 4 and 5. The present engine stops at a change of a table other than `orders`. To see values of other types, add the table to the publication and use `./target/debug/cdc tap --once` while the engine is off (it only shows the events and stores nothing).

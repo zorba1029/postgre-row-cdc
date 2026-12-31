@@ -1,130 +1,132 @@
-# Kafka에서의 Sink 계약 실험 보고서 (Phase 4 Step 5)
+# Report on the experiment with the sink contract on Kafka (Phase 4 Step 5)
 
-| 항목 | 기준 |
+English | [한국어](kafka-contract-report-kr.md)
+
+| Item | Basis |
 |---|---|
-| 독자 | 프로젝트 소유자, Phase 6(Kafka Sink)을 구현하는 개발자 |
-| 용도 | Sink 계약 S1–S6이 Kafka에서 성립하는지, 계약과 엔진에서 무엇을 고쳐야 하는지 판단한다 |
-| 수준 | 설계. 설정값과 코드는 `experiments/kafka-contract/`에 있다 |
-| 상위 문서 | `v0.4-spec.md` 3.2, 3.9, 완료 조건 11, 12 |
-| 환경 | Apache Kafka 4.3.1(KRaft, 브로커 1대, 컨테이너), rdkafka 0.40.0(librdkafka 2.16.0), 한 장비 |
-| 실행 | `make kafka-contract` (`experiments/kafka-contract/run.sh`) |
-| 상태 | 완료(2026-12-19). 모든 시나리오가 파티션 1개와 3개에서 한 번의 실행으로 통과했다. 본문의 수치는 그 실행의 값이다 |
+| Reader | The owner of the project, the developer who implements Phase 6 (the Kafka sink) |
+| Purpose | To judge whether the sink contract S1–S6 holds on Kafka, and what has to be corrected in the contract and in the engine |
+| Level | Design. Setting values and code are in `experiments/kafka-contract/` |
+| Parent document | `v0.4-spec.md` 3.2, 3.9, completion conditions 11, 12 |
+| Environment | Apache Kafka 4.3.1 (KRaft, one broker, a container), rdkafka 0.40.0 (librdkafka 2.16.0), one machine |
+| Execution | `make kafka-contract` (`experiments/kafka-contract/run.sh`) |
+| Status | Done (2026-12-19). Every scenario passed in a single run with 1 partition and with 3. The figures in the text are the values of that run |
 
-## 1. 결론
+## 1. Conclusion
 
-**계약 S1–S6은 Kafka의 트랜잭션으로 성립한다. 다만 S6의 문구와 `Connector::open`의 규칙을 고쳐야 했고, 고친 내용을 `cdc-core`, 시뮬레이션, `PgSink`에 반영했다.**
+**The contract S1–S6 holds with the transactions of Kafka. However, the wording of S6 and the rule of `Connector::open` had to be corrected, and the corrections were carried into `cdc-core`, the simulation and `PgSink`.**
 
-- 파이프라인의 커밋 하나를 Kafka 트랜잭션 하나로 만들고, 이벤트와 위치를 그 안에 함께 쓴다. 커밋된 메시지만 읽는 소비자에게는 중복도 누락도 없었다.
-- 브로커는 옛 쓰는 쪽의 커밋을 확실히 막는다. 그러나 그쪽에 돌려주는 오류로는 "밀려났다"를 판정할 수 없었다. Sink에 보유자 기록을 따로 두고 그것으로 판정한다.
-- 시작 검사와 `open` 사이에 다른 엔진이 위치를 옮기면 이벤트가 두 번 커밋됐다. `open`이 유일한 쓰는 쪽이 된 뒤에 위치를 다시 비교해야 한다.
-- Phase 6에 넘기는 제약이 세 가지 있다: 트랜잭션 제한 시간, 1,000행 묶음 상한, 위치를 읽는 방법(6장).
+- One commit of the pipeline is made one Kafka transaction, and the events and the position are written in it together. For a consumer that reads committed messages only there were neither duplicates nor missing events.
+- The broker reliably blocks the commit of an old writer. But the error it returns to that side could not be used to judge "it was superseded". The sink keeps a separate record of the holder, and that record is what is judged by.
+- When another engine moved the position between the start check and `open`, events were committed twice. The position has to be compared again after `open` has become the only writer.
+- There are three constraints that are handed to Phase 6: the transaction time limit, the batch limit of 1,000 rows, and the way the position is read (chapter 6).
 
-## 2. 실험의 구성
+## 2. Setup of the experiment
 
-엔진(`cdc-engine`)은 그대로 쓰고 Source와 Sink만 바꿨다.
+The engine (`cdc-engine`) was used as it is, and only the source and the sink were replaced.
 
-| 구성 요소 | 내용 |
+| Component | Content |
 |---|---|
-| Source | 결정적 생성기. 트랜잭션 수, 트랜잭션당 행 수, 행 크기, 간격을 받는다. PostgreSQL은 쓰지 않는다 |
-| Sink | `KafkaSink`. 이벤트는 이벤트 토픽에, 위치는 `<토픽>.checkpoint`(파티션 1개, compact)에 쓴다. 파티션은 행의 id로 정한다 |
-| 한 명 보장 | 고정된 `transactional.id`와 `init_transactions`, 그리고 위치 레코드에 함께 쓰는 보유자 기록(세대 번호, 소유자) |
-| 판정 | 토픽을 처음부터 읽는 검사기. 커밋된 것만 읽는 소비자와 모두 읽는 소비자의 결과를 따로 낸다 |
+| Source | A deterministic generator. It takes the number of transactions, the rows per transaction, the row size and the interval. PostgreSQL is not used |
+| Sink | `KafkaSink`. Events are written to the event topic, the position to `<topic>.checkpoint` (1 partition, compact). The partition is chosen by the id of the row |
+| Guarantee of a single writer | A fixed `transactional.id` and `init_transactions`, and a record of the holder written together with the position record (generation number, owner) |
+| Judgement | A checker that reads the topic from the beginning. It gives the results of a consumer that reads committed messages only and of one that reads everything separately |
 
-## 3. 계약별 결과
+## 3. Results by contract
 
-| 계약 | 결과 | 근거 |
+| Contract | Result | Grounds |
 |---|---|---|
-| S1 커밋의 내구성 | 성립 | 확인된 커밋 278건 뒤 브로커를 강제 종료했다. 재시작 뒤 확인된 위치까지 빠진 이벤트가 없다 |
-| S2 묶음의 원자성 | 성립 | 15만 건을 쓰는 도중 파이프라인을 강제 종료했다. 148,708건이 토픽에 남았으나 커밋된 것으로 보이는 것은 0건이다. 재시작 뒤 모든 이벤트가 한 번씩 커밋됐다 |
-| S3, S5 상태 읽기 | 성립 | 토픽이 없거나 비어 있으면 "초기화되지 않음"으로 읽히고 실행이 거부된다. 실행 뒤에는 체크포인트 토픽의 마지막 커밋 레코드가 위치다 |
-| S4 식별 가능한 중복 | 성립 | 커밋되지 않은 것까지 읽으면 6,296건이 두 번 있다. 사본은 내용이 같고, 키별 첫 번째만 남기면 30만 건이 순서대로다 |
-| S6 쓰는 쪽은 하나 | 고친 문구로 성립 | 4장 |
-| 버림(`discard`) | 성립 | 버린 1,000건은 중단된 트랜잭션으로 토픽에 남는다. 커밋된 것만 읽는 소비자에게는 보이지 않는다 |
+| S1 durability of a commit | Holds | The broker was killed after 278 confirmed commits. After the restart no event up to the confirmed position is missing |
+| S2 atomicity of a batch | Holds | The pipeline was killed while it was writing 150,000 events. 148,708 were left in the topic, but 0 of them are visible as committed. After the restart every event was committed once |
+| S3, S5 reading the state | Holds | If the topic does not exist or is empty, it is read as "not initialised" and the run is refused. After a run the last committed record of the checkpoint topic is the position |
+| S4 identifiable duplicates | Holds | Read including what is not committed, 6,296 events are there twice. The copies have the same content, and when only the first of each key is kept, the 300,000 events are in order |
+| S6 a single writer | Holds with the corrected wording | Chapter 4 |
+| Discarding (`discard`) | Holds | The 1,000 discarded events stay in the topic as an aborted transaction. They are not visible to a consumer that reads committed messages only |
 
-S2에서 브로커를 강제 종료한 경우(120만 건, 2초 뒤 종료, 3초 뒤 시작)에는 파이프라인이 재시작 없이 이어 갔고, 모든 이벤트가 한 번씩 커밋됐다.
+When the broker was killed in S2 (1.2 million events, killed after 2 seconds, started after 3 seconds), the pipeline went on without a restart, and every event was committed once.
 
-커밋 호출을 기다리다 포기한 경우(3회)에는 파이프라인이 3회 재시작했고 중복이 없었다. 포기한 호출이 나중에 끝나는 경우는 시뮬레이션에 없다. Step 7에서 넣는다.
+When waiting for the commit call was given up (3 times), the pipeline restarted 3 times and there were no duplicates. The case where a call that was given up finishes later is not in the simulation. It is added in Step 7.
 
-## 4. 계약을 고친 두 가지
+## 4. The two corrections of the contract
 
-### 4.1 밀려난 쪽이 받는 오류는 판정에 쓸 수 없다
+### 4.1 The error the superseded side receives cannot be used for the judgement
 
-두 번째 파이프라인이 Sink를 연 뒤 첫 번째가 받은 오류는 실행마다 달랐다.
+The error the first pipeline received after the second one had opened the sink differed from run to run.
 
-| 관찰된 오류 | 클라이언트의 분류 |
+| Observed error | Classification by the client |
 |---|---|
-| `_FENCED`("fenced by a newer instance") | fatal |
-| 전달 결과의 `InvalidProducerEpoch` | 재시도 가능으로 보인다 |
-| `EndTxn commit failed: Unknown broker error` | fatal 아님, 중단 필요 |
+| `_FENCED` ("fenced by a newer instance") | fatal |
+| `InvalidProducerEpoch` in the delivery result | Looks retriable |
+| `EndTxn commit failed: Unknown broker error` | Not fatal, abort required |
 
-브로커가 `transaction.timeout.ms`를 넘겨 스스로 중단한 트랜잭션도 `_FENCED`로 보고됐다. 이 경우는 다시 시작하면 되는 일시 오류다. 따라서 오류 코드로는 둘을 가를 수 없다.
+A transaction that the broker itself aborted because it exceeded `transaction.timeout.ms` was also reported as `_FENCED`. That case is a transient error for which starting again is enough. So the two cannot be told apart by the error code.
 
-고친 내용:
+What was corrected:
 
-- Sink를 열 때마다 보유자 기록을 위치 레코드에 쓴다. 실패한 Sink는 그 기록을 읽어, 다른 쪽이 보유자이면 치명 오류 `superseded`로 끝낸다.
-- S6의 문구를 "밀려난 쪽의 `commit`은 치명 오류로 끝난다"에서 "밀려난 쪽은 Sink를 되찾지 않고 끝난다"로 바꿨다. `commit`이 이유를 알려 주지 못하면 Sink를 다시 열기 전에 커넥터가 확인한다.
-- `open`은 자신이 전에 연 Sink가 아직 최신일 때만 다시 연다. 비교와 여는 동작은 한 단계다. `PgSink`는 세대 번호를 올리는 `UPDATE`의 조건으로, `KafkaSink`는 `init_transactions` 뒤의 비교로 구현했다.
+- Each time the sink is opened, a record of the holder is written into the position record. A sink that failed reads that record and, if another side is the holder, ends with the fatal error `superseded`.
+- The wording of S6 was changed from "the `commit` of the superseded side ends with a fatal error" to "the superseded side ends without taking the sink back". If `commit` cannot tell the reason, the connector checks it before it opens the sink again.
+- `open` opens again only if the sink it opened before is still the newest. The comparison and the opening are one step. `PgSink` implements it with the condition of the `UPDATE` that raises the generation number, `KafkaSink` with the comparison after `init_transactions`.
 
-시뮬레이션에 위반 `TookSinkBack`을 추가했다. 변형 시험(5,000 시드): 비교를 모두 없애면 344건, `open`의 비교만 없애면 4건이 실패한다.
+The violation `TookSinkBack` was added to the simulation. Mutation test (5,000 seeds): with all comparisons removed 344 fail, with only the comparison of `open` removed 4 fail.
 
-### 4.2 시작 위치는 `open` 뒤에 다시 비교해야 한다
+### 4.2 The start position has to be compared again after `open`
 
-시작 검사가 읽은 위치는 다른 엔진이 아직 커밋할 수 있을 때의 값이다. 그 사이에 위치가 옮겨지면 새 엔진은 이미 커밋된 구간을 다시 보낸다.
+The position the start check read is a value from a time when another engine could still commit. If the position is moved in the meantime, the new engine sends again a range that is already committed.
 
-| 설정 | 결과 |
+| Setting | Result |
 |---|---|
-| 다시 비교하지 않음 | 4,865건이 두 번 커밋됐다(파티션 3개: 4,130건) |
-| 유일한 쓰는 쪽이 된 뒤 다시 비교 | 두 번째 파이프라인이 일시 오류로 다시 시작했고, 모든 이벤트가 한 번씩 커밋됐다 |
+| Not compared again | 4,865 events were committed twice (3 partitions: 4,130) |
+| Compared again after becoming the only writer | The second pipeline started again with a transient error, and every event was committed once |
 
-`PgSink`는 키로 중복을 버리므로 이 틈이 드러나지 않았다. 키로 중복을 버리지 못하는 Sink의 규칙으로 `Connector::open`의 문서에 넣었다.
+`PgSink` drops duplicates by key, so this gap did not show there. It was put into the documentation of `Connector::open` as a rule for sinks that cannot drop duplicates by key.
 
-## 5. 비용
+## 5. Cost
 
-브로커 1대, 복제 없음, 한 장비의 수치다. 절대값이 아니라 비율로 읽는다.
+These are figures of one broker, without replication, on one machine. Read them as ratios, not as absolute values.
 
-| 측정 | 파티션 1개 | 파티션 3개 |
+| Measurement | 1 partition | 3 partitions |
 |---|---|---|
-| 커밋 한 번, 중앙값(기본값 `linger.ms=5`) | 7.5–8.6 ms | 7.5–8.1 ms |
-| 커밋 한 번, 중앙값(`linger.ms=0`) | 3.0–3.9 ms | 1.8–3.7 ms |
-| 전달 결과를 기다리지 않고 커밋 호출 | 약 105 ms | 약 106 ms |
-| Sink 단독, 1,000건 커밋(기본값) | 75,871건/초 | 93,587건/초 |
-| Sink 단독, 1,000건 커밋(`linger.ms=0`) | 147,481건/초 | 267,564건/초 |
-| 파이프라인, 1행 트랜잭션 2만 개 | 63,378건/초 | 59,002건/초 |
-| 파이프라인, 100행 트랜잭션 2,000개 | 76,256건/초 | 81,841건/초 |
-| 파이프라인, 1,000행 트랜잭션 300개 | 76,779건/초 | 82,455건/초 |
+| One commit, median (default `linger.ms=5`) | 7.5–8.6 ms | 7.5–8.1 ms |
+| One commit, median (`linger.ms=0`) | 3.0–3.9 ms | 1.8–3.7 ms |
+| Commit called without waiting for the delivery results | about 105 ms | about 106 ms |
+| Sink alone, commits of 1,000 events (default) | 75,871 events/s | 93,587 events/s |
+| Sink alone, commits of 1,000 events (`linger.ms=0`) | 147,481 events/s | 267,564 events/s |
+| Pipeline, 20,000 transactions of 1 row | 63,378 events/s | 59,002 events/s |
+| Pipeline, 2,000 transactions of 100 rows | 76,256 events/s | 81,841 events/s |
+| Pipeline, 300 transactions of 1,000 rows | 76,779 events/s | 82,455 events/s |
 
-- rdkafka 0.40의 `commit_transaction`은 전달되지 않은 메시지가 있으면 100 ms 단위로 기다린다. 전달 결과를 먼저 기다린 뒤 호출해 이 비용을 없앴다.
-- 파이프라인의 수치는 첫 이벤트를 쓴 때부터 마지막 커밋까지의 값이다. 접속과 초기화(약 1.6초)는 뺐다. 1행 트랜잭션은 측정 구간이 0.3초여서 오차가 크다.
-- 세 모양 모두 파이프라인의 커밋 하나에 1,000건이 들어갔다(묶음 상한). Sink 단독의 수치와 차이가 나는 원인은 가르지 않았다.
+- `commit_transaction` of rdkafka 0.40 waits in units of 100 ms when there are messages that have not been delivered. This cost was removed by waiting for the delivery results first and calling it afterwards.
+- The figures of the pipeline are from the writing of the first event to the last commit. Connecting and initialisation (about 1.6 seconds) are left out. For the transactions of 1 row the measured span is 0.3 seconds, so the error is large.
+- With all three shapes 1,000 events went into one commit of the pipeline (the batch limit). The cause of the difference from the figures of the sink alone was not separated.
 
-메모리(I6): 300만 행(약 1.1 GB)을 보내는 중 브로커를 10초 멈췄다. 클라이언트 큐 상한 32 MB에서 최대 RSS는 99 MB였고, 쓰기가 4,249회 기다렸다. 큐가 차면 Sink의 `write`가 기다리고, 그 대기가 엔진의 채널을 통해 Source까지 전달된다.
+Memory (I6): the broker was paused for 10 seconds while 3 million rows (about 1.1 GB) were being sent. With a client queue limit of 32 MB the maximum RSS was 99 MB, and writes waited 4,249 times. When the queue is full, `write` of the sink waits, and that wait is passed on to the source through the channel of the engine.
 
-## 6. Phase 6에 넘기는 것
+## 6. What is handed to Phase 6
 
-| 항목 | 내용 |
+| Item | Content |
 |---|---|
-| 트랜잭션 제한 시간 | `transaction.timeout.ms`(브로커 상한 기본 15분)가 Kafka 트랜잭션 하나의 최대 시간이다. 원본의 큰 트랜잭션은 여러 Kafka 트랜잭션으로 나누되 위치는 끝에서만 옮겨야 한다 |
-| 죽은 생산자의 열린 트랜잭션 | 다음 `init_transactions`나 제한 시간까지, 커밋된 것만 읽는 소비자가 그 뒤를 읽지 못한다 |
-| 묶음 상한 1,000행 | Kafka에서는 처리량의 상한이 된다. 설정으로 만든다 |
-| 위치를 읽는 방법 | 실험은 체크포인트 토픽을 처음부터 읽는다. 끝에서 읽는 방법이 필요하다 |
-| 커밋되지 않은 것을 읽는 소비자 | 중복과 중단된 이벤트를 본다. 소비자에게 `read_committed`를 요구하거나, 키로 걸러 내는 절차를 문서로 준다 |
-| 파티션이 여럿일 때의 순서 | 순서는 파티션 안에서만 성립한다. 중단된 묶음의 남은 이벤트는 전체 묶음의 앞부분이 아니다(파티션 3개에서 확인) |
-| 응답을 잃은 열기 | 실험의 커넥터는 `open`의 응답으로 자신의 보유를 안다. 보유자 기록이 커밋된 뒤 응답을 잃으면 다음 시도에서 자신을 다른 파이프라인으로 본다. `PgSink`는 프로세스가 미리 정한 이름으로 고쳤다(Step 7). Kafka Sink도 같은 방식이어야 한다 |
-| 엔진의 시간 제한 | Step 7부터 Sink 호출은 30초, 열기는 10초로 제한된다. `init_transactions`와 위치 읽기가 10초 안에 끝나야 한다 |
-| 오류 분류 | 브로커 정지는 일시(1회 재시작). 토픽 없음은 치명(처음에는 약 32초 뒤였고, 엔진의 30초 제한보다 먼저 끝나도록 클라이언트의 `topic.metadata.propagation.max.ms`를 10초로 줄인 뒤에는 13초). 메시지 크기 초과(클라이언트, 토픽)는 치명. 브로커의 시간 초과 중단은 보유자 확인 뒤 일시 |
+| Transaction time limit | `transaction.timeout.ms` (the broker's limit is 15 minutes by default) is the maximum time of one Kafka transaction. A large transaction of the source has to be split into several Kafka transactions, but the position may be moved only at the end |
+| Open transaction of a dead producer | Until the next `init_transactions` or the time limit, a consumer that reads committed messages only cannot read what is behind it |
+| Batch limit of 1,000 rows | On Kafka it becomes the limit of the throughput. It is made a setting |
+| Way of reading the position | The experiment reads the checkpoint topic from the beginning. A way of reading from the end is needed |
+| Consumers that read what is not committed | They see duplicates and aborted events. Either consumers are required to use `read_committed`, or a procedure for filtering by key is given in a document |
+| Order with several partitions | Order holds only within a partition. The remaining events of an aborted batch are not the front part of the whole batch (confirmed with 3 partitions) |
+| An opening whose answer was lost | The connector of the experiment knows from the answer of `open` that it is the holder. If the answer is lost after the record of the holder was committed, it takes itself for another pipeline at the next attempt. `PgSink` was corrected with a name the process chooses in advance (Step 7). The Kafka sink has to do it the same way |
+| Time limits of the engine | From Step 7 on, sink calls are limited to 30 seconds and opening to 10 seconds. `init_transactions` and the reading of the position have to finish within 10 seconds |
+| Error classification | A stopped broker is transient (1 restart). A missing topic is fatal (at first after about 32 seconds; 13 seconds after the client's `topic.metadata.propagation.max.ms` was lowered to 10 seconds so that it ends before the engine's limit of 30 seconds). Exceeding the message size (client, topic) is fatal. An abort by the broker for exceeding the time is transient after the holder has been checked |
 
-## 7. 다루지 않은 것
+## 7. What was not covered
 
-- S1의 검사는 브로커가 다시 답하기 시작한 뒤 30초까지 되풀이한다(2026-12-19 수정, `dev-log-v0.5.md` Step 2). 재시작 직후 한 번만 읽던 검사가 가끔 리더가 없는 파티션을 만나 실패했다.
-- S1은 브로커 프로세스의 강제 종료에 대해서만 확인했다. 운영체제의 정지, 복제본 여럿(`acks`, `min.insync.replicas`)은 다루지 않았다.
-- 트랜잭션 없이 멱등 생산자만 쓰는 구성. 다른 쪽을 막는 수단이 없다.
-- 테이블별 토픽, 스키마, 소비자 그룹. Phase 6의 범위다.
-- 브로커 여러 대, 리더 교체, 네트워크 분리.
+- The check of S1 is repeated for up to 30 seconds after the broker begins to answer again (corrected 2026-12-19, `dev-log-v0.5.md` Step 2). The check used to read only once right after the restart, and sometimes failed because it met a partition without a leader.
+- S1 was verified only for a kill of the broker process. A stop of the operating system and several replicas (`acks`, `min.insync.replicas`) were not covered.
+- A setup that uses only the idempotent producer without transactions. It has no means of blocking the other side.
+- A topic per table, schemas, consumer groups. They are in the scope of Phase 6.
+- Several brokers, leader changes, network partitions.
 
-## 8. 실험 뒤에 찾은 것 (2026-12-22 추가)
+## 8. What was found after the experiment (added 2026-12-22)
 
-**이 실험의 Sink(`experiments/kafka-contract/src/sink.rs`)를 본보기로 쓰면 안 된다.** Phase 7에서 Kafka Sink가 오류 없이 이벤트 하나를 잃는 경로를 찾았고(`dev-log-v0.7.md`, "Step 3 뒤"), 고친 것은 `crates/sink-kafka`뿐이다. 이 실험의 코드는 그대로 두었다. 실험의 기록이고, 고치면 본문의 수치가 그 코드의 것이 아니게 된다.
+**The sink of this experiment (`experiments/kafka-contract/src/sink.rs`) must not be used as a model.** In Phase 7 a path was found on which the Kafka sink loses one event without an error (`dev-log-v0.7.md`, "After Step 3"), and only `crates/sink-kafka` was corrected. The code of this experiment was left as it is. It is the record of the experiment, and if it were corrected, the figures in the text would no longer be those of that code.
 
-- 경로: 브로커가 새 토픽의 파티션을 열기 전에 받은 첫 요청을 거절하고 그 뒤의 요청을 받으면, librdkafka가 거절된 레코드를 전달된 것으로 보고한다. 트랜잭션은 커밋된다.
-- 이 실험의 Sink는 `crates/sink-kafka`가 고치기 전에 그랬듯이 전달 보고의 오류만 세고 오프셋을 보지 않으며, 동시 요청의 수를 제한하지 않는다.
-- 이 실험의 실행이 그 경로를 지났는지는 확인하지 않았다. 실험은 토픽을 미리 만들지 않고 첫 쓰기에서 브로커가 만들게 하므로(`run.sh`에 토픽을 만드는 명령이 없다) 조건이 생길 수 있다. 본문의 통과는 "그 실행에서 잃은 것이 없었다"까지만 말한다.
+- The path: when the broker turns down the first request it received before it opened a partition of a new topic, and accepts the request after it, librdkafka reports the record that was turned down as delivered. The transaction is committed.
+- The sink of this experiment, as `crates/sink-kafka` did before it was corrected, counts only the errors of the delivery reports and does not look at the offset, and it does not limit the number of simultaneous requests.
+- It was not verified whether the runs of this experiment passed through that path. The experiment does not create the topics in advance but lets the broker create them at the first write (`run.sh` has no command that creates a topic), so the condition can arise. That the text says passed means only "nothing was lost in that run".

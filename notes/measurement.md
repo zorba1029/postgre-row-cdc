@@ -1,170 +1,172 @@
-# 측정
+# Measurements
 
-## 시간이 가는 곳 (v0.9, 2026-12-25)
+English | [한국어](measurement-kr.md)
 
-어느 부하에서나 느린 쪽은 Sink다. PostgreSQL Sink에서는 서버와 행을 주고받는 시간이 Sink 쪽 시간의 46–93%이고, Kafka Sink에서는 왕복 지연이 없을 때 JSON 인코딩이 60–74%다. 원본에서 받고 해석하는 일은 수신 쪽 시간의 23% 이하이고, 수신 쪽은 나머지를 Sink를 기다리며 보낸다. Step 3에서 PostgreSQL Sink가 한 번에 보내는 행 수의 기본값을 500에서 2,000으로 올렸다: 큰 트랜잭션이 왕복 지연 없이 1.3배, 20 ms에서 2.7배 빨라졌다(아래 "한 번에 보내는 행 수의 기본값"). 그 위의 표들은 500일 때의 것이다.
+## Where the time goes (v0.9, 2026-12-25)
 
-구간의 합은 16개 실행 모두에서 각 액터의 시간의 90% 이상을 설명했다(수신 쪽 90–99%, Sink 쪽 97–101%).
+With every load the slow side is the sink. With the PostgreSQL sink, exchanging rows with the server takes 46–93% of the sink side's time; with the Kafka sink and no added round-trip time, JSON encoding takes 60–74%. Receiving from the source and decoding is 23% or less of the receiving side's time, and the receiving side spends the rest waiting for the sink. Step 3 raised the default number of rows the PostgreSQL sink sends at once from 500 to 2,000: a large transaction became 1.3 times as fast without a round-trip time and 2.7 times as fast at 20 ms ("The default number of rows sent at once" below). The tables before that section are from when it was 500.
 
-### 구간
+The sum of the stages accounted for 90% or more of each actor's time in all 16 runs (receiving side 90–99%, sink side 97–101%).
 
-`CDC_STAGE_TIMES=1`로 재는 구간이다. 앞의 여덟은 두 액터가 기다린 시간을 나눈 것이고, 뒤의 넷은 그 일부다.
+### Stages
 
-| 구간 | 누가 | 뜻 |
+These are the stages measured with `CDC_STAGE_TIMES=1`. The first eight divide up the time the two actors waited, the last four are parts of them.
+
+| Stage | Whose | Meaning |
 |---|---|---|
-| `source` | 수신 쪽(스냅샷에서는 읽는 쪽) | 원본의 다음 변경(다음 조각)을 기다림. `decode`가 그 일부 |
-| `waited` | 수신 쪽 | 채널에 자리가 나기를 기다림(Phase 8의 `Measured::Waited`) |
-| `drain` | 수신 쪽 | 읽기를 멈추고 Sink 쪽이 받은 것을 저장하기를 기다림 |
-| `mailbox` | Sink 쪽 | 받을 것을 기다림 |
-| `write`, `commit` | Sink 쪽 | Sink의 쓰기, 커밋. `encode`는 `write`의, `exchange`(저장소에 넘기고 답을 기다림)는 둘의, `finish`(저장소의 커밋)는 `commit`의 일부 |
-| `prepare`, `close`, `shut` | | 스냅샷의 준비(Sink 열기, 슬롯, 스냅샷), 원본 닫기, Sink 닫기. 행 수에 따라 늘지 않으므로 아래의 시간과 처리량에서 뺐다 |
+| `source` | Receiving side (in the snapshot, the reading side) | Waiting for the source's next change (next chunk). `decode` is part of it |
+| `waited` | Receiving side | Waiting for room in the channel (`Measured::Waited` of Phase 8) |
+| `drain` | Receiving side | Reading has stopped; waiting for the sink side to store what it received |
+| `mailbox` | Sink side | Waiting for something to receive |
+| `write`, `commit` | Sink side | The sink's writes and commits. `encode` is part of `write`, `exchange` (handing over to the store and waiting for the answer) of both, `finish` (the store's commit) of `commit` |
+| `prepare`, `close`, `shut` | | Preparing the snapshot (opening the sink, slot, snapshot), closing the source, closing the sink. They do not grow with the number of rows, so they were left out of the times and throughputs below |
 
-### 결과
+### Results
 
-부하: 단일 행 트랜잭션 5만 건, 50만 행의 트랜잭션 하나, 열 30개(약 700바이트)인 행 10만 건의 트랜잭션 하나, 100만 행 테이블의 첫 시작(스냅샷). 비율은 그 실행의 시간(시작과 끝 제외)에 대한 것이다.
+Loads: 50,000 single-row transactions, one transaction of 500,000 rows, one transaction of 100,000 rows with 30 columns (about 700 bytes), and the first start with a table of 1 million rows (snapshot). The percentages are of the time of that run (without beginning and end).
 
-PostgreSQL Sink:
+PostgreSQL sink:
 
-| 부하 | 왕복 지연 | 시간(초) | 행/초 | 수신: 원본 (그중 해석) | 수신: 채널 대기 | Sink: 쓰기 | Sink: 커밋 | 그중 서버와의 교환 | 그중 인코딩 |
+| Load | Round-trip time | Time (s) | Rows/s | Receiving: source (of which decoding) | Receiving: waiting for the channel | Sink: write | Sink: commit | Of which exchange with the server | Of which encoding |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 단일 행 | 0 | 1.09 | 45,930 | 9% (2%) | 86% | 52% | 45% | 46% | 4% |
-| 큰 트랜잭션 | 0 | 7.76 | 64,430 | 15% (4%) | 81% | 87% | 0% | 66% | 10% |
-| 넓은 행 | 0 | 3.81 | 26,231 | 23% (5%) | 74% | 78% | 1% | 50% | 21% |
-| 스냅샷 | 0 | 13.04 | 76,696 | 0% | – | 98% | 1% | 73% | 13% |
-| 단일 행 | 20 ms | 6.48 | 7,721 | 2% (1%) | 95% | 53% | 46% | 69% | 1% |
-| 큰 트랜잭션 | 20 ms | 34.49 | 14,496 | 2% (1%) | 96% | 98% | 0% | 93% | 3% |
-| 넓은 행 | 20 ms | 9.02 | 11,088 | 6% (3%) | 92% | 94% | 1% | 80% | 11% |
-| 스냅샷 | 20 ms | 68.37 | 14,625 | 0% | – | 97% | 3% | 93% | 2% |
+| Single rows | 0 | 1.09 | 45,930 | 9% (2%) | 86% | 52% | 45% | 46% | 4% |
+| Large transaction | 0 | 7.76 | 64,430 | 15% (4%) | 81% | 87% | 0% | 66% | 10% |
+| Wide rows | 0 | 3.81 | 26,231 | 23% (5%) | 74% | 78% | 1% | 50% | 21% |
+| Snapshot | 0 | 13.04 | 76,696 | 0% | – | 98% | 1% | 73% | 13% |
+| Single rows | 20 ms | 6.48 | 7,721 | 2% (1%) | 95% | 53% | 46% | 69% | 1% |
+| Large transaction | 20 ms | 34.49 | 14,496 | 2% (1%) | 96% | 98% | 0% | 93% | 3% |
+| Wide rows | 20 ms | 9.02 | 11,088 | 6% (3%) | 92% | 94% | 1% | 80% | 11% |
+| Snapshot | 20 ms | 68.37 | 14,625 | 0% | – | 97% | 3% | 93% | 2% |
 
-Kafka Sink:
+Kafka sink:
 
-| 부하 | 왕복 지연 | 시간(초) | 행/초 | 수신: 원본 (그중 해석) | 수신: 채널 대기 | Sink: 쓰기 | Sink: 커밋 | 그중 브로커와의 교환 | 그중 인코딩 |
+| Load | Round-trip time | Time (s) | Rows/s | Receiving: source (of which decoding) | Receiving: waiting for the channel | Sink: write | Sink: commit | Of which exchange with the broker | Of which encoding |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 단일 행 | 0 | 0.53 | 95,305 | 14% (4%) | 76% | 29% | 61% | 33% | 19% |
-| 큰 트랜잭션 | 0 | 1.41 | 354,351 | 18% (7%) | 72% | 81% | 0% | 10% | 60% |
-| 넓은 행 | 0 | 0.84 | 119,673 | 16% (12%) | 80% | 89% | 0% | 5% | 74% |
-| 스냅샷 | 0 | 2.42 | 413,987 | 0% | – | 90% | 9% | 20% | 61% |
-| 단일 행 | 20 ms | 5.89 | 8,492 | 2% (1%) | 95% | 6% | 92% | 61% | 4% |
-| 큰 트랜잭션 | 20 ms | 5.06 | 98,733 | 5% (2%) | 72% | 74% | 21% | 75% | 16% |
-| 넓은 행 | 20 ms | 3.76 | 26,590 | 3% (2%) | 67% | 69% | 29% | 79% | 15% |
-| 스냅샷 | 20 ms | 14.30 | 69,956 | 0% | – | 27% | 73% | 72% | 18% |
+| Single rows | 0 | 0.53 | 95,305 | 14% (4%) | 76% | 29% | 61% | 33% | 19% |
+| Large transaction | 0 | 1.41 | 354,351 | 18% (7%) | 72% | 81% | 0% | 10% | 60% |
+| Wide rows | 0 | 0.84 | 119,673 | 16% (12%) | 80% | 89% | 0% | 5% | 74% |
+| Snapshot | 0 | 2.42 | 413,987 | 0% | – | 90% | 9% | 20% | 61% |
+| Single rows | 20 ms | 5.89 | 8,492 | 2% (1%) | 95% | 6% | 92% | 61% | 4% |
+| Large transaction | 20 ms | 5.06 | 98,733 | 5% (2%) | 72% | 74% | 21% | 75% | 16% |
+| Wide rows | 20 ms | 3.76 | 26,590 | 3% (2%) | 67% | 69% | 29% | 79% | 15% |
+| Snapshot | 20 ms | 14.30 | 69,956 | 0% | – | 27% | 73% | 72% | 18% |
 
-PostgreSQL Sink가 한 번에 보내는 행 수(`CDC_SINK_INSERT_ROWS`, 기본 500)를 바꾼 큰 트랜잭션(50만 행):
+The large transaction (500,000 rows) with different numbers of rows sent at once by the PostgreSQL sink (`CDC_SINK_INSERT_ROWS`, default 500):
 
-| 한 번에 보내는 행 | 왕복 0: 행/초 | 왕복 20 ms: 행/초 |
+| Rows sent at once | Round trip 0: rows/s | Round trip 20 ms: rows/s |
 |---:|---:|---:|
 | 100 | 69,584 | 3,638 |
-| 500 (기본) | 64,430 | 14,496 |
+| 500 (default) | 64,430 | 14,496 |
 | 2,000 | 98,345 | 41,103 |
 | 10,000 | 99,144 | 81,491 |
 
-CPU 프로파일(`/usr/bin/sample`, 왕복 지연 없음, 큰 트랜잭션 100만 행, 넓은 행 30만 행, 스냅샷 200만 행). CPU를 쓰고 있던 표본을 맨 위 함수로 묶은 비율이다:
+CPU profile (`/usr/bin/sample`, no added round-trip time, a large transaction of 1 million rows, 300,000 wide rows, a snapshot of 2 million rows). The percentages group the samples that were using the CPU by their topmost function:
 
-| 실행 | JSON(`serde_json`, `cdc_json`, `BTreeMap`) | 할당과 해제 | 메모리 복사와 비교 | 시계 | librdkafka | 원본의 해석 |
+| Run | JSON (`serde_json`, `cdc_json`, `BTreeMap`) | Allocating and freeing | Copying and comparing memory | Clock | librdkafka | Decoding of the source |
 |---|---:|---:|---:|---:|---:|---:|
-| PostgreSQL, 큰 트랜잭션 | 18% | 22% | 18% | 18% | – | 5% |
-| PostgreSQL, 넓은 행 | 28% | 25% | 29% | 6% | – | 4% |
-| PostgreSQL, 스냅샷 | 26% | 28% | 24% | 10% | – | 5% |
-| Kafka, 큰 트랜잭션 | 15% | 22% | 13% | 18% | 9% | 5% |
-| Kafka, 넓은 행 | 20% | 25% | 22% | 10% | 8% | 3% |
-| Kafka, 스냅샷 | 19% | 24% | 16% | 14% | 11% | 4% |
+| PostgreSQL, large transaction | 18% | 22% | 18% | 18% | – | 5% |
+| PostgreSQL, wide rows | 28% | 25% | 29% | 6% | – | 4% |
+| PostgreSQL, snapshot | 26% | 28% | 24% | 10% | – | 5% |
+| Kafka, large transaction | 15% | 22% | 13% | 18% | 9% | 5% |
+| Kafka, wide rows | 20% | 25% | 22% | 10% | 8% | 3% |
+| Kafka, snapshot | 19% | 24% | 16% | 14% | 11% | 4% |
 
-측정을 켠 비용(켬과 끔을 번갈아 세 번씩):
+The cost of switching the measurement on (three runs each, alternating off and on):
 
-| 실행 | 끔 | 켬 |
+| Run | Off | On |
 |---|---|---|
-| `make bench`, 단일 행 5만 건 (행/초) | 35,971 / 60,241 / 62,500 | 60,241 / 64,935 / 64,103 |
-| `make bench`, 50만 행 트랜잭션 (행/초) | 73,099 / 76,923 / 89,928 | 74,405 / 83,333 / 84,175 |
-| `make bench`, 지연 p50 (ms) | 3.2 / 3.4 / 3.3 | 3.6 / 3.5 / 3.5 |
-| `make kafka-bench`, 단일 행 10만 건 (초) | 3.05 / 3.10 / 3.05 | 3.46 / 3.53 / 3.60 |
-| `make kafka-bench`, 100만 행 트랜잭션 (초) | 5.54 / 5.02 / 5.20 | 5.34 / 5.34 / 5.34 |
-| `make kafka-bench`, 단일 행 30만 건 (초; 두 번씩) | 4.67 / 4.48 | 4.74 / 5.31 |
-| `make stages`의 Kafka, 단일 행 20만 건, `cdc --once`의 실행 시간 (초; 두 번씩) | 4.54 / 4.52 | 4.56 / 4.52 |
+| `make bench`, 50,000 single rows (rows/s) | 35,971 / 60,241 / 62,500 | 60,241 / 64,935 / 64,103 |
+| `make bench`, transaction of 500,000 rows (rows/s) | 73,099 / 76,923 / 89,928 | 74,405 / 83,333 / 84,175 |
+| `make bench`, latency p50 (ms) | 3.2 / 3.4 / 3.3 | 3.6 / 3.5 / 3.5 |
+| `make kafka-bench`, 100,000 single rows (s) | 3.05 / 3.10 / 3.05 | 3.46 / 3.53 / 3.60 |
+| `make kafka-bench`, transaction of 1 million rows (s) | 5.54 / 5.02 / 5.20 | 5.34 / 5.34 / 5.34 |
+| `make kafka-bench`, 300,000 single rows (s; twice each) | 4.67 / 4.48 | 4.74 / 5.31 |
+| Kafka in `make stages`, 200,000 single rows, run time of `cdc --once` (s; twice each) | 4.54 / 4.52 | 4.56 / 4.52 |
 
-운영 중 대조의 비용(`make online-bench`, `orders` 1,000만 행, 대조하는 동안 50 ms마다 한 행을 쓴다):
+The cost of the comparison while the source is written to (`make online-bench`, `orders` with 10 million rows, one row written every 50 ms during the comparison):
 
-| 항목 | 값 |
+| Item | Value |
 |---|---:|
-| 1,000만 행을 PostgreSQL Sink에 저장 (초) | 126.2 |
-| 원본 테이블 / Sink의 `row_events` (MB) | 788 / 2,995 |
-| `verifier state --online` (초) | 58.3 |
-| `verifier`의 최대 RSS (MB) | 9 |
-| `verifier`의 세션이 원본의 `xmin`을 묶은 시간 (초) | 2.2 |
-| `verifier`의 작업 데이터베이스 (MB) | 3,130 |
-| 결과 | `missing=0 extra=0 different=0` |
+| Storing 10 million rows in the PostgreSQL sink (s) | 126.2 |
+| Source table / `row_events` of the sink (MB) | 788 / 2,995 |
+| `verifier state --online` (s) | 58.3 |
+| Peak RSS of `verifier` (MB) | 9 |
+| Time for which the session of `verifier` held the source's `xmin` (s) | 2.2 |
+| Working database of `verifier` (MB) | 3,130 |
+| Result | `missing=0 extra=0 different=0` |
 
-### 해석
+### Interpretation
 
-- **원본 쪽은 병목이 아니다.** 수신 쪽은 시간의 67–96%를 채널에서 기다렸다. 해석(`decode`)은 1–12%다. 스냅샷에서 읽는 쪽을 기다린 시간은 0%다(`dev-log-v0.7.md`의 "읽는 쪽이 Sink보다 약 서른 배 빠르다"와 같은 결과).
-- **PostgreSQL Sink의 시간은 서버가 INSERT를 처리하는 시간과 그 답을 기다리는 시간이다.** 왕복 지연이 없을 때 교환 66%(큰 트랜잭션)는 서버의 일이다: 50만 행에 5.1초, 행마다 약 10 µs. 20 ms에서는 500행마다 답을 기다리는 왕복이 더해진다: 묶음 1,000개에 34.5초, 묶음마다 약 34 ms. 한 번에 보내는 행 수를 늘리면 둘 다 준다(위의 표): 문장이 줄어 서버의 일이 줄고, 왕복이 준다.
-- **Kafka Sink의 시간은, 브로커가 가까우면, 이벤트를 JSON으로 만드는 시간이다.** 프로파일로 보면 그 안은 `serde_json::Value`(열 이름을 키로 하는 `BTreeMap`)를 만들고 문자열로 쓰고 버리는 일이다: 할당과 해제, 복사, 키의 비교가 CPU의 절반 이상이다. 값을 거치지 않고 바로 쓰면 줄일 수 있는 일이나, 저장된 이벤트의 바이트(키의 순서)를 그대로 지켜야 한다.
-- **단일 행 트랜잭션에 왕복 지연이 있으면 커밋이 시간이다.** 20 ms에서 커밋 하나가 PostgreSQL Sink에서 약 127 ms(쓰기 67 ms와 커밋 58 ms), Kafka Sink에서 약 118 ms다. 왕복 2회(40 ms)보다 크다. 500행 묶음 둘의 답, 커밋 전의 확인, `COMMIT`이 각각 왕복이기 때문으로 읽는다. 왕복의 수를 따로 세지는 않았다.
-- **측정을 켠 비용은 PostgreSQL 경로와 `cdc --once`에서 실행 사이의 차이보다 작다.** `make kafka-bench`의 단일 행 적재에서는 켠 실행이 다섯 쌍 모두 느렸다(0.07–0.83초). 원인은 찾지 못했다: 같은 부하를 `cdc --once`로 저장한 실행 시간에는 차이가 없었고, 큰 트랜잭션에도 없었다. 그래서 측정은 기본이 끔이고, 켠 실행의 수치는 구간의 비율을 보는 데 쓴다. 프로파일의 "시계" 6–18%는 측정을 켠 실행의 것이어서 구간의 시계 읽기를 포함한다(Tokio의 제한 시간도 시계를 읽는다. 나누어 재지 않았다).
-- **운영 중 대조는 1,000만 행에서 1분 안이고 `verifier`의 메모리는 일정하다**(9 MB: 100만 행에서도 9 MB였다). 원본의 `xmin`은 테이블을 복사하는 2.2초 동안 묶인다. 비용은 작업 데이터베이스의 공간이다(약 3.1 GB: 원본 테이블의 네 배, Sink의 이벤트와 같은 크기). 결정 6의 기준(10분 안, 메모리 일정)을 채우므로 가벼운 대조는 만들지 않는다.
+- **The source side is not the bottleneck.** The receiving side waited for the channel for 67–96% of the time. Decoding (`decode`) is 1–12%. In the snapshot, the time spent waiting for the reading side is 0% (the same result as "the reading side is about thirty times as fast as the sink" in `dev-log-v0.7.md`).
+- **The time of the PostgreSQL sink is the time the server takes to process the INSERTs and the time spent waiting for its answers.** Without a round-trip time, the exchange of 66% (large transaction) is the server's work: 5.1 seconds for 500,000 rows, about 10 µs per row. At 20 ms, a round trip waiting for the answer is added for every 500 rows: 34.5 seconds for 1,000 batches, about 34 ms per batch. Sending more rows at once reduces both (table above): fewer statements mean less work for the server, and there are fewer round trips.
+- **The time of the Kafka sink, when the broker is near, is the time to turn events into JSON.** According to the profile, that consists of building a `serde_json::Value` (a `BTreeMap` with the column names as keys), writing it as a string and discarding it: allocating and freeing, copying, and comparing keys are more than half of the CPU. Writing directly without the intermediate value could reduce this work, but the bytes of the stored events (the order of the keys) have to stay exactly the same.
+- **For single-row transactions with a round-trip time, the time is the commit.** At 20 ms, one commit takes about 127 ms with the PostgreSQL sink (67 ms of writing and 58 ms of committing) and about 118 ms with the Kafka sink. That is more than 2 round trips (40 ms). The reading is that the answers to two batches of 500 rows, the check before the commit, and `COMMIT` are a round trip each. The number of round trips was not counted separately.
+- **The cost of switching the measurement on is smaller than the difference between runs, on the PostgreSQL path and with `cdc --once`.** In the single-row backlog of `make kafka-bench`, the run with it on was slower in all five pairs (0.07–0.83 seconds). The cause was not found: the run time of storing the same load with `cdc --once` showed no difference, nor did the large transaction. The measurement is therefore off by default, and the figures of runs with it on are used to look at the proportions of the stages. The "clock" of 6–18% in the profile comes from runs with the measurement on and so includes the clock readings of the stages (Tokio's time limits read the clock too; they were not measured separately).
+- **The comparison while the source is written to takes less than 1 minute for 10 million rows, and the memory of `verifier` is constant** (9 MB: it was 9 MB with 1 million rows too). The source's `xmin` is held for the 2.2 seconds in which the table is copied. The cost is the space of the working database (about 3.1 GB: four times the source table, the same size as the sink's events). It meets the criterion of decision 6 (within 10 minutes, constant memory), so no lighter comparison is built.
 
-### Step 3에서 할 것
+### Step 3: what to do
 
-| 후보 | 근거 | 판단 |
+| Candidate | Grounds | Assessment |
 |---|---|---|
-| PostgreSQL Sink가 한 번에 보내는 행 수의 기본값을 올린다 | 큰 트랜잭션 50만 행: 2,000에서 왕복 0에 +53%, 20 ms에 +184% | 대상으로 삼는다. 값은 다른 부하(단일 행, 넓은 행, 스냅샷), 멈춘 Sink에서의 메모리, 조건 1의 검사로 정한다. 3.3의 "답을 기다리지 않고 이어 보내기"와 같은 목적을 설정 하나로 얻는다 |
-| `COPY`로 쓰기 | 왕복 0에서 남는 것은 서버의 INSERT 시간이다 | 위의 결과를 본 뒤에 판단한다. 임시 테이블을 거쳐야 하고 왕복 2회의 규칙을 건드린다 |
-| 인코딩에서 `serde_json::Value`를 거치지 않기 | Kafka 경로에서 Sink 쪽 시간의 60–74%, PostgreSQL 경로에서 10–21% | 두 번째 대상. 결정 4는 단계 하나를 말하므로, 첫 대상을 끝낸 뒤 따로 판단한다 |
-| 인코딩을 다른 스레드에서, 연결 여럿 | | 하지 않는다. 앞의 후보들이 순서와 커밋의 규칙을 건드리지 않고 같은 시간을 줄인다 |
+| Raise the default number of rows the PostgreSQL sink sends at once | Large transaction of 500,000 rows: with 2,000, +53% at round trip 0 and +184% at 20 ms | Chosen. The value is decided by the other loads (single rows, wide rows, snapshot), the memory with a stopped sink, and the checks of condition 1. It reaches the same goal as "sending on without waiting for the answer" of 3.3 with a single setting |
+| Writing with `COPY` | What remains at round trip 0 is the server's INSERT time | Decide after seeing the result of the above. It has to go through a temporary table and affects the rule of 2 round trips |
+| Encoding without going through `serde_json::Value` | 60–74% of the sink side's time on the Kafka path, 10–21% on the PostgreSQL path | Second choice. Decision 4 speaks of one stage, so decide separately after the first is finished |
+| Encoding in another thread, several connections | | Not done. The candidates above reduce the same time without affecting the rules of order and commit |
 
-### 한 번에 보내는 행 수의 기본값 (Step 3)
+### The default number of rows sent at once (Step 3)
 
-기본값을 500에서 2,000으로 올렸다. PostgreSQL Sink, 네 부하, 행/초. 500과 2,000은 두 번씩 쟀다.
+The default was raised from 500 to 2,000. PostgreSQL sink, four loads, rows/s. 500 and 2,000 were measured twice.
 
-| 부하 | 왕복 지연 | 500 | 1,000 | 2,000 | 5,000 |
+| Load | Round-trip time | 500 | 1,000 | 2,000 | 5,000 |
 |---|---:|---:|---:|---:|---:|
-| 단일 행 5만 건 | 0 | 61,023 / 48,158 | 64,145 | 54,594 / 58,589 | 56,592 |
-| 50만 행 트랜잭션 | 0 | 65,879 / 61,674 | 70,628 | 81,431 / 79,644 | 85,889 |
-| 넓은 행 10만 건 | 0 | 33,166 / 28,052 | 31,306 | 38,890 / 33,473 | 34,700 |
-| 스냅샷 100만 행 | 0 | 78,913 / 72,536 | 86,382 | 91,764 / 90,677 | 94,085 |
-| 단일 행 5만 건 | 20 ms | 7,490 / 7,183 | 9,237 | 11,836 / 11,688 | 11,851 |
-| 50만 행 트랜잭션 | 20 ms | 13,587 / 13,858 | 24,765 | 38,210 / 36,950 | 56,895 |
-| 넓은 행 10만 건 | 20 ms | 11,163 / 10,239 | 16,514 | 24,492 / 23,557 | 32,676 |
-| 스냅샷 100만 행 | 20 ms | 14,084 / 13,554 | 24,826 | 37,519 / 37,863 | 57,544 |
+| 50,000 single rows | 0 | 61,023 / 48,158 | 64,145 | 54,594 / 58,589 | 56,592 |
+| Transaction of 500,000 rows | 0 | 65,879 / 61,674 | 70,628 | 81,431 / 79,644 | 85,889 |
+| 100,000 wide rows | 0 | 33,166 / 28,052 | 31,306 | 38,890 / 33,473 | 34,700 |
+| Snapshot of 1 million rows | 0 | 78,913 / 72,536 | 86,382 | 91,764 / 90,677 | 94,085 |
+| 50,000 single rows | 20 ms | 7,490 / 7,183 | 9,237 | 11,836 / 11,688 | 11,851 |
+| Transaction of 500,000 rows | 20 ms | 13,587 / 13,858 | 24,765 | 38,210 / 36,950 | 56,895 |
+| 100,000 wide rows | 20 ms | 11,163 / 10,239 | 16,514 | 24,492 / 23,557 | 32,676 |
+| Snapshot of 1 million rows | 20 ms | 14,084 / 13,554 | 24,826 | 37,519 / 37,863 | 57,544 |
 
-- 2,000은 500에 비해(두 실행의 평균으로) 왕복 20 ms에서 큰 트랜잭션 2.7배, 스냅샷 2.7배, 넓은 행 2.2배, 단일 행 1.6배이고, 왕복 지연 없이 큰 트랜잭션 +26%, 스냅샷 +20%다. 3.3의 채택 기준(대상 부하 +20%, 다른 부하 −5% 이내)을 채운다.
-- 지연 없는 단일 행 부하는 500의 두 실행이 서로 27% 달랐다. 다른 값들은 그 사이에 있어, 이 부하에서는 차이를 읽지 않는다. 묶음 상한(`CDC_BATCH_ROWS`)이 1,000이어서 1,000을 넘는 값은 이 부하의 문장 수를 바꾸지 않는다. 20 ms에서 오른 것은 묶음 하나가 문장 둘에서 하나가 되어서다.
-- 5,000이 아니라 2,000으로 둔 이유: 지연이 없을 때 둘의 차이가 작고(큰 트랜잭션 +6%, 스냅샷 +3%), 메모리에 두는 행과 오류를 알기까지 보내는 행은 2.5배다. Sink까지의 왕복이 긴 곳에서는 설정으로 올린다(`operations.md`).
+- Compared with 500 (averages of the two runs), 2,000 gives at a round trip of 20 ms 2.7 times for the large transaction, 2.7 times for the snapshot, 2.2 times for wide rows and 1.6 times for single rows, and without a round-trip time +26% for the large transaction and +20% for the snapshot. It meets the criterion for adoption of 3.3 (+20% for the target load, within −5% for the other loads).
+- For the single-row load without a round-trip time, the two runs with 500 differed from each other by 27%. The other values lie between them, so no difference is read for this load. The batch limit (`CDC_BATCH_ROWS`) is 1,000, so values above 1,000 do not change the number of statements of this load. The gain at 20 ms comes from one batch being one statement instead of two.
+- Why 2,000 and not 5,000: without a round-trip time the difference between the two is small (large transaction +6%, snapshot +3%), while the rows held in memory and the rows sent before an error is known are 2.5 times as many. Where the round trip to the sink is long, raise it with the setting (`operations.md`).
 
-### 방법
+### Method
 
-`make stages`(`scripts/stages.sh`): 새 원본과 Sink에 부하를 미리 쓰고 `CDC_STAGE_TIMES=1 cdc --once` 하나가 저장한다. 그 실행이 단계(스냅샷, 스트림)를 떠날 때 로그에 남기는 `stages` 줄의 값이다. 릴리스 빌드(rustc 1.101.0), PostgreSQL 17과 Kafka 4.4.0(브로커 한 대)이 같은 장비(14코어)의 컨테이너, 왕복 지연은 Toxiproxy가 파이프라인과 두 서버 사이의 각 방향에 절반씩 준다. 스트림의 세 부하는 같은 원본과 Sink에 차례로 쓴다. 프로파일은 `PROFILE=6`(실행의 둘째 초부터 6초 동안의 표본), 운영 중 대조는 `make online-bench`다. 결과 줄은 `results-v0.9.md`에 있다.
+`make stages` (`scripts/stages.sh`): the load is written beforehand to a new source and sink, and one `CDC_STAGE_TIMES=1 cdc --once` stores it. The values are those of the `stages` line that this run logs on leaving a phase (snapshot, stream). Release build (rustc 1.101.0); PostgreSQL 17 and Kafka 4.4.0 (one broker) in containers on the same machine (14 cores); the round-trip time is added by Toxiproxy between the pipeline and the two servers, half in each direction. The three loads of the stream are written one after another to the same source and sink. The profile is `PROFILE=6` (samples during 6 seconds from the second second of the run), the comparison while the source is written to is `make online-bench`. The result lines are in `results-v0.9.md`.
 
-### 한계
+### Limits
 
-- 실행은 조합마다 한 번이다. `make bench`의 같은 부하가 실행마다 20%까지 달랐으므로(위의 "끔" 열), 표의 처리량 사이의 작은 차이는 읽지 않는다. 구간의 비율은 그보다 안정적일 것이나 되풀이해 재지 않았다.
-- 원본, Sink, 파이프라인이 한 장비에 있다. 서버의 일(INSERT)과 파이프라인의 일이 같은 CPU를 나눈다.
-- 구간은 기다린 시간이다. `exchange`는 서버가 일한 시간과 네트워크의 시간을 나누지 못한다. 위의 "서버의 일"은 왕복 지연 0과 20 ms의 차이에서 읽은 것이다.
-- 넓은 행은 한 가지 모양(열 30개, 긴 텍스트 하나)이다. 스냅샷은 `orders` 한 테이블, 읽는 연결 넷(기본값)이다.
-- 프로파일은 맨 위 함수로만 묶었다. 할당과 복사가 누구의 것인지(인코딩, 해석, 드라이버)는 호출 트리를 따라가지 않았다. JSON으로 묶인 함수가 부르는 할당이 "할당"에 들어 있다.
-- 운영 중 대조는 PostgreSQL Sink, 테이블 하나, 가벼운 쓰기(초당 약 10건)에서 한 번 쟀다.
+- There is one run per combination. The same load of `make bench` differed by up to 20% from run to run (the "Off" column above), so small differences between the throughputs in the tables are not read. The proportions of the stages are probably more stable than that, but were not measured repeatedly.
+- The source, the sink and the pipeline are on one machine. The server's work (INSERT) and the pipeline's work share the same CPUs.
+- The stages are times of waiting. `exchange` cannot separate the time the server worked from the time of the network. "The server's work" above was read from the difference between a round-trip time of 0 and 20 ms.
+- The wide rows have a single shape (30 columns, one long text). The snapshot is of the one table `orders`, with four reading connections (the default).
+- The profile was grouped by the topmost function only. Whose allocations and copies they are (encoding, decoding, the driver) was not followed through the call tree. Allocations made by the functions grouped as JSON are counted under "allocating".
+- The comparison while the source is written to was measured once, with the PostgreSQL sink, one table and light writes (about 10 per second).
 
-## Kafka 경로 (v0.6, 2026-12-21)
+## Kafka path (v0.6, 2026-12-21)
 
-Kafka Sink는 큰 트랜잭션을 PostgreSQL Sink보다 약 2.4배 빨리 저장하고(초당 약 18만 행 대 7.6만 행), 작은 트랜잭션의 적재는 시작 비용을 빼면 같은 수준 이상이다(초당 약 10만 건). 대신 시작에 약 1.6초가 들고, 변경이 소비자에게 보이기까지의 지연은 p50 약 12 ms다. 묶음 상한은 1,000 이상에서 처리량에 차이가 없어 Kafka의 기본값도 1,000으로 둔다.
+The Kafka sink stores a large transaction about 2.4 times as fast as the PostgreSQL sink (about 180,000 rows per second against 76,000), and a backlog of small transactions at the same level or better once the cost of the start is subtracted (about 100,000 per second). In return, the start takes about 1.6 seconds, and the latency until a change is visible to a consumer is about 12 ms at p50. From a batch limit of 1,000 on there is no difference in throughput, so the default for Kafka stays at 1,000 as well.
 
-| 항목 | Kafka Sink | PostgreSQL Sink (같은 날, 같은 크기) |
+| Item | Kafka sink | PostgreSQL sink (same day, same size) |
 |---|---:|---:|
-| 지연 p50 / p95 / 최대 (ms) | 11.5 / 16.8 / 28.1 | 5.0 / 8.6 / 19.7 |
-| 시작해서 한 행을 저장하기까지 (초) | 1.61 | 재지 않음 |
-| 단일 행 트랜잭션 10만 건 적재 (초) | 2.59 | 1.68 |
-| 위 항목의 처리량 (행/초) | 38,610 | 59,524 |
-| 위 항목에서 시작 비용을 뺀 처리량 (행/초) | 102,040 | 재지 않음 |
-| 100만 행 단일 트랜잭션 적재 (초) | 5.55 | 13.21 |
-| 위 항목의 처리량 (행/초) | 180,180 | 75,700 |
-| 적재 중 최대 RSS (MB) | 14, 20 | 12, 10 |
-| 유휴 30초 동안 엔진 CPU (ms) | 30 | 0 |
-| 유휴 30초 동안 원본 CPU (ms) | 0 | 0 (원본+Sink) |
+| Latency p50 / p95 / maximum (ms) | 11.5 / 16.8 / 28.1 | 5.0 / 8.6 / 19.7 |
+| From the start until one row is stored (s) | 1.61 | not measured |
+| Backlog of 100,000 single-row transactions (s) | 2.59 | 1.68 |
+| Throughput of the above (rows/s) | 38,610 | 59,524 |
+| Throughput of the above without the cost of the start (rows/s) | 102,040 | not measured |
+| Backlog of a single transaction of 1 million rows (s) | 5.55 | 13.21 |
+| Throughput of the above (rows/s) | 180,180 | 75,700 |
+| Peak RSS during the backlogs (MB) | 14, 20 | 12, 10 |
+| Engine CPU during 30 idle seconds (ms) | 30 | 0 |
+| Source CPU during 30 idle seconds (ms) | 0 | 0 (source + sink) |
 
-두 열의 지연은 재는 방법이 다르다(아래 "방법"). 적재 시간은 두 열 모두 엔진의 시작을 포함한다.
+The latencies of the two columns are measured in different ways ("Method" below). The backlog times include the start of the engine in both columns.
 
-묶음 상한(`CDC_BATCH_ROWS`)에 따른 단일 행 트랜잭션 10만 건의 적재:
+The backlog of 100,000 single-row transactions with different batch limits (`CDC_BATCH_ROWS`):
 
-| 묶음 상한 | 적재 (초) | 처리량 (행/초) | 시작 비용을 뺀 처리량 (행/초) | 같은 실행의 시작 비용 (초) |
+| Batch limit | Backlog (s) | Throughput (rows/s) | Throughput without the cost of the start (rows/s) | Cost of the start in the same run (s) |
 |---:|---:|---:|---:|---:|
 | 1 | 327.72 | 305 | 307 | 2.06 |
 | 100 | 6.49 | 15,408 | 20,366 | 1.58 |
@@ -172,171 +174,171 @@ Kafka Sink는 큰 트랜잭션을 PostgreSQL Sink보다 약 2.4배 빨리 저장
 | 10,000 | 2.48 | 40,322 | 104,166 | 1.52 |
 | 100,000 | 2.36 | 42,372 | 125,000 | 1.56 |
 
-100만 행 트랜잭션의 적재는 다섯 값에서 5.55–5.78초로 같다. 트랜잭션 하나는 묶음 상한과 무관하게 Kafka 트랜잭션 하나이기 때문이다.
+The backlog of the transaction of 1 million rows is the same for all five values, 5.55–5.78 seconds, because one transaction is one Kafka transaction regardless of the batch limit.
 
-멈춘 브로커에서의 메모리(`make kafka-faults`의 `big`: 브로커를 40초 멈춘 채 100만 행 트랜잭션):
+Memory with a stopped broker (`big` of `make kafka-faults`: a transaction of 1 million rows with the broker stopped for 40 seconds):
 
-| `CDC_KAFKA_QUEUE_KBYTES` | 정지 동안 최대 RSS (MB) | 전체 최대 RSS (MB) |
+| `CDC_KAFKA_QUEUE_KBYTES` | Peak RSS while stopped (MB) | Peak RSS overall (MB) |
 |---:|---:|---:|
-| 32,768 (기본) | 86 | 87 |
+| 32,768 (default) | 86 | 87 |
 | 4,096 | 26 | 27 |
 
-### 해석
+### Interpretation
 
-- **묶음 상한의 기본값**: Kafka 트랜잭션 하나의 비용은 약 3.3 ms다(상한 1에서 초당 305건). 상한 100에서 초당 약 2만 건, 1,000에서 약 10만 건이고, 그 위로는 총 시간의 차이(2.36–2.59초)가 시작 비용의 편차(1.52–2.06초) 안이다. 상한을 올려도 얻는 것이 확인되지 않으므로 Kafka의 기본값을 1,000으로 둔다. 1,000 위에서 늘지 않는 이유(묶음의 나이 제한 50 ms와 빈 메일박스가 먼저 묶음을 닫는 것으로 추정)는 따로 재지 않았다.
-- **큰 트랜잭션**: Kafka Sink는 응답을 기다리지 않고 이어 보내고 클라이언트가 묶어서 전송한다. PostgreSQL Sink는 500행마다 응답을 받는다.
-- **작은 트랜잭션**: 총 시간은 Kafka가 길다(2.59초 대 1.68초). 그 가운데 약 1.6초가 시작(트랜잭션 생산자의 초기화, 위치와 스키마 토픽 읽기)이다.
-- **지연**: Kafka 쪽의 11.5 ms는 원본이 COMMIT에 답한 때부터 `read_committed` 소비자가 이벤트를 받은 때까지다. Kafka 트랜잭션의 커밋과 소비자의 가져오기가 들어 있다. INSERT를 보낸 때부터는 15.6 / 23.2 / 61.3 ms다.
-- **메모리**: 정상일 때 14–20 MB다. 브로커가 답하지 않으면 클라이언트의 보내기 대기열이 차며, 최대 RSS가 대기열의 상한을 따라간다(32 MB에서 87 MB, 4 MB에서 27 MB). 상한은 `CDC_KAFKA_QUEUE_KBYTES`로 정한다.
-- **유휴 비용**: 엔진 CPU가 30초에 30 ms다(PostgreSQL Sink는 0 ms). 클라이언트의 스레드가 브로커와 주기적으로 통신한다. 브로커의 CPU는 엔진이 있을 때 1,190 ms, 없을 때 1,030 ms였다.
-- **유휴 중 원본의 WAL**: 30초에 313,880바이트였다(PostgreSQL Sink의 실행에서는 19,080바이트). 엔진은 원본에 쓰지 않으므로 직전의 쓰기 뒤에 원본이 스스로 쓴 것으로 보이나 원인을 확인하지 않았다. 쓰기가 없던 원본에서 0바이트인 것은 `make verify`의 `i7`이 확인한다(PostgreSQL Sink에서).
+- **The default batch limit**: one Kafka transaction costs about 3.3 ms (305 per second with a limit of 1). With a limit of 100 it is about 20,000 per second, with 1,000 about 100,000, and above that the differences in total time (2.36–2.59 seconds) are within the spread of the cost of the start (1.52–2.06 seconds). No gain from raising the limit was verified, so the default for Kafka stays at 1,000. Why it does not grow above 1,000 (presumably the age limit of a batch, 50 ms, and the empty mailbox close the batch first) was not measured separately.
+- **Large transactions**: the Kafka sink sends on without waiting for answers, and the client groups what it sends. The PostgreSQL sink receives an answer for every 500 rows.
+- **Small transactions**: the total time is longer with Kafka (2.59 seconds against 1.68 seconds). About 1.6 seconds of it are the start (initialising the transactional producer, reading the position and schema topics).
+- **Latency**: the 11.5 ms of the Kafka side run from the source's answer to the COMMIT until a `read_committed` consumer has received the event. The commit of the Kafka transaction and the consumer's fetch are included. Measured from sending the INSERT it is 15.6 / 23.2 / 61.3 ms.
+- **Memory**: 14–20 MB in normal operation. When the broker does not answer, the client's send queue fills up, and the peak RSS follows the limit of the queue (87 MB with 32 MB, 27 MB with 4 MB). The limit is set with `CDC_KAFKA_QUEUE_KBYTES`.
+- **Idle cost**: the engine's CPU is 30 ms in 30 seconds (0 ms with the PostgreSQL sink). The client's threads communicate with the broker periodically. The broker's CPU was 1,190 ms with the engine and 1,030 ms without.
+- **The source's WAL while idle**: it was 313,880 bytes in 30 seconds (19,080 bytes in the run of the PostgreSQL sink). The engine does not write to the source, so this looks like what the source itself wrote after the preceding writes, but the cause was not verified. That it is 0 bytes at a source without writes is verified by `i7` of `make verify` (with the PostgreSQL sink).
 
-### 방법
+### Method
 
-- 실행: `make kafka-bench BATCHES="1000 1 100 10000 100000"`(`scripts/kafka-bench.sh`), 비교용 `make bench SMALL_TX=100000 BIG_ROWS=1000000`, 대기열은 `CDC_KAFKA_QUEUE_KBYTES=4096 ONLY=big make kafka-faults`. 릴리스 빌드(대기열의 측정은 디버그 빌드), 임시 컨테이너(PostgreSQL 17, Apache Kafka 4.4.0 브로커 1대, 파티션 1개).
-- 지연: 한 프로세스(`apps/verifier/examples/kafka_bench.rs`)가 단일 행 INSERT 200건을 50 ms 간격으로 넣으면서 같은 토픽을 `read_committed`로 읽는다. 두 시각 모두 그 프로세스의 시계다. 소비자의 `fetch.wait.max.ms`는 5다. PostgreSQL Sink의 지연은 두 서버의 커밋 시각의 차이이므로 두 값은 같은 구간이 아니다.
-- 적재: 엔진을 멈춘 채 변경을 쌓고, 엔진을 시작하기 직전부터 그 변경을 덮는 위치 레코드가 소비자에게 보일 때까지의 시간이다. 시작 비용은 같은 원본과 Sink에서 바로 앞에 한 행으로 잰 값이다.
-- 묶음 상한마다 새 원본과 새 Sink(같은 브로커의 다른 접두어)를 쓴다. 측정 뒤 `verifier kafka`와 `verifier state`가 통과해야 결과로 친다.
-- 출력한 결과 줄은 `notes/results-v0.6.md`에 있다.
+- Runs: `make kafka-bench BATCHES="1000 1 100 10000 100000"` (`scripts/kafka-bench.sh`), for comparison `make bench SMALL_TX=100000 BIG_ROWS=1000000`, for the queue `CDC_KAFKA_QUEUE_KBYTES=4096 ONLY=big make kafka-faults`. Release build (debug build for the measurement of the queue), throw-away containers (PostgreSQL 17, one Apache Kafka 4.4.0 broker, 1 partition).
+- Latency: one process (`apps/verifier/examples/kafka_bench.rs`) makes 200 single-row INSERTs at intervals of 50 ms while reading the same topic with `read_committed`. Both times are from the clock of that process. The consumer's `fetch.wait.max.ms` is 5. The latency of the PostgreSQL sink is the difference between the commit times of the two servers, so the two values do not cover the same span.
+- Backlog: changes are accumulated while the engine is stopped; the time runs from just before the engine is started until the position record that covers those changes is visible to a consumer. The cost of the start is the value measured just before with one row, on the same source and sink.
+- A new source and a new sink (another prefix on the same broker) are used for each batch limit. A measurement counts as a result only if `verifier kafka` and `verifier state` pass afterwards.
+- The result lines printed are in `notes/results-v0.6.md`.
 
-### 한계
+### Limits
 
-- 각 구성을 한 번씩 실행했다. 시작 비용의 편차(1.52–2.06초)가 "시작 비용을 뺀 처리량"의 오차가 된다.
-- 한 장비(Apple Silicon, OrbStack), 브로커 1대, 복제 1, 왕복 지연 없음. 브로커가 여러 대이고 복제가 있으면 커밋의 비용이 달라진다. 왕복 지연을 준 측정은 하지 않았다.
-- 측정하는 테이블은 `orders`(식별자 `FULL`)라서 모든 이벤트가 파티션 0에 간다. 키가 있는 테이블과 여러 파티션에서의 처리량은 측정하지 않았다.
-- 이벤트가 작다. 큰 값과 컬럼이 많은 테이블에서는 측정하지 않았다.
+- Each configuration was run once. The spread of the cost of the start (1.52–2.06 seconds) becomes the error of the "throughput without the cost of the start".
+- One machine (Apple Silicon, OrbStack), one broker, replication 1, no added round-trip time. With several brokers and replication, the cost of a commit is different. No measurement was made with an added round-trip time.
+- The table measured is `orders` (replica identity `FULL`), so all events go to partition 0. The throughput for tables with a key and for several partitions was not measured.
+- The events are small. Large values and tables with many columns were not measured.
 
-## 타입 변환, 스키마 버전 기록, 왕복 2회 (v0.5, 2026-12-20)
+## Type conversion, record of schema versions, 2 round trips (v0.5, 2026-12-20)
 
-같은 장비에서의 지연과 처리량은 v0.4와 같은 수준이다(처리량 약 4% 낮음, 측정의 해상도 안팎). 엔진과 서버 사이에 왕복 지연이 있을 때는 지연의 증가가 왕복 약 7회분에서 약 2.3회분으로 줄었고, 작은 트랜잭션의 처리량은 왕복 20 ms에서 1.6배가 됐다. 큰 트랜잭션의 처리량은 왕복 지연 아래에서 달라지지 않았다.
+On the same machine, latency and throughput are at the level of v0.4 (throughput about 4% lower, around the resolution of the measurement). With a round-trip time between the engine and the servers, the increase in latency fell from about 7 round trips to about 2.3, and the throughput of small transactions became 1.6 times as high at a round trip of 20 ms. The throughput of large transactions did not change under a round-trip time.
 
-| 항목 | 직접 접속 (2회) | 프록시, 지연 0 | 왕복 +2 ms | 왕복 +20 ms |
+| Item | Direct connection (2 runs) | Proxy, delay 0 | Round trip +2 ms | Round trip +20 ms |
 |---|---:|---:|---:|---:|
-| 지연 p50 (ms) | 4.9, 5.0 | 5.8 | 16.2 | 51.3 |
-| 지연 p95 (ms) | 8.6, 9.8 | 7.3 | 21.1 | 62.7 |
-| 지연 최대 (ms) | 24.2, 31.1 | 31.6 | 42.2 | 99.6 |
-| 단일 행 트랜잭션 20,000건 적재 (초) | 0.35, 0.35 | 0.35 | 1.16 | 3.62 |
-| 위 항목의 처리량 (행/초) | 57,143, 57,143 | 57,143 | 17,241 | 5,525 |
-| 20만 행 단일 트랜잭션 적재 (초) | 2.54, 2.68 | 2.85 | 5.95 | 14.64 |
-| 위 항목의 처리량 (행/초) | 78,740, 74,627 | 70,175 | 33,613 | 13,661 |
-| 적재 중 최대 RSS (MB) | 10, 11 | 10 | 10 | 10 |
-| 유휴 30초 동안 서버 CPU (ms, 원본+Sink) | 20, 10 | 0 | 0 | 0 |
-| 유휴 30초 동안 엔진 CPU (ms) | 0 | 0 | 0 | 0 |
+| Latency p50 (ms) | 4.9, 5.0 | 5.8 | 16.2 | 51.3 |
+| Latency p95 (ms) | 8.6, 9.8 | 7.3 | 21.1 | 62.7 |
+| Latency maximum (ms) | 24.2, 31.1 | 31.6 | 42.2 | 99.6 |
+| Backlog of 20,000 single-row transactions (s) | 0.35, 0.35 | 0.35 | 1.16 | 3.62 |
+| Throughput of the above (rows/s) | 57,143, 57,143 | 57,143 | 17,241 | 5,525 |
+| Backlog of a single transaction of 200,000 rows (s) | 2.54, 2.68 | 2.85 | 5.95 | 14.64 |
+| Throughput of the above (rows/s) | 78,740, 74,627 | 70,175 | 33,613 | 13,661 |
+| Peak RSS during the backlogs (MB) | 10, 11 | 10 | 10 | 10 |
+| Server CPU during 30 idle seconds (ms, source + sink) | 20, 10 | 0 | 0 | 0 |
+| Engine CPU during 30 idle seconds (ms) | 0 | 0 | 0 | 0 |
 
-v0.4의 같은 항목(아래 절)과의 비교:
+Compared with the same items of v0.4 (section below):
 
-| 항목 | v0.4 | v0.5 | 변화 |
+| Item | v0.4 | v0.5 | Change |
 |---|---:|---:|---|
-| 직접 접속, 지연 p50 (ms) | 6.7, 5.1 | 4.9, 5.0 | 같은 수준 |
-| 직접 접속, 단일 행 트랜잭션 (행/초) | 60,606, 58,824 | 57,143, 57,143 | 약 4% 낮음 |
-| 직접 접속, 20만 행 트랜잭션 (행/초) | 80,000, 79,365 | 78,740, 74,627 | 약 4% 낮음 |
-| 왕복 +20 ms, 지연 p50 (ms) | 150.0 | 51.3 | 3분의 1 |
-| 왕복 +20 ms, 단일 행 트랜잭션 (행/초) | 3,484 | 5,525 | 1.6배 |
-| 왕복 +20 ms, 20만 행 트랜잭션 (행/초) | 13,396 | 13,661 | 같음 |
-| 왕복 +2 ms, 지연 p50 (ms) | 27.5 | 16.2 | |
-| 왕복 +2 ms, 단일 행 트랜잭션 (행/초) | 13,889 | 17,241 | 1.2배 |
+| Direct connection, latency p50 (ms) | 6.7, 5.1 | 4.9, 5.0 | same level |
+| Direct connection, single-row transactions (rows/s) | 60,606, 58,824 | 57,143, 57,143 | about 4% lower |
+| Direct connection, transaction of 200,000 rows (rows/s) | 80,000, 79,365 | 78,740, 74,627 | about 4% lower |
+| Round trip +20 ms, latency p50 (ms) | 150.0 | 51.3 | one third |
+| Round trip +20 ms, single-row transactions (rows/s) | 3,484 | 5,525 | 1.6 times |
+| Round trip +20 ms, transaction of 200,000 rows (rows/s) | 13,396 | 13,661 | the same |
+| Round trip +2 ms, latency p50 (ms) | 27.5 | 16.2 | |
+| Round trip +2 ms, single-row transactions (rows/s) | 13,889 | 17,241 | 1.2 times |
 
-### 해석
+### Interpretation
 
-- **타입 변환과 스키마 버전 기록의 비용**: 직접 접속의 처리량이 약 4% 낮다. 단일 행 트랜잭션의 적재 시간은 0.01초 단위로 읽으므로(0.33–0.34초에서 0.35초) 해상도가 약 3%이고, 측정은 두 번이다. 낮아졌다고 단정할 수 없고, 낮아졌더라도 그 정도다. 스키마 버전은 테이블마다 처음 한 번 기록하므로 적재 중에는 값의 변환과 늘어난 컬럼(`relation_oid`, `schema_version`, `key`)만 비용이다.
-- **지연**: 왕복 20 ms에서 p50이 직접 접속보다 약 46 ms 길다. 왕복 2.3회분이다(원본 반 회, Sink 2회, 프록시 구간의 약 1 ms씩). v0.4의 150 ms에는 왕복 4.5회와 앞 트랜잭션을 기다리는 시간이 섞여 있었다(`notes/v0.5-spec.md` 3.13). 쓰는 간격을 150 ms로 두어 대기를 뺀 값은 5.6 ms와 52.2 ms다.
-- **작은 트랜잭션의 처리량**: Sink 트랜잭션 하나가 왕복 2회가 되어 왕복 20 ms에서 초당 3,484행이 5,525행이 됐다. 묶음 하나의 크기(1,000행 또는 50 ms)는 그대로다.
-- **큰 트랜잭션의 처리량은 그대로다**: 500행마다 서버의 응답을 받고 다음을 보내므로 20만 행에 왕복이 400회 든다. 왕복 20 ms에서 초당 13,661행이다. 응답을 기다리지 않고 이어 보내면 줄지만 메모리의 상한과 오류를 아는 시점이 달라진다(3.13). 이 Phase에서는 바꾸지 않았다.
-- **메모리**: 10–11 MB다(v0.4는 9 MB). 왕복 지연과 무관하다.
-- **유휴 비용**: 엔진의 CPU는 0 ms, 원본의 WAL은 30초에 19,080바이트다.
+- **The cost of type conversion and of recording schema versions**: with a direct connection the throughput is about 4% lower. The backlog time of the single-row transactions is read in units of 0.01 seconds (from 0.33–0.34 seconds to 0.35 seconds), so the resolution is about 3%, and there are two measurements. It cannot be stated for certain that it became lower, and if it did, it is by about that much. A schema version is recorded once per table, at the beginning, so during the backlog the only cost is the conversion of values and the added columns (`relation_oid`, `schema_version`, `key`).
+- **Latency**: at a round trip of 20 ms, p50 is about 46 ms longer than with a direct connection. That is 2.3 round trips (half of one for the source, 2 for the sink, and about 1 ms for each section through the proxy). The 150 ms of v0.4 contained 4.5 round trips mixed with the time spent waiting for the preceding transaction (`notes/v0.5-spec.md` 3.13). With an interval of 150 ms between the writes, which removes the waiting, the values are 5.6 ms and 52.2 ms.
+- **Throughput of small transactions**: one sink transaction became 2 round trips, and at a round trip of 20 ms, 3,484 rows per second became 5,525. The size of a batch (1,000 rows or 50 ms) is unchanged.
+- **The throughput of large transactions is unchanged**: for every 500 rows the server's answer is received before more is sent, so 200,000 rows take 400 round trips. At a round trip of 20 ms that is 13,661 rows per second. Sending on without waiting for the answers would reduce this, but it changes the limit of the memory and the moment at which an error becomes known (3.13). It was not changed in this phase.
+- **Memory**: 10–11 MB (v0.4 had 9 MB). It does not depend on the round-trip time.
+- **Idle cost**: the engine's CPU is 0 ms, the source's WAL is 19,080 bytes in 30 seconds.
 
-### 방법
+### Method
 
-- 실행: `make bench`(두 번), `make bench RTT_MS=1`(프록시만, 지연 0), `RTT_MS=2`, `RTT_MS=20`. 대기를 뺀 지연은 `LAT_GAP_MS=150 ONLY_LATENCY=1`. 릴리스 빌드, 임시 컨테이너(PostgreSQL 17.12, 원본 55434, Sink 55444).
-- 측정하는 테이블은 `orders`(식별자 `FULL`)다. 그 밖의 방법은 아래 v0.4와 같다.
-- 출력한 결과 줄은 `notes/results-v0.5.md`에 있다.
+- Runs: `make bench` (twice), `make bench RTT_MS=1` (proxy only, delay 0), `RTT_MS=2`, `RTT_MS=20`. The latency without the waiting is `LAT_GAP_MS=150 ONLY_LATENCY=1`. Release build, throw-away containers (PostgreSQL 17.12, source 55434, sink 55444).
+- The table measured is `orders` (replica identity `FULL`). Otherwise the method is that of v0.4 below.
+- The result lines printed are in `notes/results-v0.5.md`.
 
-### 한계
+### Limits
 
-- 직접 접속만 두 번, 나머지는 한 번씩이다. 최대값은 실행마다 다르다.
-- 한 장비(Apple Silicon, OrbStack)이며 준 지연은 고정값이다.
-- 이벤트가 작다. 큰 값, TOAST, 컬럼이 많은 테이블, 식별자가 `FULL`이 아닌 테이블에서는 측정하지 않았다.
-- PostgreSQL 17에서만 측정했다. 스키마 변경이 섞인 부하에서의 처리량은 측정하지 않았다.
+- Only the direct connection was run twice, the others once each. The maximum differs from run to run.
+- It is one machine (Apple Silicon, OrbStack), and the delay that was added is a fixed value.
+- The events are small. Large values, TOAST, tables with many columns, and tables whose replica identity is not `FULL` were not measured.
+- Only PostgreSQL 17 was measured. The throughput under a load that contains schema changes was not measured.
 
-## 분리 구성과 왕복 지연 (v0.4, 2026-12-19)
+## Separate servers and round-trip time (v0.4, 2026-12-19)
 
-원본과 Sink를 다른 서버로 나눈 뒤에도 같은 장비에서는 지연과 처리량이 v0.2와 같은 수준이다. 엔진과 서버 사이에 왕복 지연이 생기면 지연은 왕복 시간의 약 7배만큼 늘고, 처리량은 왕복 20 ms에서 작은 트랜잭션 기준 17분의 1로 줄어든다. 원인은 Sink 트랜잭션 하나에 드는 왕복 횟수이며, 줄이는 작업은 이 Phase의 범위가 아니다.
+After the source and the sink were separated into different servers, latency and throughput on the same machine are still at the level of v0.2. When there is a round-trip time between the engine and the servers, the latency grows by about 7 times the round-trip time, and at a round trip of 20 ms the throughput falls to one seventeenth, for small transactions. The cause is the number of round trips that one sink transaction takes; reducing it is not within the scope of this phase.
 
-| 항목 | 직접 접속 (2회) | 프록시, 지연 0 | 왕복 +2 ms | 왕복 +20 ms |
+| Item | Direct connection (2 runs) | Proxy, delay 0 | Round trip +2 ms | Round trip +20 ms |
 |---|---:|---:|---:|---:|
-| 지연 p50 (ms) | 6.7, 5.1 | 6.1 | 27.5 | 150.0 |
-| 지연 p95 (ms) | 11.2, 8.6 | 9.5 | 33.3 | 197.1 |
-| 지연 최대 (ms) | 39.4, 11.7 | 10.7 | 58.4 | 219.4 |
-| 단일 행 트랜잭션 20,000건 적재 (초) | 0.33, 0.34 | 0.33 | 1.44 | 5.74 |
-| 위 항목의 처리량 (행/초) | 60,606, 58,824 | 60,606 | 13,889 | 3,484 |
-| 20만 행 단일 트랜잭션 적재 (초) | 2.50, 2.52 | 2.56 | 6.11 | 14.93 |
-| 위 항목의 처리량 (행/초) | 80,000, 79,365 | 78,125 | 32,733 | 13,396 |
-| 적재 중 최대 RSS (MB) | 9 | 9 | 9 | 9 |
-| 유휴 30초 동안 서버 CPU (ms, 원본+Sink) | 0, 10 | 10 | 0 | 0 |
-| 유휴 30초 동안 엔진 CPU (ms) | 0 | 0 | 0 | 0 |
+| Latency p50 (ms) | 6.7, 5.1 | 6.1 | 27.5 | 150.0 |
+| Latency p95 (ms) | 11.2, 8.6 | 9.5 | 33.3 | 197.1 |
+| Latency maximum (ms) | 39.4, 11.7 | 10.7 | 58.4 | 219.4 |
+| Backlog of 20,000 single-row transactions (s) | 0.33, 0.34 | 0.33 | 1.44 | 5.74 |
+| Throughput of the above (rows/s) | 60,606, 58,824 | 60,606 | 13,889 | 3,484 |
+| Backlog of a single transaction of 200,000 rows (s) | 2.50, 2.52 | 2.56 | 6.11 | 14.93 |
+| Throughput of the above (rows/s) | 80,000, 79,365 | 78,125 | 32,733 | 13,396 |
+| Peak RSS during the backlogs (MB) | 9 | 9 | 9 | 9 |
+| Server CPU during 30 idle seconds (ms, source + sink) | 0, 10 | 10 | 0 | 0 |
+| Engine CPU during 30 idle seconds (ms) | 0 | 0 | 0 | 0 |
 
-### 해석
+### Interpretation
 
-- **분리의 비용**: 직접 접속의 값은 v0.2의 "다중 행 INSERT" 열(지연 p50 5.8 ms, 71,429행/초, 99,010행/초)과 같은 수준이다. 처리량이 약 15–20% 낮은데, v0.2의 값은 한 번 측정한 것이고 그 뒤 이벤트의 열(`origin`)과 Sink의 세대 검사가 늘었으므로 분리만의 영향으로 나눌 수 없다.
-- **프록시 자체**: 지연을 주지 않은 프록시는 직접 접속과 차이가 없다. 아래의 변화는 준 지연 때문이다.
-- **지연**: 왕복 20 ms에서 p50이 약 144 ms 늘었다. 왕복 약 7회분이다. 원본에서 엔진까지 반 왕복, 그리고 Sink 트랜잭션 하나(시작, INSERT, 체크포인트 갱신, 커밋과 그 사이의 준비 단계)가 나머지다. 왕복 2 ms에서는 약 21 ms 늘어 10회분으로 보이나, 프록시의 지연이 1 ms 단위여서 작은 값은 실제보다 크게 걸린다. 20 ms의 값을 기준으로 본다.
-- **작은 트랜잭션의 처리량**: Sink Actor가 원본 트랜잭션 여러 개를 Sink 트랜잭션 하나로 묶지만(1,000행 또는 50 ms), 묶음마다 왕복이 여러 번이다. 왕복 20 ms에서 초당 3,484행이다.
-- **큰 트랜잭션의 처리량**: INSERT 한 번에 500행이므로 20만 행에 왕복이 400회 이상 든다. 왕복 20 ms에서 초당 13,396행이다.
-- **메모리**: 왕복 지연과 무관하게 9 MB다. 느린 Sink에서도 유한 채널이 수신을 멈춘다.
-- **줄일 수 있는 곳**: Sink 트랜잭션의 문장을 한 번에 보내는 것(파이프라인 전송), INSERT 묶음의 크기. Phase 8(운영 기능)의 성능 항목으로 둔다.
+- **The cost of the separation**: the values with a direct connection are at the level of the "multi-row INSERT" column of v0.2 (latency p50 5.8 ms, 71,429 rows/s, 99,010 rows/s). The throughput is about 15–20% lower, but the values of v0.2 were measured once, and since then a column of the event (`origin`) and the sink's generation check were added, so the effect of the separation alone cannot be singled out.
+- **The proxy itself**: a proxy without an added delay does not differ from a direct connection. The changes below are due to the delay that was added.
+- **Latency**: at a round trip of 20 ms, p50 grew by about 144 ms. That is about 7 round trips. Half a round trip is from the source to the engine, and one sink transaction (begin, INSERT, update of the checkpoint, commit, and the prepare steps between them) is the rest. At a round trip of 2 ms it grew by about 21 ms, which looks like 10 round trips, but the proxy's delay has a granularity of 1 ms, so small values turn out larger than they should be. The value at 20 ms is taken as the reference.
+- **Throughput of small transactions**: the Sink Actor groups several source transactions into one sink transaction (1,000 rows or 50 ms), but each batch takes several round trips. At a round trip of 20 ms that is 3,484 rows per second.
+- **Throughput of large transactions**: one INSERT carries 500 rows, so 200,000 rows take 400 round trips or more. At a round trip of 20 ms that is 13,396 rows per second.
+- **Memory**: 9 MB, regardless of the round-trip time. With a slow sink too, the bounded channel stops the receiving.
+- **Where it can be reduced**: sending the statements of a sink transaction at once (pipelining), the size of the INSERT batches. These are left to the performance items of Phase 8 (operational features).
 
-### 방법
+### Method
 
-- 실행: `make bench`, `make bench RTT_MS=2`, `RTT_MS=20`, `RTT_MS=1`(프록시만, 지연 0). 릴리스 빌드, 임시 컨테이너(`postgres:17-alpine`, 원본 55434, Sink 55444).
-- 왕복 지연: 엔진만 Toxiproxy 2.12.0을 거쳐 두 서버에 접속하고, 프록시마다 양방향에 왕복의 절반씩 지연을 준다. 부하를 넣는 쪽과 측정하는 쪽은 서버에 직접 접속한다.
-- 지연, 적재, RSS, 유휴 비용의 측정 방법은 아래 v0.2의 "방법"과 같다. 지연은 두 서버의 커밋 시각의 차이이며 두 서버는 같은 장비의 시계를 쓴다.
+- Runs: `make bench`, `make bench RTT_MS=2`, `RTT_MS=20`, `RTT_MS=1` (proxy only, delay 0). Release build, throw-away containers (`postgres:17-alpine`, source 55434, sink 55444).
+- Round-trip time: only the engine connects to the two servers through Toxiproxy 2.12.0, and each proxy adds half of the round trip in both directions. The side that writes the load and the side that measures connect to the servers directly.
+- Latency, backlogs, RSS and idle cost are measured as in "Method" of v0.2 below. The latency is the difference between the commit times of the two servers, which use the clock of the same machine.
 
-### 한계
+### Limits
 
-- 직접 접속만 두 번, 나머지는 한 번씩 측정했다. 직접 접속의 지연 최대가 39.4 ms와 11.7 ms로 갈린 것처럼 최대값은 실행마다 다르다.
-- 모든 것이 한 장비(Apple Silicon, OrbStack)에 있다. 준 지연은 고정값이며 손실과 흔들림은 없다.
-- 이벤트가 작다(행당 JSON 약 130바이트). 큰 행과 TOAST 값에서는 측정하지 않았다.
-- 유휴 30초 동안 원본의 WAL이 약 19 kB 늘었다. 직전의 지연 측정이 남긴 서버의 작업(체크포인트 등)이 포함된 값이어서 표에 넣지 않았다. 엔진이 유휴 상태에서 WAL을 만들지 않는다는 것은 `make verify`의 `i7`이 서버를 가라앉힌 뒤에 따로 확인한다.
+- Only the direct connection was measured twice, the others once each. The maximum differs from run to run, as the latency maximum of the direct connection shows with 39.4 ms and 11.7 ms.
+- Everything is on one machine (Apple Silicon, OrbStack). The delay that was added is a fixed value, without loss or jitter.
+- The events are small (about 130 bytes of JSON per row). Large rows and TOAST values were not measured.
+- During the 30 idle seconds the source's WAL grew by about 19 kB. That value includes work of the server left over from the preceding latency measurement (checkpoints and so on), so it is not in the table. That the engine causes no WAL while idle is verified separately by `i7` of `make verify`, after the server has settled.
 
 ---
 
-## 폴링 대비 스트리밍 (v0.2, 2026-12-18)
+## Streaming compared with polling (v0.2, 2026-12-18)
 
-스트리밍은 폴링보다 지연이 약 45배 짧고, 적재 처리량은 시나리오에 따라 20배에서 290배 높으며, 큰 트랜잭션에서 메모리가 늘지 않는다. 스트리밍의 처리량은 처음에 초당 약 1만 행에서 제한됐고, Sink를 다중 행 INSERT로 바꾼 뒤 초당 7만~10만 행이 됐다. v0.2의 기본 모드를 스트리밍으로 둔 결정을 유지한다.
+Streaming has a latency about 45 times shorter than polling, a backlog throughput 20 to 290 times as high depending on the scenario, and its memory does not grow with a large transaction. The throughput of streaming was at first limited to about 10,000 rows per second, and became 70,000 to 100,000 rows per second after the sink was changed to multi-row INSERTs. The decision to make streaming the default mode of v0.2 stands.
 
-### 결과
+### Results
 
-| 항목 | 폴링 | 스트리밍 (행별 INSERT) | 스트리밍 (다중 행 INSERT) |
+| Item | Polling | Streaming (INSERT per row) | Streaming (multi-row INSERT) |
 |---|---:|---:|---:|
-| 지연 p50 / p95 / 최대 (ms) | 262.1 / 479.5 / 515.1 | 5.3 / 7.9 / 11.8 | 5.8 / 9.4 / 23.2 |
-| 유휴 30초 동안 서버 CPU (ms) | 250 | 10 | 20 |
-| 유휴 30초 동안 Consumer CPU (ms) | 30 | 0 | 0 |
-| 단일 행 트랜잭션 20,000건 적재 (초) | 82.46 | 1.96 | 0.28 |
-| 위 항목의 처리량 (행/초) | 243 | 10,204 | 71,429 |
-| 20만 행 단일 트랜잭션 적재 (초) | 43.72 | 19.26 | 2.02 |
-| 위 항목의 처리량 (행/초) | 4,575 | 10,384 | 99,010 |
-| 20만 행 트랜잭션의 최대 RSS (MB) | 343 | 8 | 9 |
+| Latency p50 / p95 / maximum (ms) | 262.1 / 479.5 / 515.1 | 5.3 / 7.9 / 11.8 | 5.8 / 9.4 / 23.2 |
+| Server CPU during 30 idle seconds (ms) | 250 | 10 | 20 |
+| Consumer CPU during 30 idle seconds (ms) | 30 | 0 | 0 |
+| Backlog of 20,000 single-row transactions (s) | 82.46 | 1.96 | 0.28 |
+| Throughput of the above (rows/s) | 243 | 10,204 | 71,429 |
+| Backlog of a single transaction of 200,000 rows (s) | 43.72 | 19.26 | 2.02 |
+| Throughput of the above (rows/s) | 4,575 | 10,384 | 99,010 |
+| Peak RSS with the transaction of 200,000 rows (MB) | 343 | 8 | 9 |
 
-### 해석 (v0.2)
+### Interpretation (v0.2)
 
-- **지연**: 폴링의 지연은 폴링 주기(500ms) 안에서 고르게 분포한다. 스트리밍의 지연은 Sink 트랜잭션 한 번의 왕복 시간이다.
-- **작은 트랜잭션**: 폴링은 트랜잭션마다 저장, 커밋, 슬롯 전진을 따로 왕복하고, peek 호출마다 디코딩 세션을 새로 만든다. 스트리밍은 여러 소스 트랜잭션을 Sink 트랜잭션 하나로 묶는다.
-- **큰 트랜잭션**: 폴링은 peek 결과 전체를 메모리에 올린다(20만 행에 343MB). 스트리밍은 유한 채널과 500행 버퍼만 쓰므로 트랜잭션 크기와 무관하다.
-- **유휴 비용**: 폴링은 변경이 없어도 초당 두 번 디코딩 세션을 만든다. 스트리밍은 Keepalive와 피드백만 주고받는다.
-- **처리량 결정**: 행별 INSERT에서는 두 시나리오가 모두 초당 약 1만 행에서 멈췄다. 원인은 행마다 한 번씩 하는 왕복이다. Sink가 행을 500개까지 모아 `unnest` 배열을 쓰는 INSERT 한 번으로 보내도록 바꿨다. 저장 키, Sink 트랜잭션 경계, 체크포인트 규칙은 그대로다. 변경 후 `make verify`의 조건 2~9가 모두 통과했고, 100만 행 트랜잭션은 142초에서 32초(디버그 빌드)로 줄었다.
+- **Latency**: the latency of polling is distributed evenly within the polling interval (500ms). The latency of streaming is the round-trip time of one sink transaction.
+- **Small transactions**: polling makes separate round trips for storing, committing and advancing the slot for each transaction, and creates a new decoding session with each peek call. Streaming groups several source transactions into one sink transaction.
+- **Large transactions**: polling loads the whole result of the peek into memory (343MB for 200,000 rows). Streaming uses only a bounded channel and a buffer of 500 rows, so it does not depend on the size of the transaction.
+- **Idle cost**: polling creates a decoding session twice per second even when there are no changes. Streaming only exchanges keepalives and feedback.
+- **What decides the throughput**: with an INSERT per row, both scenarios stopped at about 10,000 rows per second. The cause is the round trip made for each row. The sink was changed to gather up to 500 rows and send them in one INSERT that uses `unnest` arrays. The storage key, the boundaries of sink transactions and the checkpoint rules are unchanged. After the change, conditions 2~9 of `make verify` all passed, and the transaction of 1 million rows went from 142 seconds to 32 seconds (debug build).
 
-### 방법 (v0.2)
+### Method (v0.2)
 
-- 실행: `make bench` (`bench.sh`). 릴리스 빌드, 전용 임시 컨테이너(`postgres:17-alpine`, 포트 55434, `track_commit_timestamp=on`), 모드마다 새 DB.
-- 지연: 단일 행 INSERT 200건을 초당 20건으로 넣고, 행마다 `pg_xact_commit_timestamp(Sink 트랜잭션) - pg_xact_commit_timestamp(소스 트랜잭션)`을 계산한다. 두 시각 모두 서버 시계다.
-- 유휴 비용: Consumer가 쓰는 서버 프로세스(백엔드, walsender)의 `/proc/<pid>/stat` CPU 시간 차이. 해상도는 10ms다.
-- 적재: Consumer를 멈춘 상태에서 변경을 쌓은 뒤 Consumer를 시작하고, 마지막 Sink 커밋 시각에서 시작 직전의 서버 시각을 뺀다. Consumer의 시작 시간이 포함된다.
-- 최대 RSS: 적재 중 0.2초 간격의 `ps` 표본.
+- Runs: `make bench` (`bench.sh`). Release build, its own throw-away container (`postgres:17-alpine`, port 55434, `track_commit_timestamp=on`), a new database for each mode.
+- Latency: 200 single-row INSERTs are made at 20 per second, and for each row `pg_xact_commit_timestamp(sink transaction) - pg_xact_commit_timestamp(source transaction)` is computed. Both times are from the server's clock.
+- Idle cost: the difference in CPU time in `/proc/<pid>/stat` of the server processes the consumer uses (backend, walsender). The resolution is 10ms.
+- Backlog: changes are accumulated while the consumer is stopped, the consumer is started, and the server time just before the start is subtracted from the time of the last sink commit. The start time of the consumer is included.
+- Peak RSS: `ps` samples at intervals of 0.2 seconds during the backlog.
 
-### 한계 (v0.2)
+### Limits (v0.2)
 
-- 각 항목을 한 번씩 실행했다. 반복 측정과 분산은 없다.
-- DB와 Consumer가 같은 장비(Apple Silicon, OrbStack)에 있다. 네트워크 왕복이 긴 환경에서는 행별 INSERT와 폴링의 수치가 더 나빠진다.
-- 적재 시간이 1초 미만인 항목(0.28초)은 Consumer 시작 시간의 비중이 커서 처리량 값의 오차가 크다.
-- "행별 INSERT" 열은 Sink 변경 전의 바이너리로 측정했고, 같은 실행에서 폴링과 함께 측정했다. "다중 행 INSERT" 열은 별도 실행이다.
-- 이벤트가 작다(행당 JSON 약 100바이트). 큰 행이나 TOAST 값에서는 측정하지 않았다.
+- Each item was run once. There are no repeated measurements and no variance.
+- The database and the consumer are on the same machine (Apple Silicon, OrbStack). Where network round trips are long, the figures for the INSERT per row and for polling get worse.
+- For the item with a backlog time of less than 1 second (0.28 seconds), the start time of the consumer has a large share, so the error of the throughput value is large.
+- The "INSERT per row" column was measured with the binary from before the change to the sink, in the same run as polling. The "multi-row INSERT" column is a separate run.
+- The events are small (about 100 bytes of JSON per row). Large rows and TOAST values were not measured.

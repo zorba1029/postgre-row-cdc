@@ -12,7 +12,7 @@ The newest release only.
 
 ## What was checked
 
-`notes/security-review.md` (in Korean) lists what was checked before 1.0, what was fixed and what
+`notes/security-review.md` lists what was checked before 1.0, what was fixed and what
 is left. The points an operator should know:
 
 - The HTTP pages (`admin.listen`) have no authentication and no encryption. An address that other

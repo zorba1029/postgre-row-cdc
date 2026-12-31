@@ -53,7 +53,7 @@ Terminal 1 prints a `stored` line for every change. Stop both with Ctrl+C, look 
 docker compose stop
 ~~~
 
-[notes/lab.md](notes/lab.md) explains the log and the tables. **To connect your own PostgreSQL**, follow [notes/quickstart.md](notes/quickstart.md). The documents in `notes/` are in Korean.
+[notes/lab.md](notes/lab.md) explains the log and the tables. **To connect your own PostgreSQL**, follow [notes/quickstart.md](notes/quickstart.md). Every document in `notes/` also exists in Korean (`*-kr.md`).
 
 ## How it was tested
 
@@ -94,8 +94,6 @@ The memory figures measure different things, so only their order of magnitude ca
 All rules and limits are in [notes/behavior.md](notes/behavior.md).
 
 ## Documents
-
-Except for `SECURITY.md` and `CLAUDE.md`, these are in Korean.
 
 | To do this | Read |
 |---|---|

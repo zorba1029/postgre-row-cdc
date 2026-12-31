@@ -53,11 +53,11 @@ cargo build --locked --workspace --bins
 docker compose stop
 ~~~
 
-로그를 읽는 방법과 테이블의 설명은 [notes/lab.md](notes/lab.md)에 있다. **자신의 PostgreSQL에 연결하려면** [notes/quickstart.md](notes/quickstart.md)를 따른다.
+로그를 읽는 방법과 테이블의 설명은 [notes/lab.md](notes/lab-kr.md)에 있다. **자신의 PostgreSQL에 연결하려면** [notes/quickstart.md](notes/quickstart-kr.md)를 따른다.
 
 ## 검증한 방법
 
-전달 보장을 먼저 정의하고 그것을 검사하는 수단을 함께 만들었다. 보장은 일곱 가지 불변식(완전성, 무결성, 순서, 중복의 식별, 위치의 안전성, 유한한 자원, 원본 비간섭)과 Sink의 계약으로 정했다([계획 스펙](notes/pg-row-dev-plan-spec.md) 5장).
+전달 보장을 먼저 정의하고 그것을 검사하는 수단을 함께 만들었다. 보장은 일곱 가지 불변식(완전성, 무결성, 순서, 중복의 식별, 위치의 안전성, 유한한 자원, 원본 비간섭)과 Sink의 계약으로 정했다([계획 스펙](notes/pg-row-dev-plan-spec-kr.md) 5장).
 
 | 수단 | 내용 |
 |---|---|
@@ -66,7 +66,7 @@ docker compose stop
 | 실제 서버의 고장 | 부하 중에 강제 종료, 서버와 브로커의 재시작, 네트워크 단절, 디스크 부족을 일으킨 뒤 대조한다 |
 | 장시간 실행 | 부하, 고장, 대조를 합계 72시간 되풀이했다. 145주기에서 누락과 중복이 없었다. 한 프로세스가 가장 오래 실행된 시간은 2시간 17분이다 |
 
-`make check`와 `make sim`은 DB 없이 실행된다. 나머지 명령은 [notes/testing.md](notes/testing.md)에 있다.
+`make check`와 `make sim`은 DB 없이 실행된다. 나머지 명령은 [notes/testing.md](notes/testing-kr.md)에 있다.
 
 ## Debezium과의 비교
 
@@ -79,7 +79,7 @@ docker compose stop
 | 메모리 | 16–93 MB (프로세스의 RSS) | 1.2–2.7 GB (컨테이너의 최대 메모리) |
 | 단일 행 트랜잭션의 처리량 | 1 | 최대 1.8배 (조정한 설정, Kafka 트랜잭션 없음) |
 
-메모리는 잰 대상이 달라 자릿수만 비교할 수 있다. 조건과 전체 결과는 [notes/debezium-comparison.md](notes/debezium-comparison.md)에 있다.
+메모리는 잰 대상이 달라 자릿수만 비교할 수 있다. 조건과 전체 결과는 [notes/debezium-comparison.md](notes/debezium-comparison-kr.md)에 있다.
 
 **Debezium에 있고 여기에는 없는 것:** PostgreSQL 이외의 소스, 스키마 레지스트리와 Avro, 증분 스냅샷, 변환(SMT).
 
@@ -91,20 +91,20 @@ docker compose stop
 - 이벤트를 저장할 뿐 다른 DB의 같은 테이블에 반영하지는 않는다. 반영하는 소비자는 따로 만들어야 한다.
 - 복제 없는 Kafka 브로커 한 대가 커밋 도중에 강제 종료되면 이벤트가 두 번 쓰일 수 있다. CI에서 두 번 보았고 고치지 않았다.
 
-전체 규칙과 한계는 [notes/behavior.md](notes/behavior.md)에 있다.
+전체 규칙과 한계는 [notes/behavior.md](notes/behavior-kr.md)에 있다.
 
 ## 문서
 
 | 하려는 일 | 문서 |
 |---|---|
-| 실습 환경에서 동작 보기 | [notes/lab.md](notes/lab.md) |
-| 자신의 PostgreSQL에 연결하기 | [notes/quickstart.md](notes/quickstart.md) |
-| 설정, 관찰, 장애의 절차 | [notes/operations.md](notes/operations.md) |
-| 이벤트를 받는 프로그램 만들기 | [notes/behavior.md](notes/behavior.md), Debezium 형식은 [notes/operations.md](notes/operations.md) 10장 |
-| 보안 | [SECURITY.md](SECURITY.md), [notes/security-review.md](notes/security-review.md) |
-| 성능 | [notes/measurement.md](notes/measurement.md) |
-| 코드를 바꾸고 검사하기 | [notes/testing.md](notes/testing.md), [CLAUDE.md](CLAUDE.md) |
-| 설계와 개발의 기록 | [notes/pg-row-dev-plan-spec.md](notes/pg-row-dev-plan-spec.md)와 단계별 스펙, 개발 기록, 검사 결과(`notes/`의 `v*-spec.md`, `dev-log-v*.md`, `results-v*.md`) |
+| 실습 환경에서 동작 보기 | [notes/lab.md](notes/lab-kr.md) |
+| 자신의 PostgreSQL에 연결하기 | [notes/quickstart.md](notes/quickstart-kr.md) |
+| 설정, 관찰, 장애의 절차 | [notes/operations.md](notes/operations-kr.md) |
+| 이벤트를 받는 프로그램 만들기 | [notes/behavior.md](notes/behavior-kr.md), Debezium 형식은 [notes/operations.md](notes/operations-kr.md) 10장 |
+| 보안 | [SECURITY.md](SECURITY.md), [notes/security-review.md](notes/security-review-kr.md) |
+| 성능 | [notes/measurement.md](notes/measurement-kr.md) |
+| 코드를 바꾸고 검사하기 | [notes/testing.md](notes/testing-kr.md), [CLAUDE.md](CLAUDE.md) |
+| 설계와 개발의 기록 | [notes/pg-row-dev-plan-spec.md](notes/pg-row-dev-plan-spec-kr.md)와 단계별 스펙, 개발 기록, 검사 결과(`notes/`의 `v*-spec.md`, `dev-log-v*.md`, `results-v*.md`) |
 
 ## 저장소 구조
 

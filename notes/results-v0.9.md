@@ -1,10 +1,12 @@
-# v0.9(Phase 9) 실행 결과
+# Results of the runs of v0.9 (Phase 9)
 
-각 Step의 dev-log 항목이 근거로 삼는 실행의 결과 줄(`PASS`, `FAIL`, `ALL PASS`, `RESULT`)을 명령과 함께 그대로 둔다. 실패한 실행도 둔다. 커밋별 CI 실행은 끝에 있다.
+English | [한국어](results-v0.9-kr.md)
 
-## Step 1: 넘어온 수정 (2026-12-25)
+The result lines (`PASS`, `FAIL`, `ALL PASS`, `RESULT`) of the runs that the development log's entry of each step relies on, verbatim, with the command. Runs that failed are kept too. The CI runs of each commit are at the end.
 
-**시뮬레이션, 순서를 바꾸기 전의 가짜 커넥터** (`SIM_SEEDS=2000 cargo test --release -p cdc-testkit --test simulation`; 원본을 먼저 확인하는 순서. 실패해야 새 성질이 그 순서를 가려낸다는 근거가 된다. 실패한 131개 중 앞의 셋)
+## Step 1: fixes carried over (2026-12-25)
+
+**Simulation, the fake connector before the order was changed** (`SIM_SEEDS=2000 cargo test --release -p cdc-testkit --test simulation`; the order that checks the source first. It has to fail, which shows that the new property detects that order. The first three of the 131 that failed)
 
 ```text
 simulation: seeds 1..2001 run, 131 failed
@@ -13,7 +15,7 @@ simulation: seeds 1..2001 run, 131 failed
   seed 105 (Transactional, SlotOnly, batch of 4000 rows, ...): life 0: a superseded pipeline that could not reach its source did not end as superseded: Stopped
 ```
 
-**시뮬레이션, 순서를 바꾼 뒤, 멈춤 요청이 단절 뒤 300호출** (`SIM_SEEDS=5000 …`; 실패. 원인은 dev-log의 "실수")
+**Simulation, after the order was changed, with the stop request 300 calls after the cut** (`SIM_SEEDS=5000 …`; failed; the cause is under "Mistakes" in the development log)
 
 ```text
 simulation: seeds 1..5001 run, 3 failed
@@ -22,15 +24,15 @@ simulation: seeds 1..5001 run, 3 failed
   seed 3348 (Transactional, Snapshot { unlisted: Some(16390), chunk_rows: 1000 }, batch of 1 rows, ...): life 1: a superseded pipeline that could not reach its source did not end as superseded: Stopped
 ```
 
-**시뮬레이션, 멈춤 요청을 3,000호출로** (`SIM_SEEDS=20000 …`: 일곱 테스트 `ok`), **`make sim`**
+**Simulation, with the stop request at 3,000 calls** (`SIM_SEEDS=20000 …`: seven tests `ok`), **`make sim`**
 
 ```text
 simulation: seeds 1..5001 run, 0 failed
 ```
 
-**`make check`**: 종료 코드 0.
+**`make check`**: exit code 0.
 
-**`CUT_RUNS=2 CUT_TIMEOUTS="10" PG_VERSION=17 sh experiments/failover/run.sh cut`** (고친 바이너리를 `target/failover-bin`에 복사)
+**`CUT_RUNS=2 CUT_TIMEOUTS="10" PG_VERSION=17 sh experiments/failover/run.sh cut`** (the fixed binaries copied to `target/failover-bin`)
 
 ```text
 RESULT pg=17.12 part=cut wal_sender_timeout=10s run=1 slot_free_s=9.08 second_stored_first_event_s=9.36 second_ended_before=""
@@ -42,7 +44,7 @@ PASS  cut: with the first pipeline cut off from the source the slot stayed in us
 ALL PASS: PostgreSQL 17.12: cut
 ```
 
-**`PG_VERSION=17 sh experiments/failover/run.sh resnap`** (고친 바이너리. 문구가 바뀐 줄과 끝의 판정만 둔다. 다른 줄은 `failover-report.md` 4.1의 것과 위치 값만 다르다)
+**`PG_VERSION=17 sh experiments/failover/run.sh resnap`** (the fixed binaries. Only the line whose text changed and the verdict at the end are kept. The other lines differ from those in 4.1 of `failover-report.md` only in the values of positions)
 
 ```text
 RESULT pg=17.12 part=resnap manual step: UPDATE row_checkpoint SET timeline = 2 (in the sink, by hand)
@@ -52,11 +54,11 @@ PASS  resnap: cdc and cdc snapshot refuse the promoted server; after three manua
 ALL PASS: PostgreSQL 17.12: resnap
 ```
 
-## Step 1: 선행 확인 (2026-12-25)
+## Step 1: prechecks (2026-12-25)
 
-선행 확인의 스크립트가 낸 결과 줄이다. 설명과 서버의 로그 문구는 각 디렉터리의 `REPORT.md`(영문)에 있다. Q1은 결과 줄이 없다(`/usr/bin/sample`이 릴리스 실행 파일의 함수 이름을 낸 것을 확인했다).
+The result lines printed by the scripts of the prechecks. The explanations and the texts of the servers' logs are in the `REPORT.md` (in English) of each directory. Q1 has no result lines (it was confirmed that `/usr/bin/sample` shows the function names of the release binary).
 
-**Q2: 브로커 세 대** (`sh experiments/v09-precheck/q2-cluster/run.sh`)
+**Q2: three brokers** (`sh experiments/v09-precheck/q2-cluster/run.sh`)
 
 ```text
 RESULT layout host_sees="1 127.0.0.1 55551;2 127.0.0.1 55552;3 127.0.0.1 55553"
@@ -101,7 +103,7 @@ RESULT memory when=end heap="-Xmx512m -Xms512m" k1=639.9MiB k2=454.7MiB k3=358.1
 RESULT memory when=after_600000_records heap="-Xmx1G -Xms1G" k1=566.9MiB k2=552.7MiB k3=550.9MiB
 ```
 
-**Q3: 디스크 부족** (`sh experiments/v09-precheck/q3-disk/run.sh`)
+**Q3: no disk space** (`sh experiments/v09-precheck/q3-disk/run.sh`)
 
 ```text
 RESULT part=methods method=tmpfs works=yes enospc=yes content_after_stop_start=no privileged=no
@@ -153,9 +155,9 @@ RESULT kill mode=eos offsets_at_kill=45080 end_offset=240158 transactions=60000 
 RESULT kill mode=eos offsets_at_kill=46294 end_offset=240143 transactions=60000 ids=60000 records=240001 expected=240001 missing=0 duplicates=0 keys_twice_c=0 keys_twice_u=0 keys_twice_d=0 keys_twice_tombstone=0 most_copies=1 start_to_first_record_ms=14359 tps=1040.952674
 ```
 
-## Step 2: 구간별 시간 (2026-12-25)
+## Step 2: the times of the stages (2026-12-25)
 
-**`make stages`** (릴리스 빌드, rustc 1.101.0, PostgreSQL 17, Kafka 4.4.0 한 대; 종료 코드 0)
+**`make stages`** (release build, rustc 1.101.0, PostgreSQL 17, one Kafka 4.4.0; exit code 0)
 
 ```text
 RESULT	pg rtt=0 small (50000 single-row transactions): process seconds	2.09
@@ -397,7 +399,7 @@ RESULT	kafka rtt=20 snapshot (a table of 1000000 rows): sink actor: accounted fo
 DONE
 ```
 
-**측정을 켠 비용, PostgreSQL 경로** (`CDC_STAGE_TIMES=0|1 SMALL_TX=50000 BIG_ROWS=500000 IDLE_SECS=5 sh scripts/bench.sh`, 번갈아 세 번씩)
+**The cost of having the measurement on, PostgreSQL path** (`CDC_STAGE_TIMES=0|1 SMALL_TX=50000 BIG_ROWS=500000 IDLE_SECS=5 sh scripts/bench.sh`, alternating, three times each)
 
 ```text
 RUN stage_times=0 round=1
@@ -480,7 +482,7 @@ RESULT	one transaction of 500000 rows: rows/s	84175
 RESULT	one transaction of 500000 rows: peak RSS MB	13
 ```
 
-**측정을 켠 비용, Kafka 경로** (`CDC_STAGE_TIMES=0|1 ONLY_BACKLOGS=1 sh scripts/kafka-bench.sh`, 번갈아 세 번씩)
+**The cost of having the measurement on, Kafka path** (`CDC_STAGE_TIMES=0|1 ONLY_BACKLOGS=1 sh scripts/kafka-bench.sh`, alternating, three times each)
 
 ```text
 RUN stage_times=0 round=1
@@ -569,7 +571,7 @@ RESULT	one transaction of 1000000 rows: peak RSS MB	28
 RESULT	events stored	1100001
 ```
 
-**같은 것, 단일 행 30만 건** (`CDC_STAGE_TIMES=0|1 ONLY_BACKLOGS=1 SMALL_TX=300000 BIG_ROWS=1000 sh scripts/kafka-bench.sh`; 걸러 낸 줄만 남겼다)
+**The same with 300,000 single rows** (`CDC_STAGE_TIMES=0|1 ONLY_BACKLOGS=1 SMALL_TX=300000 BIG_ROWS=1000 sh scripts/kafka-bench.sh`; only the filtered lines are kept)
 
 ```text
 RUN stage_times=0
@@ -586,7 +588,7 @@ start and one row: seconds	2.26
 300000 single-row transactions: seconds	5.31
 ```
 
-**같은 부하를 `cdc --once`로** (`STAGE_TIMES=0|1 SINKS=kafka RTTS=0 LOADS=small SMALL_TX=200000 sh scripts/stages.sh`, 번갈아 세 번씩 가운데 출력을 읽은 두 번; 걸러 낸 줄만 남겼다)
+**The same load with `cdc --once`** (`STAGE_TIMES=0|1 SINKS=kafka RTTS=0 LOADS=small SMALL_TX=200000 sh scripts/stages.sh`; of three times each, alternating, the two whose output was read; only the filtered lines are kept)
 
 ```text
 kafka rtt=0 small (200000 single-row transactions): process seconds, stages not measured	4.54
@@ -597,7 +599,7 @@ kafka rtt=0 small (200000 single-row transactions): process seconds	4.52
 kafka rtt=0 small (200000 single-row transactions): transactions / commits	200000 / 200
 ```
 
-**한 번에 보내는 행 수** (`CDC_SINK_INSERT_ROWS=N SINKS=pg LOADS=big RTTS="0 20" sh scripts/stages.sh`; 걸러 낸 줄만 남겼다)
+**The number of rows sent at once** (`CDC_SINK_INSERT_ROWS=N SINKS=pg LOADS=big RTTS="0 20" sh scripts/stages.sh`; only the filtered lines are kept)
 
 ```text
 RUN insert_rows=100
@@ -623,9 +625,9 @@ pg rtt=20 big (one transaction of 500000 rows): sink actor:   of it encoding	0.3
 pg rtt=20 big (one transaction of 500000 rows): sink actor:   of writes and commits, exchanges with the store	4.842 (79%)
 ```
 
-**CPU 프로파일** (`PROFILE=6 RTTS=0 LOADS="big wide snapshot" BIG_ROWS=1000000 WIDE_ROWS=300000 SNAP_ROWS=2000000 sh scripts/stages.sh`; 종료 코드 0. 표본을 묶은 비율은 `measurement.md`에 있다. 호출 트리의 파일은 저장소에 두지 않았다)
+**CPU profiles** (`PROFILE=6 RTTS=0 LOADS="big wide snapshot" BIG_ROWS=1000000 WIDE_ROWS=300000 SNAP_ROWS=2000000 sh scripts/stages.sh`; exit code 0. The shares of the grouped samples are in `measurement.md`. The files with the call trees are not kept in the repository)
 
-**운영 중 대조의 비용** (`make online-bench`; 종료 코드 0)
+**The cost of a comparison while the source is written to** (`make online-bench`; exit code 0)
 
 ```text
 RESULT	storing 10000000 rows seconds	126.2
@@ -640,16 +642,16 @@ RESULT	work database of the verifier MB	3130
 DONE
 ```
 
-**`make check`** (구간 측정의 코드를 넣은 뒤): 종료 코드 0. **`make sim`**:
+**`make check`** (after the code that measures the stages was added): exit code 0. **`make sim`**:
 
 ```text
 simulation: seeds 1..5001 run, 0 failed
 ```
 
 
-## Step 3: 한 번에 보내는 행 수 (2026-12-25)
+## Step 3: the number of rows sent at once (2026-12-25)
 
-**값마다 네 부하** (`CDC_SINK_INSERT_ROWS=N SINKS=pg sh scripts/stages.sh`; 처리량의 줄만 남겼다. 종료 코드 0)
+**Four loads for each value** (`CDC_SINK_INSERT_ROWS=N SINKS=pg sh scripts/stages.sh`; only the lines of the throughput are kept. Exit code 0)
 
 ```text
 RUN insert_rows=500
@@ -708,7 +710,7 @@ RESULT	pg rtt=20 wide (one transaction of 100000 rows of 30 columns): seconds of
 RESULT	pg rtt=20 snapshot (a table of 1000000 rows): seconds of the phase, without its beginning and end / rows / rows per second	26.411 / 1000000 / 37863
 ```
 
-**기본값을 2,000으로 바꾼 뒤의 검사** (차례로 실행. 모두 종료 코드 0)
+**The checks after the default was changed to 2,000** (run one after the other; exit code 0 for all)
 
 ```text
 START check 23:51:02
@@ -783,41 +785,41 @@ RESULT	4 readers, the sink paused for 20 s: peak RSS MB	70
 PASS  frozen: 2000000 rows with the sink paused for 20 s: peak RSS 70 MB, below 300 MB; no restart
 ```
 
-**`make verify BIG_ROWS=100000 ROUNDS=6 QUIET_SECS=120`** (PASS 26줄, FAIL 0줄; 끝의 줄)
+**`make verify BIG_ROWS=100000 ROUNDS=6 QUIET_SECS=120`** (26 lines PASS, 0 lines FAIL; the last lines)
 
 ```text
 ALL PASS: 4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi ddl load i7
 ```
 
-**`make faults`** (PASS 10줄, FAIL 0줄; 끝의 줄)
+**`make faults`** (10 lines PASS, 0 lines FAIL; the last lines)
 
 ```text
 ALL PASS: crash servers down net
 ```
 
-**`make snapshot`** (PASS 41줄, FAIL 0줄; 끝의 줄)
+**`make snapshot`** (41 lines PASS, 0 lines FAIL; the last lines)
 
 ```text
 ALL PASS: rows never ddl wait load i7 crash again
 ```
 
-**`make ops`** (PASS 39줄, FAIL 0줄; 끝의 줄)
+**`make ops`** (39 lines PASS, 0 lines FAIL; the last lines)
 
 ```text
 ALL PASS: config names metrics status idle kafka online tls ktls
 ```
 
-**`make verifier-check`** (PASS 62줄, FAIL 0줄; 끝의 줄)
+**`make verifier-check`** (62 lines PASS, 0 lines FAIL; the last lines)
 
 ```text
 ALL PASS
 ```
 
-## Step 4: 브로커 세 대 (`make kafka-cluster`)
+## Step 4: three brokers (`make kafka-cluster`)
 
-전체 실행의 결과 줄을 실행 순서대로 둔다. 실패한 실행도 둔다. 줄은 460자에서 잘랐다.
+The result lines of the full runs in the order in which they were made. Runs that failed are kept too. Lines are cut at 460 characters.
 
-**실행 1** — `make kafka-cluster`. 첫 전체 실행. `minisr`의 끝에서 스크립트의 결함(`min.insync.replicas`를 지울 수 없다)으로 실패. 다시 시작의 사유는 대부분 `reading: … BrokerTransportFailure`였다.
+**Run 1** — `make kafka-cluster`. The first full run. Failed at the end of `minisr` through a defect of the script (`min.insync.replicas` cannot be deleted). The reason for most restarts was `reading: … BrokerTransportFailure`.
 
 ```text
 PASS  start: three brokers, the topics of the sink with three replicas; the pipeline stores the load
@@ -829,7 +831,7 @@ FAIL  minisr: min.insync.replicas was not set back: Caused by: org.apache.kafka.
 rc=2
 ```
 
-**실행 2** — `make kafka-cluster`. 읽기에서 브로커 하나와의 연결 실패를 넘기도록 고친 뒤. 노드가 없는 동안 새 테이블을 만드는 단계를 더했다. `minisr`에서 파이프라인이 끝났다(`UNKNOWN_TOPIC_OR_PART`).
+**Run 2** — `make kafka-cluster`. After the reading was changed to pass over a failed connection to one broker. A step that creates a new table while a node is missing was added. The pipeline ended in `minisr` (`UNKNOWN_TOPIC_OR_PART`).
 
 ```text
 PASS  start: three brokers, the topics of the sink with three replicas; the pipeline stores the load
@@ -841,7 +843,7 @@ FAIL  minisr: the pipeline ended: 2026-12-26 01:07:12.070 ERROR cdc: sink stoppe
 rc=2
 ```
 
-**실행 3** — `make kafka-cluster`. 트랜잭션 안의 "unknown topic"을 일시적 오류로 분류한 뒤. `rolling`에서 파이프라인이 끝났다(`InvalidReplicationFactor`).
+**Run 3** — `make kafka-cluster`. After "unknown topic" inside a transaction was classified as transient. The pipeline ended in `rolling` (`InvalidReplicationFactor`).
 
 ```text
 PASS  start: three brokers, the topics of the sink with three replicas; the pipeline stores the load
@@ -853,7 +855,7 @@ PASS  minisr: with min.insync.replicas=3 and node 1 down the pipeline started ag
 FAIL  rolling, round 1: the pipeline ended: 2026-12-26 01:19:44.738 ERROR cdc: sink stopped: creating a topic: cluster.public.load_r35_s2_log: InvalidReplicationFactor (Broker: Invalid replication factor)
 rc=2
 ```
-**실행 4** — `make kafka-cluster`. 새 토픽의 `InvalidReplicationFactor`를 쓰는 중인 Sink에서는 일시적 오류로 분류한 뒤. 약 32분.
+**Run 4** — `make kafka-cluster`. After `InvalidReplicationFactor` for a new topic was classified as transient in a sink that is in use. About 32 minutes.
 
 ```text
 PASS  start: three brokers, the topics of the sink with three replicas; the pipeline stores the load
@@ -877,7 +879,7 @@ ALL PASS: leader coordinator two minisr rolling snapshot
 rc=0
 ```
 
-**되풀이 1** — `ONLY="leader coordinator" KILLS=15 sh scripts/kafka-cluster.sh`. 브로커의 힙 512 MB. 리더 15회 뒤, 조정자를 종료하던 중 다시 시작한 브로커가 `java.lang.OutOfMemoryError: Java heap space`로 끝났다(부하의 실행 101번, 테이블의 토픽 713개). 끝의 대조에 이르지 못했다.
+**Repetition 1** — `ONLY="leader coordinator" KILLS=15 sh scripts/kafka-cluster.sh`. Heap of the brokers 512 MB. After 15 leader kills, while the coordinator was being killed, a broker that had been started again ended with `java.lang.OutOfMemoryError: Java heap space` (run 101 of the load, 713 topics of tables). The comparison at the end was not reached.
 
 ```text
 PASS  start: three brokers, the topics of the sink with three replicas; the pipeline stores the load
@@ -886,7 +888,7 @@ FAIL  coordinator: the cluster was not whole again within 180 s (running: 1 2 , 
 rc=1
 ```
 
-**되풀이 2** — `KAFKA_HEAP="-Xmx1536m -Xms1536m" ONLY="leader coordinator" KILLS=15 sh scripts/kafka-cluster.sh`. 강제 종료 30회, 약 49분(그중 `verifier kafka`가 약 17분).
+**Repetition 2** — `KAFKA_HEAP="-Xmx1536m -Xms1536m" ONLY="leader coordinator" KILLS=15 sh scripts/kafka-cluster.sh`. 30 kills, about 49 minutes (about 17 of them `verifier kafka`).
 
 ```text
 PASS  start: three brokers, the topics of the sink with three replicas; the pipeline stores the load
@@ -902,7 +904,7 @@ ALL PASS: leader coordinator
 rc=0
 ```
 
-**`min.insync.replicas=3`만** — `ONLY=minisr sh scripts/kafka-cluster.sh`. 파이프라인의 로그에 `NOT_ENOUGH_REPLICAS`는 없다(0줄): 클라이언트가 그 답을 받고 안에서 다시 보내며, 파이프라인에는 커밋의 시간 초과와 `OffsetNotAvailable`로 보인다.
+**Only `min.insync.replicas=3`** — `ONLY=minisr sh scripts/kafka-cluster.sh`. There is no `NOT_ENOUGH_REPLICAS` in the pipeline's log (0 lines): the client receives that answer and sends again by itself, and the pipeline sees a commit that timed out and `OffsetNotAvailable`.
 
 ```text
 PASS  start: three brokers, the topics of the sink with three replicas; the pipeline stores the load
@@ -917,18 +919,18 @@ ALL PASS: minisr
 rc=0
 ```
 
-## Step 5: 디스크 부족 (`make disk-full`)
+## Step 5: no disk space (`make disk-full`)
 
-실행 순서대로 둔다. 실패한 실행도 둔다. 줄은 700자에서 잘랐다.
+In the order in which they were made. Runs that failed are kept too. Lines are cut at 700 characters.
 
-**수정 전의 바이너리로** — `BIN=target/old-bin ONLY=sinkwal sh scripts/disk-full.sh` (이때의 `sinkwal`은 지금의 `sinkdata`다: WAL이 다른 파일 시스템에 있고 데이터만 가득 찬다). SQLSTATE 53100을 치명적으로 분류하던 때다.
+**With the binaries of before the fix** — `BIN=target/old-bin ONLY=sinkwal sh scripts/disk-full.sh` (`sinkwal` at that time is what is now `sinkdata`: the WAL is on another filesystem and only the data is full). SQLSTATE 53100 was still classified as fatal.
 
 ```text
 FAIL  sinkwal: the pipeline ended when the disk of its sink was full: HINT: Check free disk space.
 2026-12-26 01:53:59.951 ERROR cdc: sink stopped: db error: ERROR: could not extend file "base/16384/16391": No space left on device
 ```
 
-**53100을 일시적으로 분류한 뒤, 같은 부분** — `ONLY=sinkwal sh scripts/disk-full.sh`
+**The same part after 53100 was classified as transient** — `ONLY=sinkwal sh scripts/disk-full.sh`
 
 ```text
 PASS  sinkwal: after 13 transactions the sink's disk was full (0 MB free); the sink's server did not end; the pipeline started again 6 times and did not end: 6x sink stopped: db error: ERROR: could not extend file "base/N/N": No space left on device; the source kept up to 6 MB of WAL for it; after space was made it stored everything
@@ -937,7 +939,7 @@ PASS  sinkwal: the sink's server reported the full disk to the pipeline (SQLSTAT
 ALL PASS: sinkwal
 ```
 
-**실행 1** — `sh scripts/disk-full.sh` 전체. `wal`에서 스크립트의 판정이 틀렸다: `pg_wal`의 크기를 쟀는데, 서버는 쓸 일이 없는 세그먼트도 `min_wal_size`만큼 남긴다. 슬롯이 붙잡은 WAL을 재도록 고쳤다.
+**Run 1** — `sh scripts/disk-full.sh`, all parts. The script's verdict in `wal` was wrong: it measured the size of `pg_wal`, but the server keeps segments it has no use for, up to `min_wal_size`. It was changed to measure the WAL held by the slot.
 
 ```text
 PASS  slot: nobody read the slot; `cdc status --max-lag-bytes 8000000` warned after 4 transactions, the server invalidated the slot (max_slot_wal_keep_size=32MB) after 19, and the pipeline refuses to run (exit code 1)
@@ -945,7 +947,7 @@ FAIL  wal: the source still keeps 80 MB of WAL after the pipeline stored everyth
 rc=1
 ```
 
-**실행 2** — `ONLY="wal sink broker" sh scripts/disk-full.sh`
+**Run 2** — `ONLY="wal sink broker" sh scripts/disk-full.sh`
 
 ```text
 PASS  wal: nobody read the slot; `cdc status --max-lag-bytes 16000000` warned after 8 transactions; after 25 the source's disk was full (9 MB free): PANIC:  could not write to file "pg_wal/xlogtemp.276": No space left on device; the server ended (`cdc status` then: exit code 2); a pipeline started then tried 5 times and did not end; after space was made and the server was started again it stored everything, and the WAL the source keeps for the slot went from 54 MB to 0 MB
@@ -959,7 +961,7 @@ ALL PASS: wal sink broker
 rc=0
 ```
 
-**실행 3** — `ONLY="sinkdata sinkwal" sh scripts/disk-full.sh`. WAL의 파일 시스템이 차는 경우(`sinkwal`)를 더한 뒤. 파이프라인은 이어 갔으나 `verifier`의 작업 DB가 같은 서버의 400 MB 디스크에 들어가지 못했다(스크립트의 크기 문제). 데이터 디스크를 1,000 MB로 했다.
+**Run 3** — `ONLY="sinkdata sinkwal" sh scripts/disk-full.sh`. After the case in which the filesystem of the WAL is full (`sinkwal`) was added. The pipeline went on, but the work database of `verifier` did not fit on the 400 MB disk of the same server (a matter of the sizes in the script). The data disk was set to 1,000 MB.
 
 ```text
 PASS  sinkdata: after 13 transactions the sink's /disk was full (0 MB free); the sink's server did not end; the pipeline started again 6 times and did not end: 6x sink stopped: db error: ERROR: could not extend file "base/N/N": No space left on device; the source kept up to 6 MB of WAL for it; after space was made it stored everything
@@ -969,7 +971,7 @@ FAIL  sinkwal: the state differs: 2026-12-26 02:04:24.260 ERROR verifier: compar
 rc=1
 ```
 
-**실행 4** — `ONLY=sinkwal sh scripts/disk-full.sh`
+**Run 4** — `ONLY=sinkwal sh scripts/disk-full.sh`
 
 ```text
 PASS  sinkwal: after 20 transactions the sink's /wal was full (0 MB free); the sink's server ended; the pipeline started again 6 times and did not end: 5x connection closed;1x sink stopped: db error: PANIC: could not write to file "pg_wal/xlogtemp.N": No space left on device; the source kept up to 6 MB of WAL for it; after space was made and the server was started again it stored everything
@@ -979,7 +981,7 @@ ALL PASS: sinkwal
 rc=0
 ```
 
-**실행 5** — `make disk-full` 전체. 6분 42초.
+**Run 5** — `make disk-full`, all parts. 6 min 42 s.
 
 ```text
 PASS  slot: nobody read the slot; `cdc status --max-lag-bytes 8000000` warned after 4 transactions, the server invalidated the slot (max_slot_wal_keep_size=32MB) after 18, and the pipeline refuses to run (exit code 1)
@@ -1000,19 +1002,19 @@ ALL PASS: slot wal sink sinkdata sinkwal broker
 rc=0
 ```
 
-## Step 4, 5: 고친 뒤의 기존 검사
+## Steps 4 and 5: the existing checks after the fixes
 
-`sink-kafka`, `sink-postgres`, `source-postgres`의 분류를 고친 뒤. 모두 종료 코드 0.
+After the classification in `sink-kafka`, `sink-postgres` and `source-postgres` was fixed. Exit code 0 for all.
 
 ```text
 make check                          rc=0 (04:13:25 – 04:14:57)
-make kafka-sink                     PASS 49줄, FAIL 0줄   ALL PASS: contract new setup events crash batch one multi load damage snapshot
-make kafka-faults BIG_ROWS=100000   PASS 17줄, FAIL 0줄   ALL PASS: crash servers down net two big snapshot
+make kafka-sink                     PASS 49 lines, FAIL 0 lines   ALL PASS: contract new setup events crash batch one multi load damage snapshot
+make kafka-faults BIG_ROWS=100000   PASS 17 lines, FAIL 0 lines   ALL PASS: crash servers down net two big snapshot
 ```
 
-## Step 6: 장시간 실행의 스크립트 (짧은 시험)
+## Step 6: the script of the long run (a short try)
 
-`SOAK_DIR=target/soak-test CYCLES=2 EPOCH=2 HARD=1 GAP=5 LOAD_TX=1200 HOURS=1 sh scripts/soak.sh`. 스크립트가 도는지를 본 것이고 장시간 실행이 아니다.
+`SOAK_DIR=target/soak-test CYCLES=2 EPOCH=2 HARD=1 GAP=5 LOAD_TX=1200 HOURS=1 sh scripts/soak.sh`. This shows that the script runs; it is not a long run.
 
 ```text
 2026-12-26 03:54:25 START hours=1 epoch=2 hard=1 gap=5 load_tx=1200 passed=0 seconds=0
@@ -1023,9 +1025,9 @@ make kafka-faults BIG_ROWS=100000   PASS 17줄, FAIL 0줄   ALL PASS: crash serv
 2026-12-26 04:13:11 END passed=2 seconds=1126
 ```
 
-## Step 6: 6시간 실행, 첫 시도 (멈춤)
+## Step 6: the 6-hour run, first attempt (stopped)
 
-`BIN=target/soak-bin HOURS=6 sh scripts/soak.sh`(커밋 `8cc4540`의 바이너리). 둘째 주기의 대조 도중에 멈췄다: 실패가 아니라 `verifier state`의 이벤트 복사가 9분(이벤트 89만 건, 스키마 버전 3,118개), 그 뒤 약 15분(이벤트 144만 건)으로 늘어나서다. 기록(`target/soak/results`)은 다음과 같고, 둘째 주기는 `CYCLE` 줄 없이 끝났다(세지 않는다).
+`BIN=target/soak-bin HOURS=6 sh scripts/soak.sh` (binaries of commit `8cc4540`). Stopped during the comparison of the second cycle: not because of a failure, but because the copy of the events by `verifier state` had grown to 9 minutes (890,000 events, 3,118 schema versions) and then to about 15 minutes (1.44 million events). The record (`target/soak/results`) follows; the second cycle ended without a `CYCLE` line (it does not count).
 
 ```text
 2026-12-26 04:57:50 START hours=6 epoch=6 hard=2 gap=60 load_tx=4000 passed=0 seconds=0
@@ -1034,27 +1036,27 @@ make kafka-faults BIG_ROWS=100000   PASS 17줄, FAIL 0줄   ALL PASS: crash serv
 2026-12-26 05:56:32 RESOURCE cycle=2 epoch=1 kind=hard a_rss_mb=18 a_fds=17 a_age_s=1965 b_rss_mb=19 b_fds=39 b_age_s=1959 slot_a_mb=0 slot_b_mb=0 source_mb=597 sink_mb=1628 brokers_mb=1776 events_a=888483 topics=63 a_restarts=8 b_restarts=6 a_rows=448066 b_rows=447445
 ```
 
-둘째 주기에서 대조가 끝난 시각(로그 파일의 시각): 부하 끝 05:56:29, `a.state` 06:05:50, `b.kafka` 06:08:10, `b.state` 06:17:20, `b.events` 06:17:44. `a.state`의 9분 가운데 복사가 05:56:29–06:05:41이고 테이블을 다시 만들고 비교한 것은 9초다.
+When the comparisons of the second cycle finished (times of the log files): end of the load 05:56:29, `a.state` 06:05:50, `b.kafka` 06:08:10, `b.state` 06:17:20, `b.events` 06:17:44. Of the 9 minutes of `a.state` the copy took 05:56:29–06:05:41; rebuilding the tables and comparing them took 9 seconds.
 
-그 Sink에서 본 질의의 계획과 시간(이벤트 1,444,599건, 버전 3,118개, 테이블 60개):
+The plan and the time of the query on that sink (1,444,599 events, 3,118 versions, 60 tables):
 
 ```text
-고치기 전 (EXPLAIN): SubPlan 4(없어진 열의 계산, 버전 전체의 CTE Scan)가 결과 행마다 실행된다
+Before the fix (EXPLAIN): SubPlan 4 (working out the dropped columns, a CTE Scan of all versions) runs for every row of the result
   Hash Join  (cost=4845.28..7870484.88 rows=94421 width=177)
-고친 뒤 (EXPLAIN (ANALYZE, TIMING OFF), gone AS MATERIALIZED):
+After the fix (EXPLAIN (ANALYZE, TIMING OFF), gone AS MATERIALIZED):
   CTE gone -> CTE Scan on versions a (actual rows=3118 loops=1)
   Execution Time: 6274.801 ms
 ```
 
-고친 뒤 `cargo test -p verifier`와 `make verifier-check`:
+After the fix, `cargo test -p verifier` and `make verifier-check`:
 
 ```text
-make verifier-check   PASS 62줄, FAIL 0줄   ALL PASS (47초)
+make verifier-check   PASS 62 lines, FAIL 0 lines   ALL PASS (47 s)
 ```
 
-## Step 6: 6시간 실행 (통과)
+## Step 6: the 6-hour run (passed)
 
-`BIN=target/soak-bin HOURS=6 sh scripts/soak.sh`(`caffeinate -i` 안에서. 바이너리는 커밋 `87ca2a7`의 디버그 빌드). 2026-12-26 06:26:58–12:32:38. 기록 `target/soak/results` 전체:
+`BIN=target/soak-bin HOURS=6 sh scripts/soak.sh` (inside `caffeinate -i`; the binaries are the debug build of commit `87ca2a7`). 2026-12-26 06:26:58–12:32:38. The whole record `target/soak/results`:
 
 ```text
 2026-12-26 06:26:58 START hours=6 epoch=6 hard=2 gap=60 load_tx=4000 passed=0 seconds=0
@@ -1089,15 +1091,15 @@ make verifier-check   PASS 62줄, FAIL 0줄   ALL PASS (47초)
 2026-12-26 12:32:38 END passed=14 seconds=21939
 ```
 
-합계: 통과한 주기 14(강제 종료가 있는 주기 6, 프로세스를 두는 주기 8), 21,939초, 부하의 실행 34회, 운영 중 대조 56회(하지 못한 것 0), 브로커 강제 종료 14회(주기마다 한 번, `duplicated=0 position_back=0`), `INTERRUPTED`와 `NOTE` 0줄.
+In total: 14 cycles passed (6 with kills, 8 in which the processes are left alone), 21,939 seconds, 34 runs of the load, 56 comparisons while the source was written to (0 that could not be made), 14 broker kills (one a cycle, `duplicated=0 position_back=0`), 0 lines `INTERRUPTED` and `NOTE`.
 
-## Step 7: Debezium과의 비교 (`experiments/debezium-compare/run.sh`)
+## Step 7: the comparison with Debezium (`experiments/debezium-compare/run.sh`)
 
-2026-12-26, 12:59–15:54. 릴리스 빌드(커밋 `87ca2a7`), Debezium 3.8.0.Final, Apache Kafka 4.4.0, PostgreSQL 17.12. 다른 검사를 돌리지 않는 동안 쟀다. 보고서는 `debezium-comparison.md`다. `conditions` 줄은 첫 실행의 것만 싣는다: 다른 실행에서 달라진 설정은 명령에 있다.
+2026-12-26, 12:59–15:54. Release build (commit `87ca2a7`), Debezium 3.8.0.Final, Apache Kafka 4.4.0, PostgreSQL 17.12. Measured while no other checks were running. The report is `debezium-comparison.md`. The line `conditions` is given for the first run only: settings that differed in other runs are in the command.
 
-### 전체, 첫 실행
+### All, first run
 
-`sh experiments/debezium-compare/run.sh` (12:59:19–14:23:44, 종료 코드 1). `dbz-eos`의 `kill`에서 소비자가 240,001번째 레코드를 제한 시간(3,600초)까지 기다렸다: 이 실행 뒤에 소비자를, 끝에 이른 뒤 받은 레코드가 있고 60초 동안 더 오지 않으면 그만두게 고쳤다.
+`sh experiments/debezium-compare/run.sh` (12:59:19–14:23:44, exit code 1). In `kill` of `dbz-eos` the consumer waited for the 240,001st record until its time limit (3,600 s): after this run the consumer was changed to give up when it has received records after reaching the end and no more arrive for 60 seconds.
 
 ```text
 RESULT conditions subject=all postgres_image=postgres:17-alpine kafka_image=apache/kafka:4.4.0 brokers=1 topic=cmp.public.items partitions=1 replication=1 topic_created="by the script, before the subject" table="items(id bigint identity primary key, customer text, cents int, note text), replica identity DEFAULT, about 60 bytes a row" publication="FOR TABLE public.items, made by the script; one slot" source_role=cdc_replicator consumer="on the host, isolation.level=read_committed, fetch.wait.max.ms=5; every time is the host's clock" docker="OrbStack, 14 CPUs, 25232084992 bytes" host="Darwin arm64, 14 CPUs" not_equal="cdc runs on the host and reaches the source and the broker through the published ports; Debezium runs in a container of their network. Memory is the resident set of the process for cdc and the peak of the container's cgroup for Debezium." sizes="LAT_N=200 LAT_GAP_MS=50 IDLE_SECS=30 SMALL_TX=50000 BIG_ROWS=500000 SNAP_ROWS=10000000 KILL_TX=60000 KILL_CLIENTS=4 KILL_RATE=0"
@@ -1145,9 +1147,9 @@ RESULT SOME PARTS FAILED
 ```
 
 
-### 읽는 연결 하나로 `cdc`의 스냅샷
+### The snapshot of `cdc` with one reading connection
 
-`CDC_SNAPSHOT_WORKERS=1 ONLY="cdc snapshot" sh experiments/debezium-compare/run.sh` (14:23:44–14:24:32, 종료 코드 0)
+`CDC_SNAPSHOT_WORKERS=1 ONLY="cdc snapshot" sh experiments/debezium-compare/run.sh` (14:23:44–14:24:32, exit code 0)
 
 ```text
 RESULT subject=cdc measure=snapshot rows=10000000 table_bytes=1011671040 seconds=23.54 rows_per_s=424808 seconds_to_first_record=1.69  peak_rss_mb=67 more_records=0
@@ -1155,9 +1157,9 @@ RESULT ALL PARTS RAN
 ```
 
 
-### 힙 1 GB의 Debezium
+### Debezium with a heap of 1 GB
 
-`HEAP_OPTS="-Xms256M -Xmx1G" ONLY="dbz dbz-tuned dbz-eos start small big snapshot" sh experiments/debezium-compare/run.sh` (14:24:32–14:36:06, 종료 코드 0)
+`HEAP_OPTS="-Xms256M -Xmx1G" ONLY="dbz dbz-tuned dbz-eos start small big snapshot" sh experiments/debezium-compare/run.sh` (14:24:32–14:36:06, exit code 0)
 
 ```text
 RESULT subject=dbz measure=first-start group=stream seconds_to_first_record=12.68 note="an empty table, one row written right after the start; not a measure of its own"
@@ -1179,9 +1181,9 @@ RESULT ALL PARTS RAN
 ```
 
 
-### 전체, 둘째 실행
+### All, second run
 
-`sh experiments/debezium-compare/run.sh` (14:36:06–15:07:43, 종료 코드 1). `dbz-eos`의 `kill`은 첫 실행과 같이 레코드 하나가 오지 않았다. 토픽을 따로 읽어 확인한 뒤(아래) 기다리는 소비자를 끝냈으므로 `kill`의 결과 줄은 없고 `FAIL` 줄에 소비자의 마지막 줄(`ready …`)이 있다.
+`sh experiments/debezium-compare/run.sh` (14:36:06–15:07:43, exit code 1). In `kill` of `dbz-eos` one record did not arrive, as in the first run. After this was confirmed by reading the topic separately (below) the waiting consumer was ended, so there is no result line of `kill`, and the `FAIL` line holds the consumer's last line (`ready …`).
 
 ```text
 RESULT subject=cdc measure=first-start group=stream seconds_to_first_record=2.07 note="an empty table, one row written right after the start; not a measure of its own"
@@ -1224,9 +1226,9 @@ RESULT SOME PARTS FAILED
 ```
 
 
-### 두 실행에서 오지 않은 레코드
+### The record that did not arrive in the two runs
 
-`kafka-dump-log.sh --print-data-log`로 본 `cmp.public.items-0`, 작업자가 죽은 자리의 앞뒤와, 처음부터 다시 읽은 둘째 소비자(`dbz-probe tally`)의 줄. 첫 실행은 키 29861, 둘째 실행은 키 29853의 삭제 표식이 없다.
+`cmp.public.items-0` as shown by `kafka-dump-log.sh --print-data-log`, around the place where the worker died, and the line of a second consumer (`dbz-probe tally`) that read it again from the beginning. The tombstone of key 29861 is missing in the first run, that of key 29853 in the second.
 
 ```text
 # run1, dbz-eos kill (2026-12-26): the records around the worker's kill, from kafka-dump-log of cmp.public.items-0
@@ -1275,9 +1277,9 @@ offset=119484 key={"id":29854} tombstone
 ```
 
 
-### 유휴 구간의 WAL
+### The WAL of the idle interval
 
-`KEEP=1 ONLY="cdc latency idle" sh experiments/debezium-compare/run.sh` (15:14:17–15:15:23, 종료 코드 0), 이어서 그 원본에 `SELECT now(), pg_postmaster_start_time(), pg_current_wal_lsn()`과 `pg_stat_all_tables`의 `last_autoanalyze`를 물었다: 서버의 시작 06:14:22(UTC), `public.items`의 자동 ANALYZE 06:14:52, 물은 때 06:15:23.
+`KEEP=1 ONLY="cdc latency idle" sh experiments/debezium-compare/run.sh` (15:14:17–15:15:23, exit code 0); then that source was asked `SELECT now(), pg_postmaster_start_time(), pg_current_wal_lsn()` and `last_autoanalyze` of `pg_stat_all_tables`: start of the server 06:14:22 (UTC), automatic ANALYZE of `public.items` 06:14:52, time of the question 06:15:23.
 
 ```text
 RESULT subject=cdc measure=first-start group=stream seconds_to_first_record=1.64 note="an empty table, one row written right after the start; not a measure of its own"
@@ -1287,9 +1289,9 @@ RESULT ALL PARTS RAN
 ```
 
 
-### 열 배 큰 적재
+### Backlogs ten times as large
 
-`BUILD=0 SMALL_TX=500000 BIG_ROWS=5000000 ONLY="cdc dbz dbz-tuned dbz-eos start small big" sh experiments/debezium-compare/run.sh` (15:15:23–15:42:49, 종료 코드 0)
+`BUILD=0 SMALL_TX=500000 BIG_ROWS=5000000 ONLY="cdc dbz dbz-tuned dbz-eos start small big" sh experiments/debezium-compare/run.sh` (15:15:23–15:42:49, exit code 0)
 
 ```text
 RESULT subject=cdc measure=first-start group=stream seconds_to_first_record=2.07 note="an empty table, one row written right after the start; not a measure of its own"
@@ -1312,9 +1314,9 @@ RESULT ALL PARTS RAN
 ```
 
 
-### exactly-once의 강제 종료, 세 번 더
+### The kill with exactly-once, three more times
 
-`BUILD=0 ONLY="dbz-eos kill" sh experiments/debezium-compare/run.sh`를 세 번(15:42:49–15:49:02. 종료 코드 0, 0, 1)
+`BUILD=0 ONLY="dbz-eos kill" sh experiments/debezium-compare/run.sh` three times (15:42:49–15:49:02; exit codes 0, 0, 1)
 
 ```text
 RESULT subject=dbz-eos measure=first-start group=kill seconds_to_first_record=12.52 note="an empty table, one row written right after the start; not a measure of its own"
@@ -1330,9 +1332,9 @@ RESULT SOME PARTS FAILED
 ```
 
 
-### exactly-once의 강제 종료, 삭제 표식 없이
+### The kill with exactly-once, without tombstones
 
-`BUILD=0 DBZ_SETTINGS="tombstones.on.delete=false" ONLY="dbz-eos kill" sh experiments/debezium-compare/run.sh`를 세 번(15:49:02–15:54:03. 종료 코드 모두 0)
+`BUILD=0 DBZ_SETTINGS="tombstones.on.delete=false" ONLY="dbz-eos kill" sh experiments/debezium-compare/run.sh` three times (15:49:02–15:54:03; all with exit code 0)
 
 ```text
 RESULT subject=dbz-eos measure=first-start group=kill seconds_to_first_record=12.20 note="an empty table, one row written right after the start; not a measure of its own"
@@ -1347,9 +1349,9 @@ RESULT ALL PARTS RAN
 ```
 
 
-## Step 8: 다시 판단하는 것의 측정 (`experiments/v09-rejudge/run.sh`)
+## Step 8: measurements for the questions judged again (`experiments/v09-rejudge/run.sh`)
 
-`KEEP_LOGS=1 sh experiments/v09-rejudge/run.sh` (2026-12-26 15:07:43–15:13:50, 종료 코드 0. 릴리스 빌드, PostgreSQL Sink, 설정은 기본값)
+`KEEP_LOGS=1 sh experiments/v09-rejudge/run.sh` (2026-12-26 15:07:43–15:13:50, exit code 0; release build, PostgreSQL sink, default settings)
 
 ```text
 RESULT conditions postgres=17.12 sink=postgresql commit=87ca2a7 host="Darwin arm64, 14 CPUs" settings=default
@@ -1360,9 +1362,9 @@ RESULT snapshot rows=10000000 write_tps=2000 snapshot_seconds=119.8 written_mean
 DONE
 ```
 
-## Step 8: 버전별 실행
+## Step 8: the runs for each version
 
-`make versions` (2026-12-26 15:54–18:49, `caffeinate -i` 안에서. 종료 코드 0. 커밋 `87ca2a7`의 코드)
+`make versions` (2026-12-26 15:54–18:49, inside `caffeinate -i`; exit code 0; the code of commit `87ca2a7`)
 
 ```text
 PASS  PostgreSQL 15 verifier-check (52 s): ALL PASS
@@ -1392,7 +1394,7 @@ PASS  PostgreSQL 19 snapshot (274 s): ALL PASS: rows never ddl wait load i7 cras
 PASS  PostgreSQL 19 ops (642 s): ALL PASS: config names metrics status idle kafka online tls ktls
 ```
 
-`PG_VERSION=15 make disk-full` (종료 코드 0)
+`PG_VERSION=15 make disk-full` (exit code 0)
 
 ```text
 PASS  slot: nobody read the slot; `cdc status --max-lag-bytes 8000000` warned after 4 transactions, the server invalidated the slot (max_slot_wal_keep_size=32MB) after 18, and the pipeline refuses to run (exit code 1)
@@ -1412,7 +1414,7 @@ PASS  state tables=4 source_rows=65000 events=65000 rebuilt_rows=65000 missing=0
 ALL PASS: slot wal sink sinkdata sinkwal broker
 ```
 
-`PG_VERSION=19 make disk-full` (종료 코드 0)
+`PG_VERSION=19 make disk-full` (exit code 0)
 
 ```text
 PASS  slot: nobody read the slot; `cdc status --max-lag-bytes 8000000` warned after 4 transactions, the server invalidated the slot (max_slot_wal_keep_size=32MB) after 17, and the pipeline refuses to run (exit code 1)
@@ -1432,9 +1434,9 @@ PASS  state tables=4 source_rows=65000 events=65000 rebuilt_rows=65000 missing=0
 ALL PASS: slot wal sink sinkdata sinkwal broker
 ```
 
-## Step 6: 72시간 실행 (중단함, Phase 10으로 옮김)
+## Step 6: the 72-hour run (stopped, moved to Phase 10)
 
-`BIN=target/soak-bin HOURS=72 sh scripts/soak.sh`(`caffeinate -i` 안에서. 바이너리는 커밋 `87ca2a7`의 디버그 빌드). 2026-12-26 18:59:52에 시작해 23:01에 밖에서 끝냈다: 실패가 아니라, Phase 10에서 코드가 바뀌면 다시 해야 하는 실행이어서 Phase 10의 마지막으로 옮겼다(`dev-log-v0.9.md`). 열째 주기는 도는 중에 끝났고 세지 않는다. 끝낼 때까지의 기록(`target/soak/results`) 전체:
+`BIN=target/soak-bin HOURS=72 sh scripts/soak.sh` (inside `caffeinate -i`; the binaries are the debug build of commit `87ca2a7`). Started 2026-12-26 18:59:52 and ended from outside at 23:01: not because of a failure, but because it is a run that would have to be repeated when the code changes in Phase 10, so it was moved to the end of Phase 10 (`dev-log-v0.9.md`). The tenth cycle was ended while it was running and does not count. The whole record up to that point (`target/soak/results`):
 
 ```
 2026-12-26 18:59:52 START hours=72 epoch=6 hard=2 gap=60 load_tx=4000 passed=0 seconds=0
@@ -1458,18 +1460,18 @@ ALL PASS: slot wal sink sinkdata sinkwal broker
 2026-12-26 22:44:17 CYCLE cycle=9 epoch=2 kind=steady seconds=1242 runs=2 online=4 unmade=0 events=a state_a=566180/1224724 state_b=566180/1225924 kafka_records=1232028 duplicated=0 position_back=0 journal_committed=25202 journal_unknown=0 PASS
 ```
 
-합계: 통과한 주기 9, 13,464초(72시간의 5.2%), 모든 주기에서 `duplicated=0 position_back=0 journal_unknown=0 unmade=0`, `INTERRUPTED`와 `NOTE` 0줄. 이 기록은 72시간의 판정이 아니다.
+In total: 9 cycles passed, 13,464 seconds (5.2% of 72 hours), `duplicated=0 position_back=0 journal_unknown=0 unmade=0` in every cycle, 0 lines `INTERRUPTED` and `NOTE`. This record is not a verdict on the 72 hours.
 
-## 시작 검사의 수정: `make kafka-cluster ONLY=unsettled` (2026-12-27)
+## The fix of the start check: `make kafka-cluster ONLY=unsettled` (2026-12-27)
 
-수정 전의 바이너리(`BIN=target/old-bin ONLY=unsettled sh scripts/kafka-cluster.sh`; `apps/cdc/src/kafka.rs`만 수정 전). 실패(기대한 것):
+The binaries of before the fix (`BIN=target/old-bin ONLY=unsettled sh scripts/kafka-cluster.sh`; only `apps/cdc/src/kafka.rs` as before the fix). Failed (as expected):
 
 ```
 PASS  start: three brokers, the topics of the sink with three replicas; the pipeline stores the load
 FAIL  unsettled: the pipeline ended while the commit could not be read: 2026-12-27 00:12:00.270 ERROR cdc: replication slot unsettled_slot is at 0/1EB9540, ahead of the sink checkpoint 0/1BFAB10: changes between the two were confirmed without being stored and may be missing
 ```
 
-수정한 바이너리(`ONLY=unsettled sh scripts/kafka-cluster.sh`). 통과:
+The fixed binaries (`ONLY=unsettled sh scripts/kafka-cluster.sh`). Passed:
 
 ```
 PASS  start: three brokers, the topics of the sink with three replicas; the pipeline stores the load
@@ -1482,7 +1484,7 @@ PASS  journal transactions=2768 committed=2378 rolled_back=390 unknown=0 missing
 PASS  schemas tables=44 versions=137 events=19829 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
 ```
 
-전체(`BIN=target/cluster-bin KILLS=1 ROLLS=1 sh scripts/kafka-cluster.sh`, 수정한 바이너리, 종료 코드 0):
+All parts (`BIN=target/cluster-bin KILLS=1 ROLLS=1 sh scripts/kafka-cluster.sh`, the fixed binaries, exit code 0):
 
 ```
 PASS  start: three brokers, the topics of the sink with three replicas; the pipeline stores the load
@@ -1505,7 +1507,7 @@ PASS  snapshot tables=238 done=238 reads=198359 unpaired=0 mismatch=0 stray=0 re
 PASS  state tables=238 source_rows=198360 events=419863 rebuilt_rows=198360 missing=0 extra=0 different=0
 ```
 
-수정을 고친 뒤(`inspect`가 위치를 다시 읽는다). `make kafka-faults ONLY=snapshot BIG_ROWS=100000`, 종료 코드 0:
+After the fix itself was fixed (`inspect` reads the position again). `make kafka-faults ONLY=snapshot BIG_ROWS=100000`, exit code 0:
 
 ```
 PASS  load: 1 runs, 0 reconnects of its sessions, 0 transactions with unknown outcome; the pipeline restarted 0 times
@@ -1520,7 +1522,7 @@ PASS  snapshot tables=12 done=12 reads=102805 unpaired=0 mismatch=0 stray=0 repe
 PASS  state tables=12 source_rows=102805 events=206362 rebuilt_rows=102805 missing=0 extra=0 different=0
 ```
 
-`ONLY=unsettled sh scripts/kafka-cluster.sh`, 종료 코드 0:
+`ONLY=unsettled sh scripts/kafka-cluster.sh`, exit code 0:
 
 ```
 PASS  start: three brokers, the topics of the sink with three replicas; the pipeline stores the load
@@ -1533,7 +1535,7 @@ PASS  journal transactions=2768 committed=2378 rolled_back=390 unknown=0 missing
 PASS  schemas tables=44 versions=137 events=19824 repeated=0 gaps=0 unrecorded=0 stray=0 stale=0 ddl=0
 ```
 
-같은 바이너리로 전체. `make kafka-faults BIG_ROWS=100000`, 종료 코드 0:
+All parts with the same binaries. `make kafka-faults BIG_ROWS=100000`, exit code 0:
 
 ```
 PASS  crash: the pipeline died at four points and by a signal, and went on each time
@@ -1556,7 +1558,7 @@ PASS  state tables=236 source_rows=298513 events=620068 rebuilt_rows=298513 miss
 ALL PASS: crash servers down net two big snapshot
 ```
 
-`make kafka-sink`, 종료 코드 0:
+`make kafka-sink`, exit code 0:
 
 ```
 PASS  contract: 11 scenarios on the broker: commit, what is not committed, a position that moved, one writer, a transaction open for too long, schema versions, partitions and TRUNCATE, a sink that was not set up, a record that is too large, two tables for one topic, the record of snapshots
@@ -1611,15 +1613,15 @@ PASS  snapshot: a SNAPSHOT_END that is in one partition only is reported: snapsh
 ALL PASS: contract new setup events crash batch one multi load damage snapshot
 ```
 
-## 병합 뒤: `make kafka-contract` (2026-12-27, 브랜치 `fix-experiments-build`)
+## After the merge: `make kafka-contract` (2026-12-27, branch `fix-experiments-build`)
 
-빌드만 고친 상태. 종료 코드 2, PASS 18줄 뒤에:
+With only the build fixed. Exit code 2, after 18 lines PASS:
 
 ```
 FAIL  i6: write never had to wait; the limit was not reached
 ```
 
-`i6`이 브로커를 멈추는 시점을 고친 뒤. 종료 코드 0:
+After the moment at which `i6` stops the broker was fixed. Exit code 0:
 
 ```
 PASS  S1 (1 partition(s)): 198 commits were confirmed up to 1/31D000, then the broker was killed; after its restart the checkpoint is 1/31D000 and nothing up to 1/31D000 is missing; the rest arrived on the next run
@@ -1651,26 +1653,26 @@ DONE: s1 s2 s3 s4 i6 cost discard errors (partitions: 1 3)
 
 ## CI
 
-| 커밋 | 실행 | 결과 |
+| Commit | Run | Result |
 |---|---|---|
-| `21c5670` (Step 2) | 51799468691 | 여덟 작업 통과 |
-| `21c5670` (Step 2) | 51799447855 | `ops` 실패(`failed to bind host port 127.0.0.1:55534/tcp: address already in use`), 나머지 일곱 통과 |
-| `ff88a78` (Step 3) | 51807779337, 51807784215 | 여덟 작업 통과(두 실행 모두) |
-| `8cc4540` (Step 4, 5) | 51839932754, 51839928291 | 아홉 작업 통과(두 실행 모두. `kafka-cluster`가 처음 돌았다) |
-| `87ca2a7` (verifier의 질의) | 51850517194, 51850513275 | 아홉 작업 통과(두 실행 모두) |
-| `c3ba0f8` (Step 6–8) | 51927026242, 51927021325 | 아홉 작업 통과(두 실행 모두) |
-| `4b713d0` (Step 8, 버전별 실행) | 51931409685 | 아홉 작업 통과 |
-| `4b713d0` (Step 8, 버전별 실행) | 51931413482 | `kafka-cluster` 실패(`leader`에서 죽인 브로커를 다시 시작할 때 `failed to bind host port 127.0.0.1:55606/tcp: address already in use`, `FAIL  leader: node 2 did not start again`), 나머지 여덟 통과. 실패한 작업만 다시 실행해 통과 |
-| `2999c76` (72시간 실행을 Phase 10으로, 브로커 다시 시작의 재시도) | 51958231588, 51958226742 | 아홉 작업 통과(두 실행 모두) |
-| `91bfa96` (CI 결과의 기록) | 51961757779 | `kafka-cluster` 실패(`FAIL  minisr: the pipeline ended: … replication slot row_lab_slot is at 0/5097628, ahead of the sink checkpoint 0/50974F0 …`), 나머지 여덟 통과. 새 결함: `dev-log-v0.9.md` |
-| `91bfa96` (CI 결과의 기록) | 51961753231 | `kafka-faults` 실패(`kafka … duplicated=1 … position_back=1 …`), 나머지 여덟 통과. 알려진 결함(표식 없이 완료된 트랜잭션)의 두 번째 |
-| `8f0ed28` (시작 검사의 수정) | 51969537323, 51969531846 | 두 실행 모두 `kafka-cluster` 실패(`failed to bind host port 127.0.0.1:55606/tcp: address already in use`, `FAIL  the node pg-row-cdc-kcluster-k2 did not start`, `FAIL  leader: node 2 did not start again`), 나머지 여덟 통과. 새 부분 `unsettled`까지 가지 못했다 |
-| `3ba399f` (CI의 포트 예약) | 51973241658, 51973236840 | 아홉 작업 통과(두 실행 모두). `kafka-cluster`의 `PASS  unsettled: …`도 두 실행 모두 |
-| `40d8215` (CI 결과의 기록; 코드는 `3ba399f`) | 51977909383 | `kafka-faults` 실패(`FAIL  snapshot: the request was refused: … ahead of the position 0/8EFAC88 that can be read from the sink, and a transaction of the sink has not ended …`), `kafka-cluster` 실패(`FAIL  unsettled: the position that can be read is , not 0/5B28088`), 나머지 일곱 통과 |
-| `40d8215` (CI 결과의 기록; 코드는 `3ba399f`) | 51977904613 | `kafka-faults` 실패(같은 `snapshot`의 거부), 나머지 여덟 통과 |
-| `e788ede` (시작 검사: 위치를 다시 읽는다) | 51983092909 | 아홉 작업 통과 |
-| `e788ede` (시작 검사: 위치를 다시 읽는다) | 51983097921 | `ops` 실패(`FAIL  names: the source server could not decode the WAL of its slot, 4 times`: `could not map filenumber "base/16384/16871" to relation OID`. PostgreSQL 17.12의 알려진 동작, `dev-log-v0.7.md` Step 3), 나머지 여덟 통과. 실패한 작업만 다시 실행해 통과 |
-| `73ef318` (Phase 9의 마지막 커밋) | 51989386008, 51989380158 | 아홉 작업 통과(두 실행 모두) |
-| `58a8041` (PR #11 병합, `main`) | 51994400889 | 아홉 작업 통과 |
-| `d374810` (실험의 빌드) | 52000583154 | 아홉 작업 통과 |
-| `cfa3bab` (PR #12 병합, `main`) | 52051459006 | 아홉 작업 통과 |
+| `21c5670` (Step 2) | 51799468691 | eight jobs passed |
+| `21c5670` (Step 2) | 51799447855 | `ops` failed (`failed to bind host port 127.0.0.1:55534/tcp: address already in use`), the other seven passed |
+| `ff88a78` (Step 3) | 51807779337, 51807784215 | eight jobs passed (both runs) |
+| `8cc4540` (Steps 4, 5) | 51839932754, 51839928291 | nine jobs passed (both runs; `kafka-cluster` ran for the first time) |
+| `87ca2a7` (the query of verifier) | 51850517194, 51850513275 | nine jobs passed (both runs) |
+| `c3ba0f8` (Steps 6–8) | 51927026242, 51927021325 | nine jobs passed (both runs) |
+| `4b713d0` (Step 8, the runs for each version) | 51931409685 | nine jobs passed |
+| `4b713d0` (Step 8, the runs for each version) | 51931413482 | `kafka-cluster` failed (when the broker killed in `leader` was started again: `failed to bind host port 127.0.0.1:55606/tcp: address already in use`, `FAIL  leader: node 2 did not start again`), the other eight passed. Only the failed job was run again, and passed |
+| `2999c76` (the 72-hour run to Phase 10, another try when a broker is started again) | 51958231588, 51958226742 | nine jobs passed (both runs) |
+| `91bfa96` (the record of the CI results) | 51961757779 | `kafka-cluster` failed (`FAIL  minisr: the pipeline ended: … replication slot row_lab_slot is at 0/5097628, ahead of the sink checkpoint 0/50974F0 …`), the other eight passed. A new defect: `dev-log-v0.9.md` |
+| `91bfa96` (the record of the CI results) | 51961753231 | `kafka-faults` failed (`kafka … duplicated=1 … position_back=1 …`), the other eight passed. The second occurrence of the known defect (a transaction completed without its markers) |
+| `8f0ed28` (the fix of the start check) | 51969537323, 51969531846 | `kafka-cluster` failed in both runs (`failed to bind host port 127.0.0.1:55606/tcp: address already in use`, `FAIL  the node pg-row-cdc-kcluster-k2 did not start`, `FAIL  leader: node 2 did not start again`), the other eight passed. The new part `unsettled` was not reached |
+| `3ba399f` (CI reserves the ports) | 51973241658, 51973236840 | nine jobs passed (both runs). `PASS  unsettled: …` of `kafka-cluster` in both runs too |
+| `40d8215` (the record of the CI results; the code is that of `3ba399f`) | 51977909383 | `kafka-faults` failed (`FAIL  snapshot: the request was refused: … ahead of the position 0/8EFAC88 that can be read from the sink, and a transaction of the sink has not ended …`), `kafka-cluster` failed (`FAIL  unsettled: the position that can be read is , not 0/5B28088`), the other seven passed |
+| `40d8215` (the record of the CI results; the code is that of `3ba399f`) | 51977904613 | `kafka-faults` failed (the same refusal in `snapshot`), the other eight passed |
+| `e788ede` (start check: the position is read again) | 51983092909 | nine jobs passed |
+| `e788ede` (start check: the position is read again) | 51983097921 | `ops` failed (`FAIL  names: the source server could not decode the WAL of its slot, 4 times`: `could not map filenumber "base/16384/16871" to relation OID`; the known behaviour of PostgreSQL 17.12, `dev-log-v0.7.md` Step 3), the other eight passed. Only the failed job was run again, and passed |
+| `73ef318` (the last commit of Phase 9) | 51989386008, 51989380158 | nine jobs passed (both runs) |
+| `58a8041` (merge of PR #11, `main`) | 51994400889 | nine jobs passed |
+| `d374810` (the build of the experiments) | 52000583154 | nine jobs passed |
+| `cfa3bab` (merge of PR #12, `main`) | 52051459006 | nine jobs passed |

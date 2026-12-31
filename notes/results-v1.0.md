@@ -1,10 +1,12 @@
-# v1.0(Phase 10) 실행 결과
+# Results of the runs of v1.0 (Phase 10)
 
-각 Step의 dev-log 항목이 근거로 삼는 실행의 결과 줄(`PASS`, `FAIL`, `ALL PASS`, `RESULT`)을 명령과 함께 그대로 둔다. 실패한 실행도 둔다. 커밋별 CI 실행은 끝에 있다. 장비는 맥미니(Apple M1 8코어, 16 GB, 컨테이너에 12 GB)다.
+English | [한국어](results-v1.0-kr.md)
 
-## Step 1: 장비의 확인과 선행 확인 (2026-12-27)
+The result lines (`PASS`, `FAIL`, `ALL PASS`, `RESULT`) of the runs that the development log's entry of each step relies on, verbatim, with the command. Runs that failed are kept too. The CI runs of each commit are at the end. The machine is a Mac mini (Apple M1 with 8 cores, 16 GB, 12 GB for the containers).
 
-**`make check`**: 통과(`the experiments build`, 3분 29초). **`make smoke`**, **`make live`**: 통과(`PASS order=3 INSERT,UPDATE,DELETE`). **`make verifier-check`**: `PASS` 62줄, `ALL PASS`.
+## Step 1: check of the machine, and prechecks (2026-12-27)
+
+**`make check`**: passed (`the experiments build`, 3 min 29 s). **`make smoke`**, **`make live`**: passed (`PASS order=3 INSERT,UPDATE,DELETE`). **`make verifier-check`**: 62 lines `PASS`, `ALL PASS`.
 
 **`make kafka-sink ONLY="contract setup events"`**
 
@@ -26,13 +28,13 @@ ALL PASS: contract setup events
 2026-12-27 19:16:15 END passed=2 seconds=1075
 ```
 
-**`sh experiments/v10-precheck/q1-debezium-records/run.sh`**: 두 번, 레코드 47개씩. 둘째 실행의 원문이 `records.txt`다.
+**`sh experiments/v10-precheck/q1-debezium-records/run.sh`**: twice, 47 records each. The original output of the second run is `records.txt`.
 
-**`cargo deny check advisories`**(0.22.3; 작업 공간, `debezium-compare`, `kafka-contract`, `kafka-precheck`): `advisories ok` 네 번. **`gitleaks git --redact .`**(8.30.1): `93 commits scanned`, `no leaks found`.
+**`cargo deny check advisories`** (0.22.3; the workspace, `debezium-compare`, `kafka-contract`, `kafka-precheck`): `advisories ok` four times. **`gitleaks git --redact .`** (8.30.1): `93 commits scanned`, `no leaks found`.
 
-## Step 3: 삭제 표식, 지정한 키 (2026-12-27)
+## Step 3: tombstones, chosen keys (2026-12-27)
 
-**`make check`**: 통과. **`make sim SEEDS=20000 START=1`**: `simulation: seeds 1..20001 run, 0 failed`.
+**`make check`**: passed. **`make sim SEEDS=20000 START=1`**: `simulation: seeds 1..20001 run, 0 failed`.
 
 **`make kafka-sink ONLY="contract tombstones"`**
 
@@ -107,20 +109,20 @@ ALL PASS: new setup events crash batch one multi load damage snapshot
 
 ## Step 4 (2026-12-27)
 
-`make check` 종료 코드 0. `make sim SEEDS=20000 START=20001`:
+`make check` exit code 0. `make sim SEEDS=20000 START=20001`:
 
 ```text
 simulation: seeds 20001..40001 run, 0 failed
 ```
 
-`sh experiments/debezium-compare/records.sh`. 인코더를 고치기 전의 실행은 `RESULT records tables=9 compared=59 different=99`, `FAIL  the records differ`였다. 고친 뒤:
+`sh experiments/debezium-compare/records.sh`. The run before the encoder was fixed gave `RESULT records tables=9 compared=59 different=99`, `FAIL  the records differ`. After the fix:
 
 ```text
 RESULT records tables=9 compared=59 different=0
 PASS  the records are those of Debezium but for the differences that are listed
 ```
 
-`make kafka-sink ONLY="contract format"`의 첫 실행은 `contract`를 통과하고 `format`에서 실패했다. 기대한 레코드 수가 틀렸다(슬롯이 먼저 있어 앞의 두 행도 전달된다). 기대값을 고친 뒤 `ONLY="format"`:
+The first run of `make kafka-sink ONLY="contract format"` passed `contract` and failed in `format`. The expected number of records was wrong (the slot existed first, so the first two rows are delivered too). `ONLY="format"` after the expected value was fixed:
 
 ```text
 FAIL  format: the records of accounts are: 2 - 4 c 2 d
@@ -128,7 +130,7 @@ PASS  format: a sink keeps its format: another one is refused by the pipeline, `
 ALL PASS: format
 ```
 
-`make kafka-sink ONLY="tombstones"`, 미리 빌드된 `kafka_put`을 지운 뒤:
+`make kafka-sink ONLY="tombstones"`, after deleting the `kafka_put` built earlier:
 
 ```text
 PASS  tombstones: kafka topics=5 partitions=9 records=45 events=45 tombstones=4 schemas=2 position=0/199B4C0 uncommitted=5 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 tombstone_missing=0 tombstone_stray=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
@@ -146,24 +148,24 @@ ALL PASS: tombstones
 
 ### CI
 
-실행 52097459317(커밋 `ff55d53`, Step 3): `check`, `sim`, `verify`, `faults`, `snapshot`, `ops` 성공, **`kafka-sink` 실패**. 이 기록을 쓸 때 `kafka-faults`, `kafka-cluster`는 실행 중이었다.
+Run 52097459317 (commit `ff55d53`, Step 3): `check`, `sim`, `verify`, `faults`, `snapshot`, `ops` succeeded, **`kafka-sink` failed**. When this was written `kafka-faults` and `kafka-cluster` were still running.
 
 ```text
 PASS  tombstones: another key for a table the sink has events of, and none, are refused; the position record is unchanged
 make: *** [Makefile:95: kafka-sink] Error 127
 ```
 
-원인은 스크립트다. `tombstones`가 쓰는 `kafka_put`을 뒤의 부분만 빌드했다. 그 부분 뒤의 `damage`, `snapshot`은 이 실행에서 돌지 않았다.
+The cause is the script. `kafka_put`, which `tombstones` uses, was built only by a later part. The parts after it, `damage` and `snapshot`, did not run in this run.
 
 ## Step 5 (2026-12-27)
 
-`make kafka-sink ONLY="debezium"`의 첫 실행은 `verifier`가 `-0`을 `0`으로 되돌려 실패했다.
+The first run of `make kafka-sink ONLY="debezium"` failed because `verifier` turned `-0` back into `0`.
 
 ```text
 FAIL  debezium: state differs: state tables=4 source_rows=53 events=149 rebuilt_rows=53 missing=0 extra=0 different=2
 ```
 
-고친 뒤:
+After the fix:
 
 ```text
 PASS  debezium: kafka topics=7 partitions=15 records=174 events=149 tombstones=35 schemas=4 position=0/19A1CA8 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 tombstone_missing=0 tombstone_stray=0 halves=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
@@ -181,20 +183,20 @@ PASS  load (3 partition(s)): 14 not delivered, 71 changed keys, 47 TRUNCATE, 16 
 ALL PASS: debezium
 ```
 
-`make kafka-sink ONLY="dsnapshot"`의 첫 실행. 표식의 키가 헤더와 달랐다:
+The first run of `make kafka-sink ONLY="dsnapshot"`. The keys of the markers differed from the headers:
 
 ```text
 FAIL  snapshot: after the snapshot the verifier reports kafka topics=23 partitions=63 records=48782 events=48691 tombstones=189 schemas=41 position=0/2847E18 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=40 tombstone_missing=0 tombstone_stray=0 halves=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
 ```
 
-키를 고친 뒤 `ONLY="format dsnapshot"`. 스크립트가 계산한 레코드 수가 틀렸다(키가 없는 `UPDATE`를 키가 바뀐 것으로 세었다):
+`ONLY="format dsnapshot"` after the key was fixed. The number of records the script calculated was wrong (it counted an `UPDATE` without a key as one that changed the key):
 
 ```text
 PASS  format: a sink keeps its format: another one is refused by the pipeline, `cdc setup sink` and `cdc snapshot`, and the sink is unchanged; two snapshots in the Debezium format: 4 rows as r, no marker in the table's topic, 4 of them in fdeb.snapshots
 FAIL  snapshot: 68446 956 events and copies of them expected: kafka topics=31 partitions=87 records=68602 events=68446 tombstones=404 schemas=71 position=0/2E89C28 uncommitted=0 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=0 tombstone_missing=0 tombstone_stray=0 halves=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
 ```
 
-스크립트를 고친 뒤 `ONLY="dsnapshot"`:
+`ONLY="dsnapshot"` after the script was fixed:
 
 ```text
 PASS  snapshot: run 1 before the slot (643 transactions), run 2 during the snapshot (540 of 636 in the stream), run 3 after it (643); 21947 READ events of 20 tables in 3 partitions, up to 32 chunks a table; the first start began again 0 time(s) for tables that DDL kept changing
@@ -214,7 +216,7 @@ PASS  snapshot: a marker that is there twice is reported: duplicated=1
 ALL PASS: dsnapshot
 ```
 
-`FORMAT=debezium make kafka-faults`. 표식의 키를 고치기 전의 빌드다. `snapshot` 앞까지 통과했고 `snapshot`은 같은 원인으로 실패했다:
+`FORMAT=debezium make kafka-faults`, with the build of before the fix of the markers' keys. Everything up to `snapshot` passed, and `snapshot` failed for the same reason:
 
 ```text
 PASS  crash: the pipeline died at four points and by a signal, and went on each time
@@ -233,7 +235,7 @@ PASS  schemas tables=228 versions=786 events=1116625 repeated=0 gaps=0 unrecorde
 FAIL  snapshot: the verifier reports the Kafka sink (exit code 1): kafka topics=231 partitions=687 records=2413894 events=2411682 tombstones=4512 schemas=786 position=0/11B91298 uncommitted=415 duplicated=0 misordered=0 misplaced=0 split=0 truncate_copies=0 snapshot_copies=0 malformed=457 tombstone_missing=0 tombstone_stray=0 halves=0 ahead=0 position_back=0 schema_twice=0 changed=0 unknown_topics=0
 ```
 
-키를 고친 뒤 `FORMAT=debezium make kafka-faults ONLY="crash snapshot"`:
+`FORMAT=debezium make kafka-faults ONLY="crash snapshot"` after the key was fixed:
 
 ```text
 PASS  crash: the pipeline died at four points and by a signal, and went on each time
@@ -250,7 +252,7 @@ PASS  state tables=20 source_rows=105926 events=213529 rebuilt_rows=105926 missi
 ALL PASS: crash snapshot (format debezium)
 ```
 
-`make kafka-sink ONLY="multi load tombstones debezium damage snapshot"`(`verifier`를 바꾼 뒤 두 형식):
+`make kafka-sink ONLY="multi load tombstones debezium damage snapshot"` (both formats, after `verifier` was changed):
 
 ```text
 PASS  multi: 4 rows of 26 typed columns; a transaction over three kinds of identity in order (orders UPDATE, order_items UPDATE, order_items UPDATE, accounts UPDATE, accounts UPDATE, order_items DELETE, accounts DELETE); TRUNCATE of two published tables as two events, each in every partition
@@ -387,9 +389,9 @@ PASS  online: a table that is asked for again, and a sink that does not come, en
 ALL PASS
 ```
 
-### CI (Step 4의 커밋)
+### CI (the commit of Step 4)
 
-실행 52100557518(커밋 `caa7f71`): 아홉 작업 모두 성공. Step 3의 실행 52097459317은 이 푸시로 취소되었다(`kafka-cluster`는 끝나지 않았다).
+Run 52100557518 (commit `caa7f71`): all nine jobs succeeded. The run of Step 3, 52097459317, was cancelled by this push (`kafka-cluster` did not finish).
 
 ## Step 6 (2026-12-27)
 
@@ -399,13 +401,13 @@ ALL PASS
 advisories ok, bans ok, licenses ok, sources ok
 ```
 
-`make security`의 첫 실행. 노출 두 건을 찾았다:
+The first run of `make security`. It found two exposures:
 
 ```text
 FAIL  secrets: a password is in the output of: kafka-verifier config8 : 2026-12-27 20:50:47.265 ERROR verifier: VERIFIER_KAFKA_CLIENT: "geheim-rest" is not name=value
 ```
 
-부분 `admin`(앞의 부분이 슬롯을 지웠다)과 `names`(기대한 변경의 수 22가 틀렸다. 21이다)는 스크립트의 잘못으로 한 번씩 실패했다. 고친 뒤 전체:
+The parts `admin` (an earlier part had dropped the slot) and `names` (the expected number of changes, 22, was wrong; it is 21) failed once each through mistakes of the script. All parts after the fix:
 
 ```text
 PASS  secrets: 60 runs with RUST_LOG=trace, 8883 lines: no password in any
@@ -418,7 +420,7 @@ PASS  roles: LOGIN, REPLICATION and SELECT on the published tables are enough fo
 ALL PASS: secrets admin names roles
 ```
 
-같은 트리의 `make check`: 종료 코드 0. `make ops`:
+`make check` on the same tree: exit code 0. `make ops`:
 
 ```text
 PASS  config: a setting comes from the environment, then the file, then the default; --config before CDC_CONFIG; a password is not printed; 8 wrong settings are refused before anything is opened
@@ -463,9 +465,9 @@ PASS  ktls: no encryption, a certificate of another authority and a wrong passwo
 ALL PASS: config names metrics status idle kafka online tls ktls
 ```
 
-### CI (Step 5의 커밋)
+### CI (the commit of Step 5)
 
-실행 52106616313(커밋 `5ff2d0b`): 모든 작업 성공(`kafka-faults`는 두 형식).
+Run 52106616313 (commit `5ff2d0b`): all jobs succeeded (`kafka-faults` in two formats).
 
 ## Step 7 (2026-12-27)
 
@@ -539,7 +541,7 @@ PASS  rows: snapshot tables=7 done=7 reads=18600 unpaired=0 mismatch=0 stray=0 r
 ALL PASS: rows
 ```
 
-`KAFKA_IMAGE=apache/kafka:3.9.2`와 `4.0.2`의 첫 실행은 부분 `events`에서 종료 코드 1로 끝났다(콘솔 도구의 옵션 이름). 고친 뒤:
+The first runs with `KAFKA_IMAGE=apache/kafka:3.9.2` and `4.0.2` ended in the part `events` with exit code 1 (the name of an option of the console tools). After the fix:
 
 `KAFKA_IMAGE=apache/kafka:3.9.2 make kafka-sink ONLY="contract setup events crash multi tombstones debezium snapshot"`:
 
@@ -643,7 +645,7 @@ PASS  snapshot: a SNAPSHOT_END that is in one partition only is reported: snapsh
 ALL PASS: contract setup events crash multi tombstones debezium snapshot
 ```
 
-`make takeover`(v0.9는 커밋 `cfa3bab`). 앞의 두 실행은 스크립트의 잘못으로 실패했다(파이프라인이 멈춘 상태에서 WAL의 끝까지 기다림, 다시 읽은 뒤의 저널 비교):
+`make takeover` (v0.9 is commit `cfa3bab`). The two runs before it failed through mistakes of the script (waiting for the end of the WAL with the pipeline stopped; the comparison with the journal after tables were read again):
 
 ```text
 PASS  postgres: state tables=20 source_rows=77076 events=112760 rebuilt_rows=77076 missing=0 extra=0 different=0
@@ -664,7 +666,7 @@ PASS  kafka: filled by the earlier version, which was killed under load; this ve
 ALL PASS: postgres kafka
 ```
 
-`cargo +1.88 test --locked --workspace`: 종료 코드 0, 실패 0.
+`cargo +1.88 test --locked --workspace`: exit code 0, 0 failures.
 
 ## Step 8 (2026-12-27)
 
@@ -675,21 +677,21 @@ PASS  quickstart: 11 blocks of notes/quickstart.md in order; state tables=2 sour
 ALL PASS
 ```
 
-### CI (Step 6–8의 커밋)
+### CI (the commit of Steps 6–8)
 
-실행 52112506434(커밋 `453fac4`): 열 작업 모두 성공.
+Run 52112506434 (commit `453fac4`): all ten jobs succeeded.
 
-## Step 9 (2026-12-27, `1.0.0-rc.1`, 커밋 `0f3ab4d`)
+## Step 9 (2026-12-27, `1.0.0-rc.1`, commit `0f3ab4d`)
 
-CI 실행 52119427110: 열 작업 모두 성공.
+CI run 52119427110: all ten jobs succeeded.
 
-`make check`: 종료 코드 0. `make deny`: `advisories ok, bans ok, licenses ok, sources ok`. `make sim SEEDS=20000 START=60001`:
+`make check`: exit code 0. `make deny`: `advisories ok, bans ok, licenses ok, sources ok`. `make sim SEEDS=20000 START=60001`:
 
 ```text
 simulation: seeds 60001..80001 run, 0 failed
 ```
 
-`make versions`(둘로 나누어 동시에 실행했다: `CHECKS="verifier-check verify faults"`, `CHECKS="snapshot ops"`):
+`make versions` (split in two and run at the same time: `CHECKS="verifier-check verify faults"`, `CHECKS="snapshot ops"`):
 
 ```text
 PASS  PostgreSQL 15 verifier-check (71 s): ALL PASS
@@ -905,9 +907,9 @@ RESULT records tables=9 compared=59 different=0
 PASS  the records are those of Debezium but for the differences that are listed
 ```
 
-CI 실행 52126400780(커밋 `e54a5d9`, 문서만): 열 작업 모두 성공.
+CI run 52126400780 (commit `e54a5d9`, documents only): all ten jobs succeeded.
 
-### 6시간 실행 (2026-12-27 23:56 – 2026-12-28 06:16)
+### The 6-hour run (2026-12-27 23:56 – 2026-12-28 06:16)
 
 `BIN=target/rc1-bin HOURS=6 make soak`:
 
@@ -942,11 +944,11 @@ CI 실행 52126400780(커밋 `e54a5d9`, 문서만): 열 작업 모두 성공.
 2026-12-28 06:16:27 END passed=13 seconds=22792
 ```
 
-CI 실행 52172764645(6시간 실행의 기록): 열 작업 모두 성공.
+CI run 52172764645 (the record of the 6-hour run): all ten jobs succeeded.
 
-### 72시간 실행 (2026-12-28 06:16 – 2026-12-30 23:59, 6시간 실행의 13주기에 이어서)
+### The 72-hour run (2026-12-28 06:16 – 2026-12-30 23:59, continuing the 13 cycles of the 6-hour run)
 
-`BIN=target/rc1-bin HOURS=72 make soak`. 실행 파일(`1.0.0-rc.1`, 커밋 `0f3ab4d`)의 SHA-256:
+`BIN=target/rc1-bin HOURS=72 make soak`. SHA-256 of the binaries (`1.0.0-rc.1`, commit `0f3ab4d`):
 
 ```text
 041290b28de21af3f950de54d3976672bb48ec1fb9eb57ec31ae352d76d81ab0  cdc
@@ -1223,8 +1225,8 @@ CI 실행 52172764645(6시간 실행의 기록): 열 작업 모두 성공.
 2026-12-30 23:59:44 END passed=145 seconds=259364
 ```
 
-### `1.0.0` (번호만 바꿈)
+### `1.0.0` (only the number changed)
 
-`make check`: 종료 코드 0. `make deny`: `advisories ok, bans ok, licenses ok, sources ok`. `cdc --version`: `cdc 1.0.0`.
+`make check`: exit code 0. `make deny`: `advisories ok, bans ok, licenses ok, sources ok`. `cdc --version`: `cdc 1.0.0`.
 
-CI 실행 52776244782, 52776299865(PR #13): 열 작업 모두 성공. 52875075917(`main`의 병합 커밋 `8382a8c`, 태그 `v1.0.0`): 열 작업 모두 성공.
+CI runs 52776244782, 52776299865 (PR #13): all ten jobs succeeded. 52875075917 (the merge commit `8382a8c` on `main`, tag `v1.0.0`): all ten jobs succeeded.

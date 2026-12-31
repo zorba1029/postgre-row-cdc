@@ -1,10 +1,12 @@
-# v0.8(Phase 8) 실행 결과
+# Results of the runs of v0.8 (Phase 8)
 
-각 Step의 dev-log 항목이 근거로 삼는 실행의 결과 줄(`PASS`, `FAIL`, `ALL PASS`, `RESULT`)을 명령과 함께 그대로 둔다. 실패한 실행도 둔다. 커밋별 CI 실행은 끝에 있다. 이 Phase는 Step마다 커밋하지 않았으므로(`dev-log-v0.8.md`) 실행은 Step의 코드가 들어간 시점의 작업 트리에서 한 것이다. 모두 2026-12-25의 실행이다.
+English | [한국어](results-v0.8-kr.md)
 
-## Step 1: 선행 확인
+The result lines (`PASS`, `FAIL`, `ALL PASS`, `RESULT`) of the runs that the development log's entry of each step relies on, verbatim, with the command. Runs that failed are kept too. The CI runs of each commit are at the end. In this phase the steps were not committed one by one (`dev-log-v0.8.md`), so the runs were made on the working tree at the time when the code of the step was in it. All runs are of 2026-12-25.
 
-**`make ops-precheck`** (`PG_VERSION=N sh experiments/ops-precheck/run.sh`, PostgreSQL 15–19. "the rule of 3.5 as written"과 "design"은 스펙의 처음 안의 규칙이며, 틀린 것으로 나와야 그 안을 버린 근거가 된다. "xmin"이 구현한 규칙이다)
+## Step 1: prechecks
+
+**`make ops-precheck`** (`PG_VERSION=N sh experiments/ops-precheck/run.sh`, PostgreSQL 15–19. "the rule of 3.5 as written" and "design" are the rules of the first draft of the spec; they have to come out wrong, which is the reason for dropping that draft. "xmin" is the rule that was implemented)
 
 ```text
 server: 15.20
@@ -211,9 +213,9 @@ PASS wrap: the set (xmin, xmax, xip) is an exact boundary in 40 snapshots; the r
 ALL PASS: PostgreSQL 19: subxact sync async boundary wrap
 ```
 
-## Step 2–4, 6: 설정, 이름, 지표, 상태, 유휴 확인, TLS
+## Steps 2–4 and 6: settings, names, metrics, status, idle check, TLS
 
-**`make ops`** 의 부분들. 처음의 실행에서 실패한 것(검사의 잘못과 결함. `dev-log-v0.8.md`의 각 Step "실수"):
+The parts of **`make ops`**. What failed in the first runs (mistakes of the checks, and defects; see "Mistakes" of each step in `dev-log-v0.8.md`):
 
 ```text
 FAIL  status: --json is not the same report
@@ -225,13 +227,13 @@ FAIL  tls: plain: failed for another reason: 2026-12-25 14:22:39.937  INFO cdc::
 FAIL  ktls: other: failed for another reason: 2026-12-25 14:29:57.821  INFO cdc: the source has no slot: the sink starts without a position slot=ops_slot
 ```
 
-- `status: --json`: 항목의 `kind`가 Sink의 종류로 덮였다(결함. Sink의 것을 `type`으로). `the owner`: 검사가 세대를 1로 기대했다(검사의 잘못).
-- `idle`: 유휴 전진이 커밋을 만든다는 것을 검사가 빠뜨렸다(검사의 잘못).
-- `metrics`: 세 번째 통계 줄보다 먼저 셌다(검사의 잘못).
-- `tls: the first start`: `apps/cdc`의 `target()`이 URL을 드라이버로 직접 해석했다(결함). `tls: plain`: 검사가 기대한 문구가 로그의 다른 줄에 걸렸다(검사의 잘못. 인증서 디렉터리와 로그의 이름이 같았다).
-- `ktls: other`: `cdc setup sink`가 틀린 인증 기관에서 제한 시간만 보였다(결함. 초기화가 먼저 소비자로 묻게 했다).
+- `status: --json`: the `kind` of the item was overwritten by the kind of the sink (a defect; the sink's is now `type`). `the owner`: the check expected generation 1 (a mistake of the check).
+- `idle`: the check did not take into account that an idle advance makes a commit (a mistake of the check).
+- `metrics`: it counted before the third line of statistics (a mistake of the check).
+- `tls: the first start`: `target()` in `apps/cdc` parsed the URL with the driver directly (a defect). `tls: plain`: the text the check expected matched another line of the log (a mistake of the check; the certificate directory and the log had the same name).
+- `ktls: other`: with a wrong certificate authority `cdc setup sink` showed only a timeout (a defect; the initialisation now asks as a consumer first).
 
-**`make ops`** (TLS 이전, 여섯 부분)
+**`make ops`** (before TLS, six parts)
 
 ```text
 PASS  config: a setting comes from the environment, then the file, then the default; --config before CDC_CONFIG; a password is not printed; 8 wrong settings are refused before anything is opened
@@ -259,15 +261,15 @@ PASS  kafka: `cdc status` reads a Kafka sink; with another slot's name, --once, 
 ALL PASS: config names metrics status idle kafka
 ```
 
-**`make sim SEEDS=20000`** (Step 3, 4의 엔진 변경 뒤)
+**`make sim SEEDS=20000`** (after the changes of the engine in Steps 3 and 4)
 
 ```text
 seeds 1..20001 run, 0 failed
 ```
 
-## Step 5: 운영 중 대조
+## Step 5: comparison while the source is written to
 
-**`make ops ONLY=online`** (첫 실행)
+**`make ops ONLY=online`** (first run)
 
 ```text
 PASS  online: 63 comparisons made while the load ran (0 could not be made), the pipeline killed after the second; 63 cut where transactions were running or events followed; none differs
@@ -280,14 +282,14 @@ PASS  online: Kafka: afterwards, with the writes stopped: state tables=20 source
 ALL PASS: online
 ```
 
-**`make verifier-check`**. 첫 두 실행은 검사의 잘못으로 실패했다(`dev-log-v0.8.md` Step 5 "실수"):
+**`make verifier-check`**. The first two runs failed because of mistakes of the check ("Mistakes" of Step 5 in `dev-log-v0.8.md`):
 
 ```text
 FAIL  removed event of an older transaction: exit code 0, expected 1
 FAIL  a transaction that commits after the snapshot: the boundary is: boundary xmin=746 xmax=748 running=1 position=0/199AA38 events_after=0
 ```
 
-세 번째 실행:
+The third run:
 
 ```text
 PASS  undamaged events: state tables=4 source_rows=41 events=79 rebuilt_rows=41 missing=0 extra=0 different=0
@@ -355,11 +357,11 @@ PASS  online: a table that is asked for again, and a sink that does not come, en
 ALL PASS
 ```
 
-## Step 7: 조사 (`experiments/failover`)
+## Step 7: the investigation (`experiments/failover`)
 
-타임라인을 고치기 전의 바이너리(보고서를 쓴 때의 `target/failover-bin`)로 한 마지막 실행의 출력이다. 보고서(`failover-report.md`)가 인용하는 줄은 여기의 줄이다.
+This is the output of the last run with the binaries of before the timeline fix (`target/failover-bin` as it was when the report was written). The lines quoted by the report (`failover-report.md`) are the lines here.
 
-**`PG_VERSION=17 sh experiments/failover/run.sh` (전부)**
+**`PG_VERSION=17 sh experiments/failover/run.sh` (all)**
 
 ```text
 RESULT pg=17.12 part=slot how=sql_before_setup command="cdc setup" exit=0 said=" WARN cdc: the slot exists; left unchanged slot=row_lab_slot"
@@ -1250,7 +1252,7 @@ PASS  spare: PostgreSQL 15 makes no logical slot on a standby: after a promotion
 ALL PASS: PostgreSQL 15.20: resnap spare
 ```
 
-**`PG_VERSION=17 sh experiments/failover/run.sh slot` (이 부분만 다시 실행)**
+**`PG_VERSION=17 sh experiments/failover/run.sh slot` (only this part, again)**
 
 ```text
 RESULT pg=17.12 part=slot how=sql_before_setup command="cdc setup" exit=0 said=" WARN cdc: the slot exists; left unchanged slot=row_lab_slot"
@@ -1270,7 +1272,7 @@ PASS  slot: a slot made by SQL with failover => true is taken by cdc setup; a sl
 ALL PASS: PostgreSQL 17.12: slot
 ```
 
-**`PG_VERSION=18 sh experiments/failover/run.sh slot` (이 부분만 다시 실행)**
+**`PG_VERSION=18 sh experiments/failover/run.sh slot` (only this part, again)**
 
 ```text
 RESULT pg=18.7 part=slot how=sql_before_setup command="cdc setup" exit=0 said=" WARN cdc: the slot exists; left unchanged slot=row_lab_slot"
@@ -1290,7 +1292,7 @@ PASS  slot: a slot made by SQL with failover => true is taken by cdc setup; a sl
 ALL PASS: PostgreSQL 18.7: slot
 ```
 
-**`PG_VERSION=19 sh experiments/failover/run.sh slot` (이 부분만 다시 실행)**
+**`PG_VERSION=19 sh experiments/failover/run.sh slot` (only this part, again)**
 
 ```text
 RESULT pg=19.0 part=slot how=sql_before_setup command="cdc setup" exit=0 said=" WARN cdc: the slot exists; left unchanged slot=row_lab_slot"
@@ -1310,7 +1312,7 @@ PASS  slot: a slot made by SQL with failover => true is taken by cdc setup; a sl
 ALL PASS: PostgreSQL 19.0: slot
 ```
 
-**타임라인을 고친 뒤: `PG_VERSION=17 sh experiments/failover/run.sh diverge clean`**
+**After the timeline fix: `PG_VERSION=17 sh experiments/failover/run.sh diverge clean`**
 
 ```text
 RESULT pg=17.12 part=diverge synchronized_standby_slots=
@@ -1371,9 +1373,9 @@ PASS  clean: the copy of the slot was usable, the sink was not beyond the promot
 ALL PASS: PostgreSQL 17.12: diverge clean
 ```
 
-## 전체 회귀
+## Full regression
 
-### 첫 실행: 타임라인의 수정과 `ops.sh`의 두 수정 전
+### First run: before the timeline fix and the two fixes of `ops.sh`
 
 **`make ops`**
 
@@ -1593,7 +1595,7 @@ PASS  state tables=228 source_rows=294930 events=612053 rebuilt_rows=294930 miss
 ALL PASS: crash servers down net two big snapshot
 ```
 
-**`make versions VERSIONS="15 16 18 19" CHECKS="verifier-check ops"` (**19의 `ops`가 실패**)**
+**`make versions VERSIONS="15 16 18 19" CHECKS="verifier-check ops"` (**`ops` on 19 failed**)**
 
 ```text
 PASS  PostgreSQL 15 verifier-check (56 s): ALL PASS
@@ -1606,7 +1608,7 @@ PASS  PostgreSQL 19 verifier-check (47 s): ALL PASS
 FAIL  PostgreSQL 19 ops (164 s): FAIL  idle0: the pipeline did not catch up after its snapshot
 ```
 
-**위 실행에서 PostgreSQL 19의 `ops`가 낸 줄**
+**The lines `ops` printed on PostgreSQL 19 in the run above**
 
 ```text
 PASS  config: a setting comes from the environment, then the file, then the default; --config before CDC_CONFIG; a password is not printed; 8 wrong settings are refused before anything is opened
@@ -1640,15 +1642,15 @@ RESULT	one transaction of 200000 rows: rows/s	86957
 RESULT	one transaction of 200000 rows: peak RSS MB	13
 ```
 
-### 수정 뒤: 타임라인을 WAL에서 읽음, `ops.sh`의 `idle`
+### After the fixes: the timeline read from the WAL, `idle` of `ops.sh`
 
 **`make check`**
 
 ```text
-(결과 줄이 없다. 종료 코드 0, 마지막 줄 `dependency rules hold`)
+(No result lines. Exit code 0, last line `dependency rules hold`)
 ```
 
-**`PG_VERSION=19 make ops` (**`tls`에서 실패**: 스크립트가 위치의 문자열을 `0/0`과 비교했고 19는 `0/00000000`으로 쓴다)**
+**`PG_VERSION=19 make ops` (**failed in `tls`**: the script compared the text of the position with `0/0`, and 19 writes `0/00000000`)**
 
 ```text
 PASS  config: a setting comes from the environment, then the file, then the default; --config before CDC_CONFIG; a password is not printed; 8 wrong settings are refused before anything is opened
@@ -1783,7 +1785,7 @@ PASS  PostgreSQL 16 ops (588 s): ALL PASS: config names metrics status idle kafk
 PASS  PostgreSQL 18 ops (544 s): ALL PASS: config names metrics status idle kafka online tls ktls
 ```
 
-**`PG_VERSION=19 make ops` (`tls`의 비교를 고친 뒤)**
+**`PG_VERSION=19 make ops` (after the comparison in `tls` was fixed)**
 
 ```text
 PASS  config: a setting comes from the environment, then the file, then the default; --config before CDC_CONFIG; a password is not printed; 8 wrong settings are refused before anything is opened
@@ -1828,14 +1830,14 @@ PASS  ktls: no encryption, a certificate of another authority and a wrong passwo
 ALL PASS: config names metrics status idle kafka online tls ktls
 ```
 
-**`make check` (마지막 수정 뒤)**
+**`make check` (after the last fix)**
 
 ```text
-(결과 줄이 없다. 종료 코드 0, 마지막 줄 `dependency rules hold`)
+(No result lines. Exit code 0, last line `dependency rules hold`)
 ```
 
 ## CI
 
-| 커밋 | 내용 | 실행 | 결과 |
+| Commit | Content | Run | Result |
 |---|---|---|---|
-| `71d4d8b` | Phase 8 전체 | 51758626964(pull_request), 51758586835(push) | 두 실행 모두 여덟 작업 통과(`check`, `sim`, `verify`, `faults`, `snapshot`, `ops`, `kafka-sink`, `kafka-faults`). `ops`가 CI에서 처음 돌았다 |
+| `71d4d8b` | All of Phase 8 | 51758626964(pull_request), 51758586835(push) | eight jobs passed in both runs (`check`, `sim`, `verify`, `faults`, `snapshot`, `ops`, `kafka-sink`, `kafka-faults`). `ops` ran in CI for the first time |

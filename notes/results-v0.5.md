@@ -1,33 +1,35 @@
-# Phase 5 (v0.5) 테스트·검증·측정 결과
+# Phase 5 (v0.5): results of tests, checks and measurements
 
-Phase 5의 각 Step에서 실행한 검증과 측정의 결과 줄을 원문 그대로 모은 기록이다. 무엇을 왜 실행했는지와 해석은 `notes/dev-log-v0.5.md`에 있고, 이 문서는 그 근거가 되는 출력이다.
+English | [한국어](results-v0.5-kr.md)
 
-- 결과 줄은 스크립트가 출력한 `PASS`, `FAIL`, `ALL PASS`, `RESULT` 줄이다. 그 밖의 출력(빌드, 로그 덤프)은 싣지 않았다.
-- 환경: Apple Silicon, OrbStack, 디버그 빌드(측정은 릴리스 빌드). 별도 표시가 없으면 PostgreSQL 17.
-- Step 1–4의 결과 줄은 남아 있지 않다. 그 Step들의 수치는 dev-log의 "확인한 것"에 요약으로만 있다. Step 5부터 원문을 남긴다.
-- CI의 결과는 커밋별 실행 번호로 적는다. 통과한 실행의 로그는 GitHub의 보관 기간이 지나면 없어진다.
+The result lines of the checks and measurements run in each step of Phase 5, collected verbatim. What was run and why, and what it means, is in `notes/dev-log-v0.5.md`; this document is the output it relies on.
 
-## CI (GitHub Actions, 작업: `check`, `sim`, `verify`, `faults`)
+- Result lines are the lines `PASS`, `FAIL`, `ALL PASS` and `RESULT` that the scripts print. Other output (builds, log dumps) is not included.
+- Environment: Apple Silicon, OrbStack, debug build (measurements: release build). PostgreSQL 17 unless stated otherwise.
+- The result lines of Steps 1–4 were not kept. The figures of those steps exist only as a summary under "What was verified" in the development log. From Step 5 on the original lines are kept.
+- CI results are given as the run number for each commit. The logs of runs that passed disappear when GitHub's retention period ends.
 
-| 커밋 | 내용 | 실행 번호 | 결과 |
+## CI (GitHub Actions, jobs: `check`, `sim`, `verify`, `faults`)
+
+| Commit | Content | Run number | Result |
 |---|---|---|---|
-| `372c49b` | Step 2 | 50456845469 | 통과 |
-| `64d0f06` | Step 3 | 50466514123 | 통과 |
-| `fc692e9` | Step 3의 직접 테스트 기록 | 50468753246 | 통과 |
-| `1c69c46` | Step 4 | 50475082675 | 네 작업 통과 |
-| `a829200` | Step 5 | 50499862879 | `faults` 실패("walsender: its end was not noticed"), 나머지 통과 |
-| `db8a9b2` | Step 5의 진단 추가 | 50501819735 | 네 작업 통과 |
-| `a5b256d` | 용어 변경(문서) | 50506596562 | 통과 |
-| `eb4cc32` | Step 6 | 50512755313 | 네 작업 통과 |
-| `b5a3258` | Step 7 | 50522057359 | 네 작업 통과 |
-| `c21d09b` | 결과 기록 문서 | 50576118776 | 네 작업 통과 |
-| `49d46aa` | Step 8 | 50578274964 (push), 50578307795 (PR #7) | 네 작업 통과 |
-| `72be91a` | 실습 환경의 확인, `.vscode` | 50584806466 (push), 50584810073 (PR #7) | push 실행은 네 작업 통과. PR 실행은 `faults` 실패("walsender: its end was not noticed") |
-| `2340a9d` | `faults.sh`의 walsender 대기 | 50586173585 (push), 50586177074 (PR #7) | 네 작업 통과 |
+| `372c49b` | Step 2 | 50456845469 | passed |
+| `64d0f06` | Step 3 | 50466514123 | passed |
+| `fc692e9` | Record of the manual test of Step 3 | 50468753246 | passed |
+| `1c69c46` | Step 4 | 50475082675 | four jobs passed |
+| `a829200` | Step 5 | 50499862879 | `faults` failed ("walsender: its end was not noticed"), the others passed |
+| `db8a9b2` | Diagnostics added to Step 5 | 50501819735 | four jobs passed |
+| `a5b256d` | Change of terms (documents) | 50506596562 | passed |
+| `eb4cc32` | Step 6 | 50512755313 | four jobs passed |
+| `b5a3258` | Step 7 | 50522057359 | four jobs passed |
+| `c21d09b` | The document of results | 50576118776 | four jobs passed |
+| `49d46aa` | Step 8 | 50578274964 (push), 50578307795 (PR #7) | four jobs passed |
+| `72be91a` | Check of the lab, `.vscode` | 50584806466 (push), 50584810073 (PR #7) | In the push run four jobs passed. In the PR run `faults` failed ("walsender: its end was not noticed") |
+| `2340a9d` | The wait for the walsender in `faults.sh` | 50586173585 (push), 50586177074 (PR #7) | four jobs passed |
 
-## Step 5: 스키마 변경 (2026-12-19)
+## Step 5: schema changes (2026-12-19)
 
-**`make verify` (전체 설정, 한 번에)**
+**`make verify` (full settings, in one go)**
 
 ```text
 PASS  4 idle advance: slot moved from 0/199BE38 to 0/19EA460 with no row events
@@ -75,7 +77,7 @@ PASS  schemas tables=196 versions=674 events=98433 repeated=0 gaps=0 unrecorded=
 ALL PASS: crash servers down net
 ```
 
-**CI 실패 뒤의 재현 시도: `make faults ONLY="crash servers"` 8회**
+**Attempt to reproduce after the CI failure: `make faults ONLY="crash servers"`, 8 times**
 
 ```text
 1: ALL PASS: crash servers
@@ -88,9 +90,9 @@ ALL PASS: crash servers down net
 8: ALL PASS: crash servers
 ```
 
-## Step 6: Sink 트랜잭션의 왕복 횟수 (2026-12-20)
+## Step 6: round trips of a sink transaction (2026-12-20)
 
-**지연 측정, 바꾸기 전 (`bench.sh`, `LAT_N=100 ONLY_LATENCY=1`; 왕복 지연 ms, 쓰는 간격 ms 순)**
+**Latency, before the change (`bench.sh`, `LAT_N=100 ONLY_LATENCY=1`; in the order round trip time in ms, pause between writes in ms)**
 
 ```text
 RESULT  added round trip ms  0 RESULT  pause between transactions ms  50 RESULT  latency ms p50 / p95 / max  5.8 / 8.1 / 34.0
@@ -99,7 +101,7 @@ RESULT  added round trip ms  20 RESULT  pause between transactions ms  150 RESUL
 RESULT  added round trip ms  20 RESULT  pause between transactions ms  400 RESULT  latency ms p50 / p95 / max  98.7 / 106.5 / 123.5
 ```
 
-**지연 측정, 바꾼 뒤**
+**Latency, after the change**
 
 ```text
 RESULT  added round trip ms  0 RESULT  pause between transactions ms  50 RESULT  latency ms p50 / p95 / max  4.2 / 6.3 / 10.2
@@ -107,7 +109,7 @@ RESULT  added round trip ms  20 RESULT  pause between transactions ms  50 RESULT
 RESULT  added round trip ms  20 RESULT  pause between transactions ms  150 RESULT  latency ms p50 / p95 / max  50.8 / 55.6 / 62.0
 ```
 
-**`make round-trips` (값을 읽는 패턴을 고친 뒤)**
+**`make round-trips` (after the pattern that reads the values was fixed)**
 
 ```text
 PASS  round trips: median latency 6.2 ms, with 20 ms added 51.6 ms: 45.4 ms more, 2.3 round trips (allowed: 3)
@@ -161,7 +163,7 @@ PASS  cdc setup names a reference slot that was left; verifier reference stop dr
 ALL PASS
 ```
 
-**`make verify` 첫 실행: `quiet`에서 실패 (실행 중 컨테이너 런타임이 다시 시작됐다)**
+**First run of `make verify`: failed in `quiet` (the container runtime was restarted during the run)**
 
 ```text
 PASS  4 idle advance: slot moved from 0/199BE38 to 0/19EA460 with no row events
@@ -182,7 +184,7 @@ PASS  hang: source frozen, then sink frozen, each until 15 s after the pipeline 
 FAIL  quiet consumer exited
 ```
 
-**`make verify` 재실행 (전체 설정, 검토 지적을 고친 코드)**
+**`make verify` again (full settings, code with the review findings fixed)**
 
 ```text
 PASS  4 idle advance: slot moved from 0/199BE38 to 0/19EA460 with no row events
@@ -214,7 +216,7 @@ PASS  i7 idle source: 0 bytes of WAL in 45 s without the pipeline, 0 with it; th
 ALL PASS: 4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi ddl load i7
 ```
 
-**`make faults` (검토 지적을 고치기 전의 코드)**
+**`make faults` (code before the review findings were fixed)**
 
 ```text
 PASS  crash: the pipeline died at four points and by a signal, and went on each time
@@ -230,9 +232,9 @@ PASS  schemas tables=212 versions=723 events=108727 repeated=0 gaps=0 unrecorded
 ALL PASS: crash servers down net
 ```
 
-## Step 7: PostgreSQL 버전별 실행 (2026-12-20)
+## Step 7: runs for each PostgreSQL version (2026-12-20)
 
-**`make versions` (`VERSIONS="15 16 18 19"`; `verify`는 단축 설정)**
+**`make versions` (`VERSIONS="15 16 18 19"`; `verify` with the shortened settings)**
 
 ```text
 PASS  PostgreSQL 15 verifier-check (24 s): ALL PASS
@@ -441,7 +443,7 @@ PASS  schemas tables=204 versions=698 events=104209 repeated=0 gaps=0 unrecorded
 ALL PASS: crash servers down net
 ```
 
-**`make verify ONLY=match` (Publication이 없는 원본의 거부를 넣은 뒤), 버전별**
+**`make verify ONLY=match` (after the refusal of a source without the publication was added), for each version**
 
 ```text
 15: PASS  match: refused an empty sink, a sink of another source, another timeline, a source taken back, the source as its own sink, and a source without the publication
@@ -452,11 +454,11 @@ ALL PASS: crash servers down net
 ```
 
 
-## Step 8: 측정 (2026-12-20)
+## Step 8: measurements (2026-12-20)
 
-릴리스 빌드, PostgreSQL 17.12.
+Release build, PostgreSQL 17.12.
 
-**`make bench` (직접 접속, 1회째)**
+**`make bench` (direct connection, 1st run)**
 
 ```text
 RESULT  added round trip ms  0
@@ -473,7 +475,7 @@ RESULT  one transaction of 200000 rows: rows/s  78740
 RESULT  one transaction of 200000 rows: peak RSS MB  9
 ```
 
-**`make bench` (직접 접속, 2회째)**
+**`make bench` (direct connection, 2nd run)**
 
 ```text
 RESULT  added round trip ms  0
@@ -490,7 +492,7 @@ RESULT  one transaction of 200000 rows: rows/s  74627
 RESULT  one transaction of 200000 rows: peak RSS MB  9
 ```
 
-**`make bench RTT_MS=1` (프록시만, 지연 0)**
+**`make bench RTT_MS=1` (proxy only, latency 0)**
 
 ```text
 RESULT  added round trip ms  1
@@ -557,27 +559,27 @@ RESULT  pause between transactions ms  150
 RESULT  latency ms p50 / p95 / max  52.2 / 57.8 / 73.4
 ```
 
-**`make smoke`** (실습 환경. Sink와 슬롯을 비우고 `cdc setup`을 다시 실행한 뒤)
+**`make smoke`** (the lab; after the sink and the slot were emptied and `cdc setup` was run again)
 
 ```text
 INSERT,INSERT,UPDATE,DELETE
 PASS
 ```
 
-**`make live`** (실습 환경)
+**`make live`** (the lab)
 
 ```text
 PASS order=7 INSERT,UPDATE,DELETE
 ```
 
-**CI의 `faults` 실패 (`72be91a`, 실행 50584810073)**
+**The failure of `faults` in CI (`72be91a`, run 50584810073)**
 
 ```text
 PASS  crash: the pipeline died at four points and by a signal, and went on each time
 FAIL  walsender: its end was not noticed (0 told to end at 05:14:57 minus 20 s; walsenders now: 120 pg-row-cdc active WalSenderWaitForWal started 05:14:38)
 ```
 
-**고친 뒤: `make faults ONLY="crash servers"` 3회**
+**After the fix: `make faults ONLY="crash servers"`, 3 times**
 
 ```text
 1: PASS  crash: the pipeline died at four points and by a signal, and went on each time

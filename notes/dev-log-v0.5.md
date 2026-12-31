@@ -1,398 +1,400 @@
-# 개발 기록 — v0.5 (Phase 5: 일반화)
+# Development log — v0.5 (Phase 5: generalisation)
 
-스펙은 `v0.5-spec.md`다. Step이 끝날 때마다 한 것, 확인한 것, 실행하지 않은 것, 실수를 적는다.
+English | [한국어](dev-log-v0.5-kr.md)
 
----
-
-## Step 1: 스펙과 선행 확인 (완료 2026-12-19)
-
-### 한 것
-
-| 대상 | 내용 |
-|---|---|
-| `notes/v0.5-spec.md` | `v0.5-spec-draft.md`를 대체한다. 결정 13건을 제안대로 확정했다 |
-| 선행 확인 | `postgres:17-alpine`의 임시 컨테이너에서 서버의 동작 8가지를 실행해 스펙 8장에 적었다 |
-| 검토 | 독립 검토 15건(코드를 읽은 검토)과 클라우드 리뷰 10건을 반영했다(스펙 10장) |
-| `notes/pg-row-dev-plan-spec.md` | Phase 5의 Step, 스트리밍을 미루는 제안, 왕복 지연 작업을 Step 6으로 앞당긴 결정 |
-
-### 선행 확인에서 초안과 달랐던 것
-
-- domain 컬럼에 대해 서버는 기반 타입의 이름을 보낸다. 초안은 domain을 텍스트로 뒀다.
-- 진행 중인 트랜잭션을 스트리밍으로 받다가 끊으면, 받은 위치를 확인 위치로 보고했어도 서버는 처음부터 다시 보낸다(6만 행 가운데 49,839행을 받은 뒤 끊고 다시 연결하자 6만 행). 스트리밍이 "자주 끊기는 연결에서 큰 트랜잭션이 통과하지 못한다"를 해결하지 못한다.
-
-### 검토에서 나온 현재 코드의 결함
-
-- 원본에서 `pg_logical_emit_message`가 한 번 불리면 엔진이 멈춘다. 복제 클라이언트가 논리 메시지를 항상 요청하고, `source-postgres`가 그것을 오류로 끝낸다. Step 2에서 고친다.
-
-### `main`의 CI 실패 한 건 (v0.4의 병합 직후)
-
-`verify`의 `one`이 "a pipeline superseded while idle kept running"으로 실패했다. 같은 내용의 커밋이 브랜치의 CI와 로컬의 실행에서는 통과했다.
-
-- 검사는 유휴 상태의 엔진을 밀어내고 Sink 연결을 끊은 뒤, 엔진이 다음 유휴 전진에서 Sink를 쓰다가 끝나기를 40초 기다린다.
-- 실패한 실행의 엔진 로그는 시작 줄 하나뿐이고 42초 동안 아무 일도 없었다.
-- 유휴 전진은 원본의 WAL이 움직였을 때만 일어난다. 이 검사는 기다리는 동안 원본에 아무것도 쓰지 않는다. 통과한 실행에서는 직전 단계가 남긴 서버의 기록(체크포인트 등)이 그 사이에 WAL을 움직였을 것으로 본다. 실패한 실행에서 WAL이 움직이지 않았다는 것을 직접 확인하지는 못했다(로그에 위치가 없다).
-- 검사가 발행되지 않은 테이블에 쓰도록 고쳤다. 고친 뒤 `ONLY="one"` 3회 통과. 고치기 전에도 로컬에서는 통과했으므로 이 3회가 원인을 증명하지는 않는다.
-- 엔진의 결함은 아니라고 본다. 밀려난 엔진이 Sink를 쓸 일이 없으면 끝나지 않는 것은 S6의 설계다(커밋할 때 세대를 검사한다).
+The spec is `v0.5-spec.md`. At the end of each step it records what was done, what was verified, what was not run, and mistakes.
 
 ---
 
-## Step 2: 내부 모델과 디코더 (완료 2026-12-19)
+## Step 1: Spec and precheck (done 2026-12-19)
 
-값은 아직 전부 텍스트로 싣고, 저장되는 이벤트의 형식(형식 1)과 `orders` 한 테이블이라는 범위는 그대로다. 바뀐 것은 모델의 모양과 디코더가 읽는 메시지의 범위다.
+### What was done
 
-### 한 것
-
-| 대상 | 내용 |
+| Subject | Content |
 |---|---|
-| `cdc-core` | 스펙 3.1의 모델. `Cell` → `Value`(`Bool`, `Int`, `Float` 추가), `Old::{None, Key, Full}`, `RowOp`와 `Op`(`Truncate`는 `Op`에만), `TxInfo`, `Change::Begin`의 `commit_time`, `Change::Truncate`, `Column.type_name`. `RowEvent`는 `position`, `index`, `tx: Option<TxInfo>`, `old`, `new` |
-| `source-postgres`의 디코더 | Type(`Y`)을 기억해 컬럼의 타입 이름에 쓴다. Truncate(`T`) → `Change::Truncate`. Origin(`O`)과 논리 메시지(`M`)는 형식을 확인하며 읽고 버린다. 이전 튜플의 종류(`K`/`O`)를 `Old`로 구분한다. Begin의 커밋 시각을 1970년 기준 마이크로초로 바꾼다 |
-| `source-postgres/src/types.rs` | 내장 타입 43종과 그 배열 타입의 OID → 이름 표. 표에 없고 서버도 이름을 보내지 않은 타입은 `oid:<번호>` |
-| `source-postgres`의 Source | 복제 클라이언트가 따로 올려 주는 논리 메시지를 오류로 끝내지 않고 버린다(debug 로그). 복제 연결의 세션 설정을 시작 옵션으로 고정한다: `datestyle=ISO`, `intervalstyle=postgres`, `extra_float_digits=3`, `timezone=UTC`, `bytea_output=hex` |
-| `cdc-engine` | Sink Actor가 `Change::Truncate`를 테이블마다 이벤트 하나로 만든다(순번은 서버가 적은 순서). 행과 TRUNCATE가 키를 받는 곳을 한 함수로 모았다 |
-| `sink-postgres` | 새 모델을 받아 형식 1의 JSON을 그대로 만든다. `orders`가 아닌 테이블과 TRUNCATE는 지금처럼 치명적 오류다. 텍스트가 아닌 값은 "아직 저장할 수 없다"는 오류다(Step 3에서 없앤다) |
-| `cdc tap` | 발행된 어느 테이블이든 보여 준다. TRUNCATE와 논리 메시지도 한 줄로 보여 준다 |
-| `cdc-testkit`, `experiments/kafka-contract` | 새 모델에 맞춘 최소 수정. 시뮬레이션의 커밋 시각은 위치에서 만든 값이다 |
-| `scripts/verify.sh` | `msg`: 트랜잭션 밖 1건, 메시지만 있는 트랜잭션 1건, 행의 앞뒤 2건의 논리 메시지를 낸 뒤 엔진이 재시작 없이 그 행 하나만 저장하는지 본다 |
+| `notes/v0.5-spec.md` | Replaces `v0.5-spec-draft.md`. The 13 decisions were settled as proposed |
+| Precheck | 8 behaviours of the server were run in a temporary container of `postgres:17-alpine` and written into chapter 8 of the spec |
+| Review | 15 points of an independent review (a review that read the code) and 10 points of a cloud review were taken in (chapter 10 of the spec) |
+| `notes/pg-row-dev-plan-spec.md` | The steps of Phase 5, the proposal to put off streaming, the decision to move the work on the round trip time forward to Step 6 |
 
-### 스펙과 다르게 한 것
+### What the precheck showed differently from the draft
 
-- `Value`에 같음을 줬다(`Float`는 비트로 비교). 스펙 3.1은 `Value`를 `Eq`가 아닌 것으로 두고 시험용 타입만 비트로 비교한다고 했다. `Change`와 `RowEvent`를 `==`로 비교하는 곳이 엔진의 시험, 시뮬레이션의 검사기, 디코더의 속성 테스트에 걸쳐 있어 규칙을 한 곳에 뒀다. 스펙 3.1을 고쳤다.
-- 세션 설정을 "시작할 때 확인"하는 것은 넣지 않았다. 설정이 적용되는지는 아래처럼 한 번 확인했다. 시작 검사로 넣는 것은 값이 실제로 타입으로 바뀌는 Step 3에서 한다.
+- For a domain column the server sends the name of the base type. The draft kept domains as text.
+- When a transaction in progress is received by streaming and the connection is cut, the server sends it again from the beginning, even if the received position was reported as the confirmed position (of 60,000 rows, 49,839 had been received when it was cut; after connecting again, 60,000 rows). Streaming does not solve "a large transaction does not get through on a connection that is often cut".
 
-### 확인한 것
+### A defect of the present code found in the review
 
-- `make check` 통과. 디코더의 단위 테스트에 이전 튜플 없음/`K`/`O`(UPDATE와 DELETE), Type에서 온 이름과 표에서 온 이름, domain(스키마가 빈 이름), 이름 없는 타입, Truncate의 옵션과 거부되는 경우 4가지, Origin과 논리 메시지가 디코더의 상태를 바꾸지 않는 것, 커밋 시각의 기준 변환을 넣었다.
-- 속성 테스트의 모델에 Truncate, Type, Origin, 논리 메시지를 넣었다. `PROPTEST_CASES=200000`으로 4개 속성 통과.
-- `make sim`(5,000 seed) 통과.
-- 세션 설정: 임시 컨테이너에서 `cdc_replicator`의 기본값을 `datestyle=German, DMY`, `intervalstyle=sql_standard`, `timezone=Asia/Seoul`, `bytea_output=escape`, `extra_float_digits=-3`으로 바꾸고 `timestamptz`, `date`, `float8`, `float4`, `bytea`, `interval` 컬럼의 테이블을 발행에 넣었다. 같은 설정의 `psql`은 `19.12.2026 15:04:05.123456 KST`, `0.3`, `a\000b`, `+1-2 +3 +4:05:06`을 보였고, `cdc tap`은 `2026-12-19 06:04:05.123456+00`, `0.30000000000000004`, `\x610062`, `1 year 2 mons 3 days 04:05:06`을 받았다. 시작 옵션이 역할의 기본값보다 앞선다.
-- `make verify` 전체(기본값: 100만 행, 충돌 12회, 유휴 600초) ALL PASS: `4 msg 6 5 stop 3 9 match one 8 7 hang quiet load i7`. `msg`는 논리 메시지 4건 뒤에 재시작 없이 행 하나만 저장됐다. `load`는 518,073개 이벤트에서 세 비교의 차이 0.
-- `experiments/kafka-contract`: `cargo clippy -D warnings` 통과. `ONLY=errors` 5가지 통과. `ONLY=s1`은 아래의 수정 뒤 8회(파티션 1개와 3개, 16건) 통과.
+- When `pg_logical_emit_message` is called once in the source, the engine stops. The replication client always requests logical messages, and `source-postgres` ends them as an error. It is corrected in Step 2.
 
-### Kafka 실험의 `s1`이 가끔 실패하던 것
+### One CI failure on `main` (right after the merge of v0.4)
 
-`s1`(확인된 커밋 뒤에 브로커를 강제 종료하고 다시 읽는다)이 이번 변경 뒤 5회 가운데 2회 실패했다. 이번 변경 전의 커밋(`dea0c83`)을 따로 꺼내 돌려도 13회 가운데 3회 실패했으므로 이번 변경이 만든 것이 아니다.
+`one` of `verify` failed with "a pipeline superseded while idle kept running". The commit with the same content passed in the CI of the branch and in the local runs.
 
-- 본 실패는 두 가지다. 변경 전 커밋에서는 검사가 `NotLeaderForPartition`으로 끝났다. 변경 뒤 코드에서는 검사가 읽기는 했으나 "체크포인트가 확인된 커밋보다 뒤에 있다, 체크포인트 이하의 이벤트가 없다"고 답했다(체크포인트 `1/48C000`, 확인된 위치 `1/48F000`).
-- 검사는 브로커가 다시 답하기 시작한 직후에 한 번 읽는다. 브로커는 답하기 시작한 뒤에도 몇 초 동안 파티션의 리더를 정하고 마지막 트랜잭션을 복구한다.
-- 재시작 직후의 검사를 30초까지 되풀이하도록 고쳤다(`check_settled`). 잃은 커밋은 다시 읽어도 나타나지 않으므로, 되풀이가 S1의 위반을 가리지 않는다. 좋지 않았던 답은 로그에 남기고 통과 줄 앞에 적는다.
-- 고친 뒤 8회에서 처음 답이 `NotLeaderForPartition`이었다가 통과한 것이 2건 있었다. 두 번째 형태("확인된 커밋보다 뒤")는 고친 뒤에 다시 나오지 않았다. 그것이 기다리면 사라지는 답이라는 것은 직접 보지 못했다. 다시 나오고 30초 뒤에도 그대로면 S1의 위반으로 봐야 한다.
-- `notes/kafka-contract-report.md`의 S1 판정("성립")은 바꾸지 않았다.
-
-### 실행하지 않은 것
-
-- `make faults`, `make verifier-check`, `make bench`. 엔진의 흐름은 바꾸지 않았고(이벤트를 만드는 곳만 한 함수로 모았다) `make sim`과 `make verify`가 그것을 덮는다고 봤다. CI가 push 뒤에 `verifier-check`와 `faults`를 돌린다.
-- Kafka 실험의 나머지 시나리오(`s2 s3 s4 i6 cost discard`).
-- TRUNCATE와 Type 메시지를 실제 서버에서 받아 저장하는 경로. 디코더는 읽지만 Sink가 아직 `orders`만 받으므로 Step 3과 4에서 확인한다. `cdc tap`으로는 다른 테이블의 행을 받는 것만 봤다.
-
-### 실수
-
-- 이전 Step들에서 `.omc/` 아래의 도구 상태 파일 4개를 커밋했다(`crates/cdc-testkit`, `experiments/kafka-contract`. `main`에도 들어가 있다). 추적을 끊고 `.gitignore`에 넣었다(`015e0b6`).
-- `cdc tap`이 논리 메시지에서 멈추는 것을 Source만 고치고 놓쳤다. 세션 설정을 확인하던 중에 드러나 고쳤다.
-- 디코더가 Origin과 논리 메시지를 처음에는 내용을 보지 않고 통째로 버리게 썼다. 길이가 틀린 메시지를 받아들이게 되어 "잘린 메시지는 오류" 속성과 맞지 않으므로 형식대로 읽게 고쳤다.
-- 변경 전 커밋에서 Kafka 실험을 돌릴 때 빌드 위치를 바꾸는 환경 변수를 줘서, 스크립트가 실행 파일을 찾지 못하고 "broker not ready"로 6회(각 90초)를 보냈다.
+- The check supersedes an idle engine and cuts its sink connection, and then waits 40 seconds for the engine to end when it writes to the sink at its next idle advance.
+- The engine log of the failed run has only the one start line, and nothing happened for 42 seconds.
+- An idle advance takes place only when the WAL of the source has moved. This check writes nothing to the source while it waits. In the runs that passed, records of the server left over from the step before (a checkpoint and so on) are assumed to have moved the WAL in the meantime. That the WAL did not move in the failed run could not be verified directly (the log has no positions).
+- The check was corrected to write to a table that is not published. After the correction `ONLY="one"` passed 3 times. It had passed locally before the correction too, so these 3 times do not prove the cause.
+- It is not considered a defect of the engine. That a superseded engine does not end while it has no reason to write to the sink is the design of S6 (the generation is checked at a commit).
 
 ---
 
-## Step 3: 타입 변환, 형식 2 이벤트, 스키마 기록 (완료 2026-12-19)
+## Step 2: Internal model and decoder (done 2026-12-19)
 
-대상은 아직 `orders` 한 테이블이다. 값이 타입을 갖고, 저장되는 이벤트가 형식 2가 되고, 이벤트가 스키마 버전을 가리킨다.
+The values are still all carried as text, and the format of the stored events (format 1) and the scope of the one table `orders` are unchanged. What changed is the shape of the model and the range of messages the decoder reads.
 
-### 한 것
+### What was done
 
-| 대상 | 내용 |
+| Subject | Content |
 |---|---|
-| `source-postgres` | 디코더가 컬럼의 타입에 따라 값을 바꾼다(스펙 3.3). 기준은 내장 타입의 OID이고, Type 메시지로 받은 이름은 스키마가 `pg_catalog`일 때만 쓴다. 맞지 않는 텍스트는 오류이며 디코더의 상태를 바꾸지 않는다 |
-| `source-postgres`의 시작 | 복제 세션을 열고 스트림을 시작하기 전에 같은 세션에서 다섯 설정을 읽어 확인한다. 다르면 치명 오류다. `cdc tap`도 같은 경로를 쓴다 |
-| `sink-postgres`의 이벤트 | 형식 2: `v`, `op`, `key`, `before`, `after`, 필요하면 `unchanged`. 테이블 이름은 이벤트에 없다. 식별자 네 종류와 TRUNCATE의 형태를 모두 만들지만, Sink는 아직 `orders`만 받는다 |
-| `sink-postgres`의 스키마 버전 | `row_schemas`. Sink가 열 때 테이블별 최신 스키마 버전을 읽고 이후에는 메모리에서 번호를 정한다(`versions.rs`). 새 스키마 버전은 그것을 처음 쓰는 이벤트와 같은 Sink 트랜잭션에 저장하고, 커밋되지 않으면 번호를 되돌린다 |
-| `sink-postgres`의 재전달 | 열 때 읽은 체크포인트보다 앞에서 커밋된 트랜잭션의 이벤트는 쓰지 않고 스키마 버전도 만들지 않는다 |
-| `row_events` | `relation_oid`, `schema_version`, `commit_time` 열. `xid`는 NULL일 수 있다 |
-| `cdc setup sink` | 형식 1 이벤트가 든 Sink에서는 멈추고, 지우고 다시 시작하라고 알린다(결정 8) |
-| `cdc inspect` | 줄마다 테이블 이름과 스키마 버전 번호를 붙인다 |
-| `verifier` | 자체 타입 표(플러그인이 적는 타입 이름 기준). 기준을 읽는 세션에 다섯 설정을 준다. 이벤트의 테이블은 스키마 기록에서 찾는다. 최종 상태 대조는 값을 컬럼별 캐스트로 되돌린다 |
-| 스크립트 | `verify.sh`에 저장 형식의 검사(`schema`). `verifier-check.sh`에 손상 두 가지(수가 문자열로 바뀐 값, 기록에 없는 스키마 버전을 가리키는 이벤트). `live-test.sh`의 키 패턴 |
+| `cdc-core` | The model of 3.1 of the spec. `Cell` → `Value` (`Bool`, `Int`, `Float` added), `Old::{None, Key, Full}`, `RowOp` and `Op` (`Truncate` only in `Op`), `TxInfo`, `commit_time` of `Change::Begin`, `Change::Truncate`, `Column.type_name`. `RowEvent` has `position`, `index`, `tx: Option<TxInfo>`, `old`, `new` |
+| The decoder of `source-postgres` | It remembers Type (`Y`) and uses it for the type name of a column. Truncate (`T`) → `Change::Truncate`. Origin (`O`) and logical messages (`M`) are read with their format checked and dropped. The kind of the old tuple (`K`/`O`) is distinguished by `Old`. The commit time of Begin is converted to microseconds since 1970 |
+| `source-postgres/src/types.rs` | A table OID → name of 43 built-in types and their array types. A type that is not in the table and whose name the server did not send either is `oid:<number>` |
+| The Source of `source-postgres` | Logical messages, which the replication client passes up separately, are dropped instead of being ended as an error (debug log). The session settings of the replication connection are fixed by start-up options: `datestyle=ISO`, `intervalstyle=postgres`, `extra_float_digits=3`, `timezone=UTC`, `bytea_output=hex` |
+| `cdc-engine` | The Sink Actor makes `Change::Truncate` into one event per table (the indexes follow the order the server wrote). The place where rows and TRUNCATE receive their key was gathered in one function |
+| `sink-postgres` | It takes the new model and makes the same JSON of format 1. A table other than `orders` and TRUNCATE are a fatal error as now. A value that is not text gives the error "cannot be stored yet" (removed in Step 3) |
+| `cdc tap` | It shows any published table. TRUNCATE and logical messages are shown as one line too |
+| `cdc-testkit`, `experiments/kafka-contract` | The smallest changes that fit the new model. The commit time of the simulation is a value made from the position |
+| `scripts/verify.sh` | `msg`: it emits logical messages, 1 outside a transaction, 1 in a transaction with nothing but the message, 2 before and after a row, and then checks that the engine stores only that one row without a restart |
 
-### 선행 확인에서 정한 것 (PostgreSQL 17)
+### What was done differently from the spec
 
-- `-0`은 `jsonb`를 거치면 `0`이 된다(`numeric`에 음의 0이 없다). `1e308`, `1.7976931348623157e308`, `5e-324`, `float4`의 `0.1`은 돌아온다. 그래서 `-0`만 텍스트로 싣는다. 스펙 3.3을 고쳤다.
-- `jsonb_populate_record`는 텍스트로 실린 `json`/`jsonb` 값을 JSON 문자열로 넣는다. 컬럼별 `(행->>'컬럼')::타입`은 문서로 되돌리고, `jsonb`의 `null` 문서와 SQL NULL도 구분한다. `verifier`의 최종 상태 대조를 이 방식으로 바꿨다.
-- 복제 클라이언트에 스트림을 시작하기 전의 세션에서 질의를 보내는 기능이 있어, 세션 설정을 표본 값 없이 직접 읽는다.
+- `Value` was given equality (`Float` is compared by its bits). 3.1 of the spec said that `Value` is not `Eq` and that only a type for the tests compares by bits. The places that compare `Change` and `RowEvent` with `==` are spread over the tests of the engine, the checker of the simulation and the property tests of the decoder, so the rule was put in one place. 3.1 of the spec was corrected.
+- "Checking at the start" of the session settings was not put in. Whether the settings take effect was verified once, as described below. Putting it in as a start check is done in Step 3, where the values are really converted to types.
 
-### 스펙과 다르게 한 것
+### What was verified
 
-- 재전달을 거르는 비교는 "위치 < 체크포인트"다. 스펙은 "그 위치 이하"라고 적었다. 이벤트의 위치는 커밋 레코드의 시작이고 체크포인트는 커밋 레코드의 끝이어서, 같은 값은 "직전 트랜잭션의 끝에서 바로 시작한, 아직 저장되지 않은 트랜잭션"이다. 스펙 3.4를 고쳤다.
-- 스키마 기록 검사(스펙 3.10의 신규 항목)는 넣지 않았다. 스키마 버전이 둘 이상 생기는 것은 Step 4와 5부터다. 이번에는 `verify.sh`가 "스키마 버전이 하나이고 카탈로그와 같다"를 SQL로 본다.
+- `make check` passed. Put into the unit tests of the decoder: no old tuple/`K`/`O` (UPDATE and DELETE), names from Type and names from the table, domains (names with an empty schema), types without a name, the options of Truncate and 4 cases that are refused, that Origin and logical messages do not change the state of the decoder, the conversion of the epoch of the commit time.
+- Truncate, Type, Origin and logical messages were put into the model of the property tests. 4 properties passed with `PROPTEST_CASES=200000`.
+- `make sim` (5,000 seeds) passed.
+- Session settings: in a temporary container the defaults of `cdc_replicator` were changed to `datestyle=German, DMY`, `intervalstyle=sql_standard`, `timezone=Asia/Seoul`, `bytea_output=escape`, `extra_float_digits=-3`, and a table with columns `timestamptz`, `date`, `float8`, `float4`, `bytea`, `interval` was put into the publication. `psql` with the same settings showed `19.12.2026 15:04:05.123456 KST`, `0.3`, `a\000b`, `+1-2 +3 +4:05:06`, and `cdc tap` received `2026-12-19 06:04:05.123456+00`, `0.30000000000000004`, `\x610062`, `1 year 2 mons 3 days 04:05:06`. The start-up options take precedence over the defaults of the role.
+- The whole `make verify` (defaults: 1 million rows, 12 crashes, 600 idle seconds) ALL PASS: `4 msg 6 5 stop 3 9 match one 8 7 hang quiet load i7`. In `msg` only one row was stored after 4 logical messages, without a restart. In `load` the three comparisons had 0 differences over 518,073 events.
+- `experiments/kafka-contract`: `cargo clippy -D warnings` passed. The 5 cases of `ONLY=errors` passed. `ONLY=s1` passed 8 times (1 and 3 partitions, 16 cases) after the correction below.
 
-### 확인한 것
+### `s1` of the Kafka experiment, which failed now and then
 
-- `make check` 통과. 타입 변환의 단위 테스트에 스펙 조건 3의 경계값을 넣었다: `int8`의 최소와 최대, `oid`의 최대, `NaN`, 두 무한대, `-0`, `1e308`, `f64`의 최대, `5e-324`, `float4`의 `0.1`, 빈 문자열, 텍스트 `null`, `jsonb`의 `null`, NULL. 맞지 않는 텍스트 10가지는 오류다.
-- 속성 테스트의 모델이 타입별 변환을 따로 구현해 디코더와 대조한다. `PROPTEST_CASES=200000` 통과.
-- 스키마 버전 번호의 단위 테스트: 테이블별 1부터, A→B→A는 버전 3, 롤백한 트랜잭션의 번호는 다시 쓰인다, 다시 연 Sink는 저장된 번호에서 이어 간다.
-- 실제 서버의 값(임시 컨테이너, `cdc tap`): `bigint`의 domain은 수, `boolean`의 domain은 불리언, `'t'`를 값으로 갖는 사용자 enum은 텍스트, `-0`과 `NaN`과 `-Infinity`는 텍스트, `jsonb`의 `null` 문서는 텍스트 `"null"`이고 SQL NULL은 `null`, `timestamptz`는 UTC의 ISO 표기(`infinity`, 기원전 포함).
-- `make verifier-check` ALL PASS(손상 24가지. 새로 넣은 두 가지 포함).
-- `make verify` 전체 ALL PASS. 새 `schema` 검사: 충돌 12회와 재시작 뒤 1,032,739개 이벤트가 모두 형식 2이고 수는 수이며, 하나뿐인 스키마 버전을 가리키고, 그 스키마 버전의 컬럼이 원본의 카탈로그와 같다. `load`는 518,135개 이벤트에서 세 대조의 차이 0.
-- `make faults` ALL PASS: 재시작 16회, 154,926개 이벤트에서 세 대조의 차이 0.
-- `make sim`(5,000 seed) 통과. 엔진은 이번 Step에서 바꾸지 않았다.
-- `experiments/kafka-contract`: `cargo clippy -D warnings` 통과(이벤트의 모양만 바뀐다).
+`s1` (kill the broker after confirmed commits and read again) failed in 2 of 5 runs after this change. The commit before this change (`dea0c83`), taken out separately and run, also failed in 3 of 13 runs, so it was not made by this change.
 
-### 실행하지 않은 것
+- Two kinds of failure were seen. On the commit before the change the check ended with `NotLeaderForPartition`. With the code after the change the check could read but answered "the checkpoint is behind the confirmed commit, events at or before the checkpoint are missing" (checkpoint `1/48C000`, confirmed position `1/48F000`).
+- The check reads once, right after the broker begins to answer again. For some seconds after it begins to answer, the broker is still choosing the leaders of the partitions and recovering the last transaction.
+- The check right after the restart was corrected to repeat for up to 30 seconds (`check_settled`). A lost commit does not appear by reading again, so the repetition does not hide a violation of S1. The answers that were not good are left in the log and written before the line that says passed.
+- In 8 runs after the correction there were 2 whose first answer was `NotLeaderForPartition` and which then passed. The second form ("behind the confirmed commit") did not come up again after the correction. That it is an answer that disappears by waiting was not seen directly. If it comes up again and is still the same after 30 seconds, it has to be taken for a violation of S1.
+- The judgement of S1 in `notes/kafka-contract-report.md` ("holds") was not changed.
 
-- "포기한 커밋이 뒤늦게 끝난 경우"의 실제 경로. 시작 위치를 읽은 뒤와 Sink를 여는 사이에 체크포인트가 움직여야 하는데, 그 순간을 만드는 수단이 스크립트에 없다. 비교식과 스키마 버전 번호의 되돌림은 단위 테스트로만 확인했다. Step 5(스키마 버전이 여럿 생기는 부하)에서 방법을 정한다.
-- 세션 설정이 적용되지 않았을 때의 거부. 설정이 맞는 경우만 실행됐다(모든 실행이 이 검사를 지난다). 시작 옵션을 지우는 중간 장치가 실습 환경에 없다.
-- `make bench`(Step 8), `make smoke`와 `make live`(기본 실습 환경을 쓴다. 그 환경의 Sink에는 형식 1 이벤트가 있어 비우기 전에는 `cdc setup`이 멈춘다), Kafka 실험의 시나리오.
-- PostgreSQL 17 이외의 버전(Step 7).
+### What was not run
 
-### 실수
+- `make faults`, `make verifier-check`, `make bench`. The flow of the engine was not changed (only the place that makes the events was gathered in one function), and `make sim` and `make verify` were considered to cover it. CI runs `verifier-check` and `faults` after the push.
+- The remaining scenarios of the Kafka experiment (`s2 s3 s4 i6 cost discard`).
+- The path that receives TRUNCATE and Type messages from a real server and stores them. The decoder reads them, but the sink still takes `orders` only, so it is verified in Steps 3 and 4. With `cdc tap` only the receiving of rows of another table was seen.
 
-- 변환을 넣으면서 디코더의 편집 스크립트가 한 줄의 서식 차이로 통째로 적용되지 않았는데, 직후의 빌드가 경고만 내고 통과해 한 번 지나쳤다. 경고(쓰이지 않는 함수)를 보고 알았다.
-- 사용자가 직접 시험할 환경의 포트로 55456을 안내했다. `make faults`의 프록시가 쓰는 포트였다. 스크립트가 쓰는 포트를 먼저 모아 본 뒤 55472/55476으로 바꿨다.
+### Mistakes
 
-## Step 4: 여러 테이블, 식별자, TRUNCATE (완료 2026-12-19)
+- In the earlier steps 4 state files of a tool under `.omc/` were committed (`crates/cdc-testkit`, `experiments/kafka-contract`. They are in `main` too). They are no longer tracked and were put into `.gitignore` (`015e0b6`).
+- That `cdc tap` stops at a logical message was missed when only the Source was corrected. It showed while the session settings were being verified, and was corrected.
+- The decoder was first written to drop Origin and logical messages as a whole without looking at their content. Messages of a wrong length would have been accepted, which does not agree with the property "a truncated message is an error", so it was corrected to read them according to their format.
+- When the Kafka experiment was run on the commit before the change, an environment variable that changes the build location was set, so the script did not find the executable and spent 6 rounds (90 seconds each) with "broker not ready".
 
-수집 대상이 Publication의 모든 테이블이 됐다. 부하 생성기, `verifier`, 시뮬레이션이 식별자 네 종류와 TRUNCATE를 다룬다. 엔진(`cdc-engine`)은 바꾸지 않았다.
+---
 
-### 한 것
+## Step 3: Type conversion, events of format 2, record of schemas (done 2026-12-19)
 
-| 대상 | 내용 |
+The subject is still the one table `orders`. The values have types, the stored events become format 2, and an event points to a schema version.
+
+### What was done
+
+| Subject | Content |
 |---|---|
-| `sql/source.sql` | 부록 B의 테이블(`type_lab`, `order_items`, `accounts`)과 타입(`mood`, `cents`). Publication이 없으면 만들고, 실습 테이블 가운데 빠진 것을 넣는다(다른 테이블을 빼지 않는다). `publish`에 `truncate`를 넣는다 |
-| `cdc setup source` | 실습 테이블 네 개의 `SELECT`를 `cdc_verifier`에 준다 |
-| 시작 검사 | Publication이 원본에 없으면 치명 오류다(`run cdc setup source`). 있으면 발행하는 종류와 테이블 수를 로그에 남긴다 |
-| `sink-postgres` | 테이블을 가리지 않는다(`ensure_supported` 삭제). 식별자가 `DEFAULT`인데 기본 키가 없는 테이블의 `key`는 `null`이다 |
-| `producer load` | 한 트랜잭션이 `orders`, `order_items`, `accounts`, `type_lab`, 세션 전용 테이블을 섞어 쓴다. 새 문장 19종: 키를 바꾸는 UPDATE, 큰 값을 그대로 둔 UPDATE, 여러 행 DELETE, UPSERT, 경계값 24컬럼의 INSERT와 UPDATE, 세션 전용 테이블의 TRUNCATE(하나 또는 둘, `RESTART IDENTITY`와 `CASCADE` 포함). 세션 전용 테이블은 시작할 때 한 트랜잭션에서 만들어 Publication에 넣고 `cdc_verifier`에 `SELECT`를 준다. 이 준비는 연결이 끊기면 처음부터 다시 한다 |
-| `verifier events` | 기준의 파서를 다시 썼다: 스키마가 붙은 이름과 따옴표, TRUNCATE 한 줄의 테이블 목록, 발행되지 않은 테이블 거르기, domain의 기반 타입. 식별자별로 "이벤트가 가져야 할 모양"(`key`, `before`, `after`, `unchanged`, TRUNCATE의 옵션)을 만들어 비교한다 |
-| `verifier state` | 다시 썼다. 발행된 테이블 전부를 대상으로 하고, 마지막 이벤트가 행 전체인 키는 집합 연산으로, 나머지는 그 행의 이전 이벤트로 거슬러 올라가며 채운다. 키를 바꾼 UPDATE는 이전 키를 따라간다. 테이블의 마지막 TRUNCATE 이전의 이벤트는 버린다. 키가 없는 테이블은 다중집합으로 비교한다. 결과 줄에 `tables=`가 붙었다 |
-| `verifier schemas`(신규) | 스키마 기록 검사. `repeated`(직전 스키마 버전과 같은 스키마 버전), `gaps`(번호가 이어지지 않음), `unrecorded`(기록에 없는 스키마 버전을 가리키는 이벤트), `stray`(스키마 버전의 컬럼과 맞지 않는 이벤트), `stale`(마지막 스키마 버전이 카탈로그와 다름) |
-| `verifier journal` | TRUNCATE는 표식을 남기지 않는 문장으로 센다 |
-| 시뮬레이션 | 대본에 테이블 다섯(식별자 네 종류), Relation 교체 네 가지, TRUNCATE, 세 종류의 이전 튜플, 값 다섯 종류와 "전달되지 않음". 메모리 Sink가 스키마 버전 규칙과 체크포인트 비교를 구현한다. 검사기에 `WrongVersion`, `VersionTwice`, `Versions` |
-| 스크립트 | `verify.sh`에 `multi`(조건 4–7)와 `load`의 모양 검사, `verifier-check.sh`에 손상 15가지 추가, `faults.sh`와 `verify.sh`가 `verifier schemas`를 부른다 |
+| `source-postgres` | The decoder converts a value according to the type of its column (3.3 of the spec). The basis is the OID of the built-in types; a name received in a Type message is used only when its schema is `pg_catalog`. Text that does not fit is an error and does not change the state of the decoder |
+| The start of `source-postgres` | After the replication session is opened and before the stream is started, the five settings are read in the same session and checked. If they differ it is a fatal error. `cdc tap` uses the same path |
+| The events of `sink-postgres` | Format 2: `v`, `op`, `key`, `before`, `after`, and `unchanged` if needed. The table name is not in the event. The forms of all four replica identities and of TRUNCATE are made, but the sink still takes `orders` only |
+| The schema versions of `sink-postgres` | `row_schemas`. When the sink opens it reads the newest schema version of each table and after that determines the numbers in memory (`versions.rs`). A new schema version is stored in the same sink transaction as the event that uses it first, and the number is taken back if it is not committed |
+| Redelivery in `sink-postgres` | Events of transactions committed before the checkpoint read at the opening are not written, and no schema version is made for them |
+| `row_events` | The columns `relation_oid`, `schema_version`, `commit_time`. `xid` can be NULL |
+| `cdc setup sink` | On a sink that holds events of format 1 it stops and says to delete them and start again (decision 8) |
+| `cdc inspect` | It adds the table name and the schema version number to each line |
+| `verifier` | Its own table of types (based on the type names the plugin writes). The session that reads the reference is given the five settings. The table of an event is found in the record of schemas. The comparison of the final state turns the values back with a cast per column |
+| Scripts | In `verify.sh` the check of the stored format (`schema`). In `verifier-check.sh` two kinds of damage (a value changed from a number to a string, an event that points to a schema version that is not in the record). The key pattern of `live-test.sh` |
 
-### 스펙과 다르게 한 것 (스펙에 반영했다)
+### What the precheck settled (PostgreSQL 17)
 
-- 부하 기록 대조는 DELETE를 판정하지 않는다. 스펙은 "식별자가 `FULL`이 아닌 테이블의 DELETE는 기록에 적힌 키로 맞춘다"였다. 부하는 실행 중에 데이터베이스를 읽지 않으므로 어느 행이 지워졌는지 알지 못한다. DELETE와 TRUNCATE는 건별 대조와 최종 상태 대조가 판정한다.
-- 건별 대조는 식별자 설정과 키 컬럼을 대조할 때의 원본 카탈로그에서 읽는다. 식별자를 바꾸는 DDL이 들어오는 Step 5에서는 스키마 기록의 버전에서 읽어야 한다.
-- 세션 전용 테이블은 기준 슬롯보다 뒤에 만들어진다(`verify.sh`의 순서). 만드는 트랜잭션에서 Publication에 넣으므로 넣기 전의 변경이 없고, `verifier`는 대조할 때의 Publication으로 거른다. 스펙 3.10의 문장을 이 조건으로 고쳤다.
-- 스키마 기록 검사에서 "DDL마다 스키마 버전이 하나"는 넣지 않았다. DDL은 Step 5다.
-- 시뮬레이션의 "재시작으로 스키마 버전이 늘지 않는다"는 이벤트와 위치를 한 트랜잭션에 저장하는 방식에서만 본다. 로그 방식은 한 트랜잭션을 두 번 가질 수 있어, 규칙대로 해도 스키마 버전이 는다. Kafka에서의 규칙은 Phase 6의 일이다.
+- `-0` becomes `0` when it passes through `jsonb` (`numeric` has no negative zero). `1e308`, `1.7976931348623157e308`, `5e-324` and `0.1` of `float4` come back. So only `-0` is carried as text. 3.3 of the spec was corrected.
+- `jsonb_populate_record` puts a `json`/`jsonb` value carried as text in as a JSON string. A per-column `(row->>'column')::type` turns it back into the document, and it also distinguishes the `null` document of `jsonb` from SQL NULL. The comparison of the final state in `verifier` was changed to this way.
+- The replication client has a feature for sending queries in the session before the stream is started, so the session settings are read directly, without sample values.
 
-### 시뮬레이션에서 드러난 것
+### What was done differently from the spec
 
-- 시뮬레이션은 스펙 3.4의 "포기한 커밋이 뒤늦게 끝난 경우"를 실행하지 않고 있었다. 포기한 커밋이 이후의 호출마다 1/4의 확률로 끝나서, 엔진이 30초 뒤에 포기하고 다시 시작할 때에는 거의 항상 이미 끝나 있었다. 메모리 Sink에서 체크포인트 비교를 빼고 5,000개 시드를 돌려도 위반이 0건이어서 알았다. 포기한 커밋의 절반이 다음 Sink를 열 때에야 끝나도록 바꿨다. 그 뒤에는 비교를 빼면 2개 시드가 `Versions`로 실패하고, 넣으면 0건이다. Step 3에서 "실행하지 않은 것"으로 적은 경로가 이것으로 시뮬레이션에서는 실행된다(실제 서버에서는 여전히 실행하지 않았다).
-- 저장소가 교체된 뒤에도 이전 Sink가 쓰던 이벤트의 앞부분이 새 저장소에 남는 것으로 되어 있었다(로그 방식). 스키마 버전의 기록이 없는 이벤트가 남아 새 검사에 걸렸다. 교체된 저장소에는 아무것도 남기지 않게 했다.
-- I6(유한한 자원)의 단위를 이벤트에서 변경으로 바꿨다. 엔진의 채널은 변경 1,024개를 담고, 여러 테이블의 TRUNCATE는 변경 하나에 이벤트 여럿이다.
+- The comparison that filters redelivery is "position < checkpoint". The spec said "at or below that position". The position of an event is the start of the commit record and the checkpoint is the end of the commit record, so an equal value means "a transaction that begins exactly at the end of the one before it and is not stored yet". 3.4 of the spec was corrected.
+- The check of the record of schemas (the new item of 3.10 of the spec) was not put in. Two or more schema versions arise only from Steps 4 and 5 on. This time `verify.sh` looks with SQL at "there is one schema version and it is equal to the catalog".
 
-### 확인한 것
+### What was verified
 
-- `make check` 통과.
-- `make sim SEEDS=50000`: 위반 0건(조건 11). 검사기의 단위 테스트에 새 위반 세 가지의 검출을 넣었다.
-- `make verifier-check` ALL PASS(검사 40개). 새로 넣은 손상: 빠진 `key`, 전달되지 않은 값의 자리에 채워진 값(건별, 최종 상태 각각), 빠진 TRUNCATE(건별: 누락, 최종 상태: 남은 행 2개), 옵션이 바뀐 TRUNCATE, 값의 출처인 INSERT가 빠진 행, 빠진 스키마 버전, 중복된 스키마 버전, 건너뛴 스키마 버전 번호, 스키마 버전에 없는 컬럼, 스키마 버전의 컬럼이 빠진 이벤트, 카탈로그와 다른 마지막 스키마 버전(조건 10).
-- `make verify`의 `multi`(조건 4–7): 26컬럼의 경계값 4행(`int8`의 최소와 최대, `NaN`, 두 무한대, `-0`, `1e308`, `5e-324`, `jsonb`의 `null` 문서, 빈 문자열, NULL, 기원전 날짜, `24:00:00`, 다차원 배열). 식별자 세 종류를 섞은 한 트랜잭션의 이벤트 7개가 문장 순서와 같고, 발행되지 않은 테이블의 INSERT는 없다. 키가 그대로인 UPDATE는 `before`가 없고 `key`가 새 행의 키이며 `unchanged`에 `memo`가 있다. 키를 바꾼 UPDATE는 이전 키를 싣는다. DELETE는 키만 싣는다. 발행되지 않은 테이블을 포함한 세 테이블의 TRUNCATE는 이벤트 2개(순번 0, 1, 옵션 둘 다 참)다. 건별 대조, 최종 상태 대조, 스키마 기록 검사의 차이 0.
-- `make verify`의 `load`(시드 1, 세션 6): 교착 13건, 360,693개 이벤트, 테이블 16개, 세 대조와 스키마 기록 검사의 차이 0. 전달되지 않은 값 23건, 키를 바꾼 UPDATE 82건, TRUNCATE 48건, 세 테이블 이상을 쓴 트랜잭션 310개.
-- `make verify`의 나머지 조건 통과(첫 실행에서 `4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi`, 부하를 고친 뒤 `load`와 `i7`). `schema` 검사는 충돌 12회 뒤 1,032,773개 이벤트.
-- `make faults` ALL PASS: 재시작 16회, 부하 26회 실행, 테이블 212개, 114,449개 이벤트에서 네 검사의 차이 0.
+- `make check` passed. The boundary values of condition 3 of the spec were put into the unit tests of the type conversion: the minimum and maximum of `int8`, the maximum of `oid`, `NaN`, the two infinities, `-0`, `1e308`, the maximum of `f64`, `5e-324`, `0.1` of `float4`, the empty string, the text `null`, `null` of `jsonb`, NULL. 10 kinds of text that do not fit are errors.
+- The model of the property tests implements the conversion per type separately and compares it with the decoder. Passed with `PROPTEST_CASES=200000`.
+- Unit tests of the schema version numbers: from 1 per table, A→B→A is version 3, the number of a transaction that was rolled back is used again, a sink that is opened again goes on from the stored number.
+- Values of a real server (temporary container, `cdc tap`): a domain over `bigint` is a number, a domain over `boolean` is a boolean, a user enum that has `'t'` as a value is text, `-0`, `NaN` and `-Infinity` are text, the `null` document of `jsonb` is the text `"null"` and SQL NULL is `null`, `timestamptz` is the ISO form in UTC (including `infinity` and BC).
+- `make verifier-check` ALL PASS (24 kinds of damage, including the two new ones).
+- The whole `make verify` ALL PASS. The new check `schema`: after 12 crashes and restarts all 1,032,739 events are format 2, numbers are numbers, they point to the only schema version, and the columns of that schema version are equal to the catalog of the source. In `load` the three comparisons had 0 differences over 518,135 events.
+- `make faults` ALL PASS: 16 restarts, 0 differences in the three comparisons over 154,926 events.
+- `make sim` (5,000 seeds) passed. The engine was not changed in this step.
+- `experiments/kafka-contract`: `cargo clippy -D warnings` passed (only the shape of the events changes).
 
-### 실행하지 않은 것
+### What was not run
 
-- 전체 `make verify`를 한 번에 끝까지 실행한 것은 없다. 첫 실행이 `load`에서 멈췄고(아래 "실수"), 고친 뒤에는 `load`와 `i7`만 다시 실행했다. CI가 전체를 실행한다.
-- "포기한 커밋이 뒤늦게 끝난 경우"의 실제 서버 경로(시뮬레이션에서만 실행된다).
-- 식별자가 `NOTHING`인 테이블의 실제 서버 실행. 디코더의 단위 테스트와 시뮬레이션의 대본에만 있다.
-- `make bench`, `make smoke`, `make live`, Kafka 실험, PostgreSQL 17 이외의 버전.
-- `README.md`와 `CLAUDE.md`의 전체 정리(Step 8). `CLAUDE.md`는 명령과 결과 줄에 관한 네 곳만 고쳤다. "한 테이블"이라는 설명이 아직 남아 있다.
+- The real path of "a commit that was given up finishes late". The checkpoint has to move between the reading of the start position and the opening of the sink, and the scripts have no means of making that moment. The comparison and the taking back of the schema version numbers were verified by unit tests only. A way is decided in Step 5 (a load that makes several schema versions).
+- The refusal when the session settings did not take effect. Only the case where the settings are right was run (every run passes this check). The lab has no device in between that removes the start-up options.
+- `make bench` (Step 8), `make smoke` and `make live` (they use the default lab. Its sink has events of format 1, so `cdc setup` stops until it is emptied), the scenarios of the Kafka experiment.
+- Versions other than PostgreSQL 17 (Step 7).
 
-### 실수
+### Mistakes
 
-- 부하에 새 테이블의 문장을 넣으면서 교착을 만드는 문장의 비율이 3%에서 1.65%로 줄었는데 보지 않았다. 손으로 돌린 두 번의 시험에서는 교착이 생겨 지나쳤고, 전체 `make verify`가 20분 뒤 `load`에서 "교착이 한 번도 없다"로 멈췄다. 비율을 약 3.6%로 고쳤다(시드 1–4에서 6–25건).
-- 건별 대조의 예시 문장을 만드는 SQL에서 `jsonb`를 텍스트와 이어 붙여, 첫 실행이 차이를 보이기도 전에 오류로 끝났다.
-- `verifier-check.sh`의 결과 줄 패턴이 "필드 앞에 다른 필드가 있다"를 전제해, 줄의 첫 필드가 된 `tables=`를 읽지 못했다.
+- While the conversion was being put in, an editing script for the decoder was not applied at all because of a formatting difference in one line, but the build right after it passed with only warnings, and this was overlooked once. It was noticed by the warning (an unused function).
+- 55456 was given to the user as the port of an environment for his own tests. It was a port the proxy of `make faults` uses. The ports the scripts use were first collected, and it was changed to 55472/55476.
 
-## Step 5: 스키마 변경 (완료 2026-12-19)
+## Step 4: Several tables, replica identities, TRUNCATE (done 2026-12-19)
 
-부하가 실행 중에 세션 전용 테이블의 스키마를 바꾸고, `verifier`의 세 대조와 스키마 기록 검사가 그 위에서 성립한다(조건 8, 9). 파이프라인(`cdc-engine`, `source-postgres`, `sink-postgres`, `apps/cdc`)은 바꾸지 않았다. 스키마 버전을 기록하는 규칙은 Step 3과 4에서 만든 것이고, 이 Step은 그 규칙이 실제 DDL 위에서 맞는지를 확인하는 수단을 만들었다.
+What is captured is now every table of the publication. The load generator, `verifier` and the simulation handle the four replica identities and TRUNCATE. The engine (`cdc-engine`) was not changed.
 
-### 한 것
+### What was done
 
-| 대상 | 내용 |
+| Subject | Content |
 |---|---|
-| `producer load`의 계획 | 30개 트랜잭션에 하나(`--ddl-one-in N`, 0이면 없음)가 DDL 한 문장으로 된 단독 트랜잭션이다. 종류는 컬럼 추가(`ADD COLUMN IF NOT EXISTS c<N> int4`, 이름은 한 번만 쓴다), 추가한 컬럼의 삭제(`DROP COLUMN IF EXISTS`), `v`를 `int8`로(한 번), 식별자를 `FULL`과 `DEFAULT` 사이에서 바꾸기다. 대상은 기본 키가 있는 세션 전용 테이블이다. DDL 다음 트랜잭션은 표식 행과 그 테이블의 한 행을 쓴다. 이후의 문장은 그때의 컬럼에 맞춰 만들어진다(추가된 컬럼의 값, `int8`이 된 뒤에는 `int4`를 넘는 값). DDL은 세션의 마지막 트랜잭션으로 오지 않는다 |
-| `producer load`의 실행 | DDL과 그 뒤의 쓰기는 커밋될 때까지 다시 보낸다(한도 180초). DDL은 결과를 모르면 그대로 다시 보내고, 쓰기는 표식 행이 있는지를 읽어 커밋됐는지 판단한다. DDL의 첫 시도 전과 성공 뒤에 카탈로그에서 스키마를 읽어 부하 기록의 `ddl`(`table`, `changed`, `schema`)에 적는다. `load …` 줄에 `ddl=`이 붙었다 |
-| `verifier events` | 스키마 기록에 스키마 버전이 둘 이상인 테이블은, 기준의 각 줄을 저장된 이벤트가 가리키는 스키마 버전의 이름·식별자·키 컬럼으로 읽는다(트랜잭션 ID와 트랜잭션 안의 순번으로 찾는다). 이름이 바뀐 테이블의 예전 이름도 발행된 테이블로 본다 |
-| `verifier state` | 이전 행의 키를 이벤트마다 `key`, 없으면 `before`에서 읽는다. 이벤트의 `after`에서 "뒤의 어느 스키마 버전에 없는 컬럼"을 뺀다. 테이블의 이름은 가장 새 스키마 버전의 이름이다 |
-| `verifier schemas [부하 기록...]` | 테이블의 스키마 버전이 부하 기록에 적힌 "스키마를 바꾼 DDL 직후의 스키마"와 순서대로 같은지 검사한다. 결과 줄에 `ddl=`이 붙었다 |
-| `verify.sh` | `ddl`(신규): 스키마를 처음 쓰는 트랜잭션의 네 지점에서 `--crash-at`으로 끝낸 뒤 스키마 버전이 하나씩만 생겼는지, 컬럼 삭제·재추가·타입 변경·식별자 변경·테이블 이름 변경·트랜잭션 안의 DDL을 거친 스키마 버전 13개와 세 대조, "불가"인 두 종류(기본값 있는 컬럼 추가, 컬럼 이름 변경) 뒤에 건별 대조는 맞고 최종 상태 대조는 다르다는 것. `load`: 부하 기록을 `verifier schemas`에 넘기고, 스키마 버전의 수가 테이블 수에 "스키마를 바꾼 DDL"의 수를 더한 것과 같은지 본다 |
-| `verifier-check.sh` | 마지막이 아닌 스키마 버전의 식별자를 바꾼 손상: 부하 기록을 주면 `ddl=1`, 주지 않으면 보이지 않는다 |
-| `faults.sh` | `verifier schemas`에 부하 기록을 넘긴다 |
+| `sql/source.sql` | The tables (`type_lab`, `order_items`, `accounts`) and types (`mood`, `cents`) of appendix B. It creates the publication if there is none and adds those lab tables that are missing (it does not remove other tables). It puts `truncate` into `publish` |
+| `cdc setup source` | It gives `cdc_verifier` `SELECT` on the four lab tables |
+| Start check | If the publication does not exist in the source it is a fatal error (`run cdc setup source`). If it exists, the kinds it publishes and the number of tables are logged |
+| `sink-postgres` | It does not distinguish tables (`ensure_supported` removed). For a table whose replica identity is `DEFAULT` and that has no primary key, `key` is `null` |
+| `producer load` | One transaction mixes writes to `orders`, `order_items`, `accounts`, `type_lab` and tables of the session's own. 19 new kinds of statement: UPDATEs that change the key, UPDATEs that leave a large value as it is, DELETEs of several rows, UPSERTs, INSERTs and UPDATEs of 24 columns with boundary values, TRUNCATE of the session's own tables (one or two, including `RESTART IDENTITY` and `CASCADE`). The session's own tables are created at the start in one transaction, put into the publication, and `cdc_verifier` is given `SELECT`. If the connection is cut, this preparation is done again from the beginning |
+| `verifier events` | The parser of the reference was rewritten: names with a schema and quotes, the table list of a TRUNCATE line, filtering out tables that are not published, the base types of domains. For each replica identity it makes "the shape the event must have" (`key`, `before`, `after`, `unchanged`, the options of TRUNCATE) and compares |
+| `verifier state` | Rewritten. It covers all published tables; keys whose last event is a whole row are handled with set operations, the others are filled by going back through the earlier events of that row. An UPDATE that changed the key follows the old key. Events before the last TRUNCATE of a table are dropped. Tables without a key are compared as multisets. `tables=` was added to the result line |
+| `verifier schemas` (new) | The check of the record of schemas. `repeated` (a schema version equal to the schema version before it), `gaps` (numbers that do not continue), `unrecorded` (an event that points to a schema version that is not in the record), `stray` (an event that does not fit the columns of its schema version), `stale` (the last schema version differs from the catalog) |
+| `verifier journal` | TRUNCATE is counted as a statement that leaves no marker |
+| Simulation | In the script: five tables (four replica identities), four kinds of replacing a Relation, TRUNCATE, three kinds of old tuple, five kinds of values and "not delivered". The in-memory sink implements the rule of the schema versions and the comparison with the checkpoint. In the checker: `WrongVersion`, `VersionTwice`, `Versions` |
+| Scripts | In `verify.sh` `multi` (conditions 4–7) and the check of the shapes in `load`, in `verifier-check.sh` 15 more kinds of damage, `faults.sh` and `verify.sh` call `verifier schemas` |
 
-### 스펙과 다르게 한 것 (스펙에 반영했다)
+### What was done differently from the spec (carried into the spec)
 
-- DDL 뒤의 쓰기는 `INSERT ... ON CONFLICT DO NOTHING`이 아니다. 이 트랜잭션도 부하 기록 대조의 대상이어서 표식 행으로 시작하고, 결과를 모를 때에는 표식 행이 있는지를 읽는다(3.11).
-- 스키마 기록 검사의 "스키마 버전 수 = DDL 수 + 1"을 "DDL이 만든 스키마가 순서대로 스키마 버전이고, 만들 때의 스키마는 첫 스키마 버전으로 있어도 되고 없어도 된다"로 고쳤다. 첫 DDL 전에 그 테이블에 쓴 적이 없으면 만들 때의 스키마는 전달되지 않는다. 수만 세지 않고 내용을 비교한다(3.10).
-- 건별 대조가 식별자를 스키마 기록에서 읽는 것은 스키마 버전이 둘 이상인 테이블뿐이다. 이 부분은 파이프라인의 기록에 기대므로, 기록 자체가 옳은지는 `verifier schemas`가 부하 기록(파이프라인과 무관한 출처)으로 판정한다(3.10).
-- DDL의 대상은 기본 키가 있는 쪽 테이블뿐이다. 키가 없는 `_log` 테이블은 INSERT를 다시 보내면 행이 둘이 될 수 있어 "커밋될 때까지 다시 보내는 쓰기"를 둘 수 없다.
+- The comparison with the journal does not judge DELETE. The spec said "a DELETE on a table whose replica identity is not `FULL` is matched by the key written in the journal". The load does not read the database while it runs, so it does not know which rows were deleted. DELETE and TRUNCATE are judged by the event-by-event comparison and the comparison of the final state.
+- The event-by-event comparison reads the replica identity setting and the key columns from the catalog of the source at the time of the comparison. In Step 5, when DDL that changes the replica identity comes in, they have to be read from the versions in the record of schemas.
+- The session's own tables are created after the reference slot (the order in `verify.sh`). They are put into the publication in the transaction that creates them, so there are no changes before that, and `verifier` filters by the publication at the time of the comparison. The sentence in 3.10 of the spec was corrected with this condition.
+- "One schema version per DDL" was not put into the check of the record of schemas. DDL is Step 5.
+- "A restart does not increase the schema versions" of the simulation is checked only with the kind that stores events and position in one transaction. The log kind can have one transaction twice, so the schema versions increase even when the rule is followed. The rule on Kafka is the work of Phase 6.
 
-### 확인한 것
+### What the simulation revealed
 
-- `make check` 통과. 계획의 새 테스트: DDL은 단독이고 같은 테이블의 쓰기가 뒤따르며, INSERT가 부르는 컬럼이 그때의 컬럼과 같고, 컬럼 이름이 다시 쓰이지 않고, 마지막 트랜잭션이 DDL이 아니다(시드 200개).
-- 전체 `make verify` ALL PASS(한 번에 끝까지): `4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi ddl load i7`.
-  - `ddl`: 네 지점의 충돌 뒤 스키마 버전이 각각 하나. 한 테이블의 스키마 버전 13개. 건별 17건, 최종 상태 8행의 차이 0. 값이 있던 `b`를 지웠다가 다시 추가한 뒤 손대지 않은 행이 원본과 같다(`b`가 NULL). "불가" 두 종류 뒤 건별 19건의 차이 0, 최종 상태 대조는 다시 쓰이지 않은 7행이 다르다고 보고한다.
-  - `load`(시드 1, 세션 6): DDL 55건, 186,863개 이벤트, 스키마 버전 71개(테이블 16 + DDL 55), 세 대조와 스키마 기록 검사의 차이 0.
-- `make faults` ALL PASS: 재시작 15회, 부하 24회 실행, 테이블 196개, 스키마 버전 674개, 98,433개 이벤트에서 네 검사의 차이 0(조건 9).
+- The simulation had not been running "a commit that was given up finishes late" of 3.4 of the spec. A commit that was given up finished with a probability of 1/4 at each later call, so by the time the engine gave up after 30 seconds and started again, it had nearly always finished already. This was noticed because there were 0 violations over 5,000 seeds even when the comparison with the checkpoint was removed from the in-memory sink. It was changed so that half of the commits that were given up finish only when the next sink is opened. Since then 2 seeds fail with `Versions` when the comparison is removed, and with it there are 0. The path written down in Step 3 as "what was not run" is therefore run in the simulation (on a real server it was still not run).
+- After the store had been replaced, the front part of the events the earlier sink was writing was taken to remain in the new store (the log kind). Events without a record of their schema version remained, and the new check caught them. It was changed so that nothing remains in a replaced store.
+- The unit of I6 (bounded resources) was changed from events to changes. The channel of the engine holds 1,024 changes, and a TRUNCATE of several tables is one change with several events.
+
+### What was verified
+
+- `make check` passed.
+- `make sim SEEDS=50000`: 0 violations (condition 11). The detection of the three new violations was put into the unit tests of the checker.
+- `make verifier-check` ALL PASS (40 checks). New kinds of damage: a missing `key`, a value filled in at the place of a value that was not delivered (event by event and final state, each), a missing TRUNCATE (event by event: missing; final state: 2 rows left), a TRUNCATE with changed options, a row whose INSERT, the origin of its values, is missing, a missing schema version, a duplicated schema version, a skipped schema version number, a column that is not in the schema version, an event that lacks a column of the schema version, a last schema version that differs from the catalog (condition 10).
+- `multi` of `make verify` (conditions 4–7): 4 rows with the boundary values of 26 columns (the minimum and maximum of `int8`, `NaN`, the two infinities, `-0`, `1e308`, `5e-324`, the `null` document of `jsonb`, the empty string, NULL, a BC date, `24:00:00`, a multidimensional array). The 7 events of one transaction that mixes three kinds of replica identity are in the order of the statements, and there is no INSERT of the table that is not published. An UPDATE that keeps the key has no `before`, its `key` is the key of the new row, and `memo` is in `unchanged`. An UPDATE that changed the key carries the old key. A DELETE carries the key only. A TRUNCATE of three tables, including one that is not published, is 2 events (indexes 0, 1, both options true). 0 differences in the event-by-event comparison, the comparison of the final state and the check of the record of schemas.
+- `load` of `make verify` (seed 1, 6 sessions): 13 deadlocks, 360,693 events, 16 tables, 0 differences in the three comparisons and the check of the record of schemas. 23 values that were not delivered, 82 UPDATEs that changed the key, 48 TRUNCATEs, 310 transactions that wrote to three or more tables.
+- The remaining conditions of `make verify` passed (`4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi` in the first run, `load` and `i7` after the load was corrected). The check `schema`: 1,032,773 events after 12 crashes.
+- `make faults` ALL PASS: 16 restarts, 26 runs of the load, 212 tables, 0 differences in the four checks over 114,449 events.
+
+### What was not run
+
+- There is no run of the whole `make verify` to its end in one go. The first run stopped at `load` (see "Mistakes" below), and after the correction only `load` and `i7` were run again. CI runs the whole.
+- The path of "a commit that was given up finishes late" on a real server (it is run in the simulation only).
+- A run on a real server of a table whose replica identity is `NOTHING`. It is only in the unit tests of the decoder and in the script of the simulation.
+- `make bench`, `make smoke`, `make live`, the Kafka experiment, versions other than PostgreSQL 17.
+- The complete revision of `README.md` and `CLAUDE.md` (Step 8). In `CLAUDE.md` only four places about commands and result lines were corrected. The description "one table" is still there.
+
+### Mistakes
+
+- When statements for the new tables were put into the load, the share of the statements that make deadlocks fell from 3% to 1.65%, and this was not looked at. In two trials run by hand deadlocks arose, so it was passed over, and the whole `make verify` stopped after 20 minutes at `load` with "there was not a single deadlock". The share was corrected to about 3.6% (6–25 with seeds 1–4).
+- In the SQL that makes the example text of the event-by-event comparison `jsonb` was concatenated with text, so the first run ended with an error before it could show a difference.
+- The pattern of `verifier-check.sh` for the result line assumed that "there is another field before the field", so it could not read `tables=`, which had become the first field of the line.
+
+## Step 5: Schema changes (done 2026-12-19)
+
+The load changes the schema of the session's own tables while it runs, and the three comparisons of `verifier` and the check of the record of schemas hold on it (conditions 8, 9). The pipeline (`cdc-engine`, `source-postgres`, `sink-postgres`, `apps/cdc`) was not changed. The rule that records schema versions was made in Steps 3 and 4, and this step made the means to verify that the rule is right with real DDL.
+
+### What was done
+
+| Subject | Content |
+|---|---|
+| The plan of `producer load` | One transaction in 30 (`--ddl-one-in N`, none if 0) is a transaction of its own with one DDL statement. The kinds are adding a column (`ADD COLUMN IF NOT EXISTS c<N> int4`, a name is used only once), dropping an added column (`DROP COLUMN IF EXISTS`), `v` to `int8` (once), and changing the replica identity between `FULL` and `DEFAULT`. The subject is the session's own table with a primary key. The transaction after the DDL writes the marker row and one row of that table. Later statements are made to fit the columns of that time (values of added columns, values beyond `int4` after it became `int8`). DDL does not come as the last transaction of a session |
+| The execution of `producer load` | The DDL and the write after it are sent again until they are committed (limit 180 seconds). If the result of the DDL is not known, it is simply sent again; for the write it is read whether the marker row exists, to judge whether it was committed. Before the first attempt of the DDL and after its success the schema is read from the catalog and written into `ddl` of the journal (`table`, `changed`, `schema`). `ddl=` was added to the line `load …` |
+| `verifier events` | For a table with two or more schema versions in the record of schemas, each line of the reference is read with the names, the replica identity and the key columns of the schema version the stored event points to (found by the transaction ID and the index within the transaction). The former name of a renamed table is also taken for a published table |
+| `verifier state` | The key of the old row is read for each event from `key` or, if there is none, from `before`. From `after` of an event "columns that some later schema version does not have" are left out. The name of a table is the name in its newest schema version |
+| `verifier schemas [journal...]` | It checks that the schema versions of a table are equal, in order, to "the schemas right after the DDL that changed the schema" written in the journal. `ddl=` was added to the result line |
+| `verify.sh` | `ddl` (new): after ending with `--crash-at` at the four points of the transaction that uses a schema first, whether only one schema version each was made; 13 schema versions through dropping and adding a column again, a type change, a change of the replica identity, renaming the table and DDL inside a transaction, with the three comparisons; and that after the two kinds that are "not possible" (adding a column with a default, renaming a column) the event-by-event comparison is right and the comparison of the final state differs. `load`: it hands the journal to `verifier schemas` and checks that the number of schema versions is equal to the number of tables plus the number of "DDL that changed the schema" |
+| `verifier-check.sh` | Damage that changed the replica identity of a schema version that is not the last: `ddl=1` if the journal is given, not visible if it is not |
+| `faults.sh` | It hands the journal to `verifier schemas` |
+
+### What was done differently from the spec (carried into the spec)
+
+- The write after the DDL is not `INSERT ... ON CONFLICT DO NOTHING`. This transaction is also a subject of the comparison with the journal, so it begins with the marker row, and when the result is not known it is read whether the marker row exists (3.11).
+- "Number of schema versions = number of DDL + 1" of the check of the record of schemas was corrected to "the schemas made by DDL are, in order, the schema versions, and the schema at creation may or may not be there as the first schema version". If nothing was written to the table before the first DDL, the schema at creation is not delivered. It does not only count but compares the content (3.10).
+- The event-by-event comparison reads the replica identity from the record of schemas only for tables with two or more schema versions. This part relies on the record of the pipeline, so whether the record itself is right is judged by `verifier schemas` with the journal (a source that has nothing to do with the pipeline) (3.10).
+- The subject of the DDL is only the table with a primary key. In the `_log` table without a key, sending an INSERT again can make two rows, so "a write that is sent again until it is committed" cannot be placed there.
+
+### What was verified
+
+- `make check` passed. New tests of the plan: a DDL stands alone and is followed by a write to the same table, the columns an INSERT names are equal to the columns of that time, column names are not used again, the last transaction is not a DDL (200 seeds).
+- The whole `make verify` ALL PASS (to its end in one go): `4 msg 6 5 stop 3 9 match one 8 7 hang quiet multi ddl load i7`.
+  - `ddl`: one schema version each after the crashes at the four points. 13 schema versions of one table. 0 differences over 17 events one by one and 8 rows of the final state. After `b`, which had values, was dropped and added again, the rows that were not touched are equal to the source (`b` is NULL). After the two kinds that are "not possible" there are 0 differences over 19 events one by one, and the comparison of the final state reports that the 7 rows that were not written again differ.
+  - `load` (seed 1, 6 sessions): 55 DDL statements, 186,863 events, 71 schema versions (16 tables + 55 DDL), 0 differences in the three comparisons and the check of the record of schemas.
+- `make faults` ALL PASS: 15 restarts, 24 runs of the load, 196 tables, 674 schema versions, 0 differences in the four checks over 98,433 events (condition 9).
 - `make verifier-check` ALL PASS.
-- 손으로 한 시험(버리는 컨테이너): 시드 3, 세션 6, DDL 111건, 72,307개 이벤트에서 차이 0. DDL을 3개 트랜잭션에 하나로 올리고(395건) 부하 중에 원본을 세 번 재시작한 실행(세션의 재접속 12회)에서 차이 0.
+- Tests by hand (throw-away containers): 0 differences with seed 3, 6 sessions, 111 DDL statements, 72,307 events. 0 differences in a run with DDL raised to one transaction in 3 (395 statements) and the source restarted three times during the load (the sessions connected again 12 times).
 
-### 실행하지 않은 것
+### What was not run
 
-- "이미 적용된 DDL을 다시 보낸 경우"(기록의 `changed`가 `false`)는 어느 실행에서도 생기지 않았다. 원본을 재시작한 시험에서 DDL 395건이 모두 `changed: true`였다. 이 경로는 `verifier schemas`의 단위 테스트(`changed: false`인 줄을 세지 않는다)에만 있다.
-- `make sim`: 엔진과 `cdc-testkit`을 바꾸지 않았다. `make check`의 200개 시드만 돌았다.
-- 최종 상태 대조에서 "뒤의 스키마 버전에 없는 컬럼을 뺀다"를 끈 채 `ddl` 검사가 실패하는지는 확인하지 않았다(검사가 그 규칙을 필요로 하도록 `b`에 값이 있는 행을 남겼을 뿐이다).
-- `make bench`, `make smoke`, `make live`, Kafka 실험, PostgreSQL 17 이외의 버전.
-- `README.md`와 `CLAUDE.md`의 전체 정리(Step 8). `CLAUDE.md`는 명령과 결과 줄에 관한 곳만 고쳤다.
+- "DDL that was already applied is sent again" (`changed` in the journal is `false`) did not arise in any run. In the test that restarted the source all 395 DDL statements were `changed: true`. This path is only in the unit tests of `verifier schemas` (lines with `changed: false` are not counted).
+- `make sim`: the engine and `cdc-testkit` were not changed. Only the 200 seeds of `make check` were run.
+- It was not verified whether the check `ddl` fails with "columns that a later schema version does not have are left out" turned off in the comparison of the final state (only rows with a value in `b` were left, so that the check needs that rule).
+- `make bench`, `make smoke`, `make live`, the Kafka experiment, versions other than PostgreSQL 17.
+- The complete revision of `README.md` and `CLAUDE.md` (Step 8). In `CLAUDE.md` only the places about commands and result lines were corrected.
 
-### 실수
+### Mistakes
 
-- 부하의 키 없는 `_log` 테이블에 `int8` 범위의 값을 그대로 넣어, 첫 시험에서 `22003`(범위 초과)으로 138개 트랜잭션이 실패했다. `_log`의 `v`는 `int4`로 남는다.
-- `verify.sh`의 `ddl` 검사에 적은 기대값(스키마 버전 목록과 행 수)이 두 군데 틀렸다. 컬럼 넷을 지운 뒤의 스키마가 버전 1과 같아도 새 스키마 버전이라는 것(A→B→A)을 기대값에 반영하지 않았다.
-- `row_schemas.replica_identity`(`"char"`)를 텍스트와 이어 붙여 `ddl` 검사의 첫 실행이 SQL 오류로 끝났다. Step 4의 `jsonb`와 같은 종류의 실수다.
-- 재시작 시험의 첫 실행에서 원본이 아니라 Sink 컨테이너를 재시작했다(변수 `S`는 Sink다). 결과를 읽다가 세션의 재접속이 0회여서 알았다.
+- Values in the range of `int8` were put unchanged into the `_log` table of the load, which has no key, and in the first test 138 transactions failed with `22003` (out of range). `v` of `_log` stays `int4`.
+- The expected values written for the check `ddl` of `verify.sh` (the list of schema versions and the number of rows) were wrong in two places. It was not taken into the expected values that the schema after dropping the four columns is a new schema version even if it is equal to version 1 (A→B→A).
+- `row_schemas.replica_identity` (`"char"`) was concatenated with text, and the first run of the check `ddl` ended with an SQL error. It is the same kind of mistake as `jsonb` in Step 4.
+- In the first run of the restart test the sink container was restarted instead of the source (the variable `S` is the sink). It was noticed while reading the results, because the sessions had connected again 0 times.
 
-### CI의 `faults` 실패 한 건 (원인을 찾지 못했다)
+### One failure of `faults` in CI (the cause was not found)
 
-Step 5의 커밋(`a829200`)에서 CI의 `check`, `sim`, `verify`는 통과했고 `faults`가 "walsender: its end was not noticed"로 실패했다. Phase 4 Step 10에 원인 미상으로 남긴 실패와 같은 검사다.
+On the commit of Step 5 (`a829200`) `check`, `sim` and `verify` passed in CI, and `faults` failed with "walsender: its end was not noticed". It is the same check as the failure left with an unknown cause in Phase 4 Step 10.
 
-- 보인 것: `pg_terminate_backend`를 부른 뒤 20초 동안 파이프라인이 재시작하지 않았다. 그때와 달리 로그는 멈추지 않았다. 같은 `run=1`에서 12–17초 뒤에도 원본의 새 변경을 저장하고 있었으므로 복제 연결이 살아 있었다. walsender에 종료 신호가 가지 않았거나(조회가 행을 찾지 못함), 신호를 받고도 끝나지 않은 것이다. 스크립트가 조회의 결과를 버리고 있어 둘 중 어느 쪽인지 알 수 없다.
-- 로컬에서 같은 구간(`make faults ONLY="crash servers"`)을 9회 실행해 재현하지 못했다. 전체 `make faults`도 로컬에서 통과했다.
-- 한 것: 검사가 "종료를 요청한 walsender의 수"와 실패 시점의 walsender 목록(PID, 상태, 대기 이벤트, 시작 시각)을 실패 문구에 싣는다. CI는 실패한 `faults`의 로그 디렉터리(`target/faults-logs`)를 7일간 보관한다. 다음에 나타나면 이 둘로 판단한다.
-- 이 Step의 변경과의 관계는 알 수 없다. 파이프라인의 코드는 바꾸지 않았고, 부하에 DDL이 들어간 것이 달라진 점이다.
+- What was seen: for 20 seconds after `pg_terminate_backend` was called the pipeline did not restart. Unlike that time, the log did not stop. In the same `run=1` it was still storing new changes of the source 12–17 seconds later, so the replication connection was alive. Either no signal to end went to the walsender (the query found no row), or it received the signal and did not end. The script threw away the result of the query, so it cannot be known which of the two it was.
+- Locally the same range (`make faults ONLY="crash servers"`) was run 9 times and it was not reproduced. The whole `make faults` also passed locally.
+- What was done: the check puts "the number of walsenders told to end" and the list of the walsenders at the time of the failure (PID, state, wait event, start time) into the failure message. CI keeps the log directory of a failed `faults` (`target/faults-logs`) for 7 days. If it appears again, it is judged with these two.
+- The relation to the changes of this step cannot be known. The code of the pipeline was not changed, and what differs is that DDL went into the load.
 
-## Step 6: Sink 트랜잭션의 왕복 횟수 (완료 2026-12-20)
+## Step 6: Number of round trips of a sink transaction (done 2026-12-20)
 
-묶음 하나로 끝나는 Sink 트랜잭션이 왕복 2회가 됐다(조건 12). 바뀐 것은 `sink-postgres`이고 엔진은 그대로다.
+A sink transaction that ends with one batch now takes 2 round trips (condition 12). What changed is `sink-postgres`, and the engine is unchanged.
 
-### 한 것
+### What was done
 
-| 대상 | 내용 |
+| Subject | Content |
 |---|---|
-| 출처 확인 | Phase 4의 "왕복 약 7회분"에서 코드로 세지 못한 약 2.5회는 추가 왕복이 아니라 대기였다. 측정은 50 ms 간격으로 쓰는데 왕복 20 ms에서 Sink 트랜잭션 하나가 약 80 ms 걸려, 변경이 앞의 트랜잭션을 기다렸다. 쓰는 간격을 150 ms와 400 ms로 늘리면 증가가 약 92 ms(4.6회분)로 같다. `bench.sh`에 간격(`LAT_GAP_MS`)과 지연만 재고 끝내는 옵션(`ONLY_LATENCY`)을 넣었다 |
-| `sink-postgres` | 시작(`BEGIN READ WRITE`), 스키마 버전 기록, INSERT, 체크포인트 갱신을 응답을 기다리지 않고 보낸다(`tokio::join!`, `biased`). 체크포인트가 움직였는지(세대 검사) 본 뒤 커밋을 보낸다. 500행마다는 응답을 받은 뒤 다음을 보낸다. 스키마 버전 기록은 배열을 받는 문장 하나가 됐다. 보낸 순서로 첫 오류를 분류에 쓴다 |
-| 트랜잭션 밖의 쓰기를 막는 장치 | Sink를 연 뒤 연결에 `default_transaction_read_only = on`을 준다. 시작 문장이 실패했는데 연결이 살아 있는 경우에 뒤의 문장이 자동 커밋으로 실행되는 것을 서버가 거부한다 |
-| `cdc-core` | `Sink` 트레이트에 "오류를 돌려준 Sink는 다시 쓰지 않는다"를 적었다. 엔진은 이미 그렇게 한다 |
-| `make round-trips` | 왕복을 주지 않은 실행과 준 실행의 p50을 비교한다(`scripts/round-trips.sh`). 시간에 의존하므로 CI에는 넣지 않았다 |
+| Finding the origin | Of the "about 7 round trips" of Phase 4, the about 2.5 that could not be counted in the code were not additional round trips but waiting. The measurement writes at intervals of 50 ms, but with a round trip of 20 ms one sink transaction took about 80 ms, so a change waited for the transaction before it. When the interval of the writes is raised to 150 ms and 400 ms, the increase is the same, about 92 ms (4.6 round trips). The interval (`LAT_GAP_MS`) and an option that ends after measuring the latency only (`ONLY_LATENCY`) were put into `bench.sh` |
+| `sink-postgres` | The begin (`BEGIN READ WRITE`), the record of schema versions, the INSERTs and the update of the checkpoint are sent without waiting for the answers (`tokio::join!`, `biased`). After it has seen that the checkpoint moved (the check of the generation), it sends the commit. Every 500 rows the next are sent only after the answers have been received. The record of schema versions became one statement that takes arrays. The first error in the order of sending is used for the classification |
+| A device against writes outside the transaction | After the sink is opened the connection is given `default_transaction_read_only = on`. When the begin statement failed but the connection is alive, the server refuses to execute the later statements as auto-commit |
+| `cdc-core` | "A sink that returned an error is not used again" was written into the `Sink` trait. The engine already does so |
+| `make round-trips` | It compares the p50 of a run without and a run with an added round trip (`scripts/round-trips.sh`). It depends on time, so it was not put into CI |
 
-### 측정 (왕복 20 ms, 한 행짜리 트랜잭션 100개, p50)
+### Measurement (round trip 20 ms, 100 single-row transactions, p50)
 
-| | 간격 50 ms | 간격 150 ms | 간격 400 ms |
+| | Interval 50 ms | Interval 150 ms | Interval 400 ms |
 |---|---:|---:|---:|
-| 바꾸기 전 | 148.7 ms | 97.9 ms | 98.7 ms |
-| 바꾼 뒤 | 49.6 ms | 50.8 ms | - |
+| Before the change | 148.7 ms | 97.9 ms | 98.7 ms |
+| After the change | 49.6 ms | 50.8 ms | - |
 
-왕복을 주지 않으면 4–6 ms다. `make round-trips`: 6.2 ms와 51.6 ms, 증가 45.4 ms(왕복 2.3회분, 한도 3회분). 원본 반 회, 한 번에 보내는 묶음 1회, 커밋이 서버에 닿기까지 반 회가 2회분이고 나머지는 프록시 구간의 지연이다.
+Without an added round trip it is 4–6 ms. `make round-trips`: 6.2 ms and 51.6 ms, an increase of 45.4 ms (2.3 round trips, limit 3). Half a round trip for the source, 1 for the batch that is sent at once, and half until the commit reaches the server make 2, and the rest is the delay of the proxy section.
 
-### 독립 검토
+### Independent review
 
-변경을 다른 에이전트에게 검토시켰다(결론을 알려 주지 않고 변경분과 지켜야 할 조건 여섯 가지를 줬다. 읽기만 했고 실행하지 않았다). 결함으로 분류된 것은 없고 낮은 등급 세 건이다.
+The change was given to another agent for review (it was not told the conclusion, but was given the changes and the six conditions that have to be kept. It only read and did not run anything). Nothing was classified as a defect, and there are three points of low severity.
 
-- 보낼 것이 없는지 확인하기 전에 버퍼와 스키마 버전을 꺼냈다. 지금의 호출 순서로는 잃는 것이 없으나 순서를 바꿨다.
-- 전송이 실패하면 버퍼가 사라지므로 그 Sink를 다시 쓰면 이벤트 없이 체크포인트만 커밋될 수 있다. 엔진은 오류 뒤에 Sink를 버린다. 그 규칙을 트레이트에 적었다.
-- 한 문장이 인코딩에서 실패해도 뒤의 문장은 나간다. 트랜잭션 안에서 실행되고 커밋되지 않으므로 고치지 않았다.
+- The buffer and the schema versions were taken out before it was checked whether there is nothing to send. With the present order of calls nothing is lost, but the order was changed.
+- When sending fails, the buffer is gone, so if that sink were used again, only the checkpoint could be committed without the events. The engine discards the sink after an error. That rule was written into the trait.
+- Even if one statement fails in encoding, the later statements go out. They are executed inside the transaction and not committed, so this was not changed.
 
-전송 순서에 관해서는 tokio 1.54.2의 `join!`이 `biased`에서 적힌 순서로 poll하고, tokio-postgres 0.7.19가 요청을 future의 첫 poll에서 큐에 넣는다는 것을 소스에서 확인했다고 보고했다.
+About the order of sending it reported that it had verified in the source that `join!` of tokio 1.54.2 polls in the written order with `biased`, and that tokio-postgres 0.7.19 puts a request into the queue at the first poll of its future.
 
-### 확인한 것
+### What was verified
 
-- `make check` 통과.
-- 전체 `make verify` ALL PASS(검토 지적을 고친 코드로, 한 번에 끝까지). `load`: DDL 55건, 186,870개 이벤트, 차이 0. 조건 9의 100만 행 트랜잭션은 32초(이전 34초), 최대 RSS 12 MB.
-- `make round-trips` 통과.
-- `make verifier-check` ALL PASS, `make faults` ALL PASS(재시작 16회, 스키마 버전 723개, 108,727개 이벤트, 차이 0). 이 둘은 검토 지적 두 건(순서 바꾸기와 주석)을 고치기 전의 코드로 실행했다. 고친 코드로는 CI가 실행한다.
+- `make check` passed.
+- The whole `make verify` ALL PASS (with the code in which the points of the review were corrected, to its end in one go). `load`: 55 DDL statements, 186,870 events, 0 differences. The transaction of 1 million rows of condition 9 took 32 seconds (34 before), maximum RSS 12 MB.
+- `make round-trips` passed.
+- `make verifier-check` ALL PASS, `make faults` ALL PASS (16 restarts, 723 schema versions, 108,727 events, 0 differences). These two were run with the code before two points of the review (the change of order and the comment) were corrected. CI runs them with the corrected code.
 
-### 실행하지 않은 것
+### What was not run
 
-- 읽기 전용 장치가 실제로 막는 경우(시작 문장이 실패하고 연결은 살아 있음)는 만들지 못했다. 서버가 `BEGIN`을 실패시키고 연결을 유지하는 상황을 재현할 방법을 찾지 않았다.
-- 큰 트랜잭션과 작은 트랜잭션 묶음의 처리량을 왕복 지연 아래에서 다시 재지 않았다(Step 8의 측정).
-- `make sim`: 엔진과 `cdc-testkit`을 바꾸지 않았다.
-- `make smoke`, `make live`, Kafka 실험, PostgreSQL 17 이외의 버전.
+- The case that the read-only device really blocks (the begin statement fails and the connection is alive) could not be made. No way was looked for to reproduce a situation in which the server fails `BEGIN` and keeps the connection.
+- The throughput of a large transaction and of batches of small transactions was not measured again with a round trip time (the measurement of Step 8).
+- `make sim`: the engine and `cdc-testkit` were not changed.
+- `make smoke`, `make live`, the Kafka experiment, versions other than PostgreSQL 17.
 
-### 실수와 환경
+### Mistakes and environment
 
-- `round-trips.sh`의 첫 판본이 결과 줄 `p50 / p95 / max`에서 p50 대신 "p95"의 95를 읽었다. 두 실행이 모두 95로 읽혀 "증가 0 ms"로 통과했다. 통과 문구의 수치가 앞서 직접 잰 값과 달라서 알았다. 검사가 통과했다는 것만 보고 넘어갔으면 조건 12를 판정하지 못하는 검사가 남았을 것이다.
-- 전체 `make verify`의 첫 실행이 `quiet`에서 "consumer exited"로 실패했다. 유휴 73초 시점에 원본 연결이 끊기고 재접속에서 `cdc_replicator`의 인증이 실패했다. 사용자가 그 시간대에 Docker와 OrbStack을 다시 시작했다. 다시 실행해 통과했다(검증용 컨테이너의 ID를 5초마다 기록했고 바뀌지 않았다). 긴 실행 중에는 컨테이너 런타임을 다시 시작하지 않아야 한다.
+- The first version of `round-trips.sh` read the 95 of "p95" instead of the p50 in the result line `p50 / p95 / max`. Both runs were read as 95, so it passed with "increase 0 ms". It was noticed because the figure in the message that said passed differed from the value measured directly before. If only the fact that the check passed had been looked at, a check that cannot judge condition 12 would have remained.
+- The first run of the whole `make verify` failed at `quiet` with "consumer exited". After 73 idle seconds the source connection was cut, and on connecting again the authentication of `cdc_replicator` failed. The user had restarted Docker and OrbStack around that time. It was run again and passed (the IDs of the containers for the verification were recorded every 5 seconds and did not change). The container runtime must not be restarted during a long run.
 
-## Step 7: PostgreSQL 버전별 실행 (완료 2026-12-20)
+## Step 7: Runs per PostgreSQL version (done 2026-12-20)
 
-PostgreSQL 15, 16, 17, 18, 19에서 검증이 통과한다(조건 13). 버전에 따라 고친 코드는 없다.
+The verification passes on PostgreSQL 15, 16, 17, 18 and 19 (condition 13). No code was changed because of a version.
 
-### 한 것
+### What was done
 
-- `scripts/pair.sh`가 `PG_VERSION`(기본 17)으로 버리는 서버의 이미지를 정한다. 이 스크립트를 쓰는 `verify.sh`, `verifier-check.sh`, `faults.sh`, `bench.sh`가 모두 따른다.
-- `scripts/versions.sh`와 `make versions`: 버전마다 `make verifier-check`, 단축 설정의 `make verify`, `make faults`를 실행하고 한 줄씩 결과를 낸다. 로그는 `target/versions-logs`.
-- `verify.sh`의 `match`에 "Publication이 없는 원본은 거부한다"를 넣었다. 스펙 3.14가 미리 확인하라고 한 항목이다. 시작 검사는 Step 4에서 넣었으나 검사가 없었다.
+- `scripts/pair.sh` determines the image of the throw-away servers by `PG_VERSION` (default 17). `verify.sh`, `verifier-check.sh`, `faults.sh` and `bench.sh`, which use this script, all follow it.
+- `scripts/versions.sh` and `make versions`: for each version they run `make verifier-check`, `make verify` with the shortened settings and `make faults`, and print the result in one line each. The logs are in `target/versions-logs`.
+- "A source without the publication is refused" was put into `match` of `verify.sh`. It is an item that 3.14 of the spec said to verify in advance. The start check was put in at Step 4, but there was no check of it.
 
-### 확인한 것
+### What was verified
 
-| 버전(이미지) | `verifier-check` | `verify`(단축) | `faults` |
+| Version (image) | `verifier-check` | `verify` (shortened) | `faults` |
 |---|---|---|---|
-| 15 (15.20) | 통과, 24초 | 통과, 618초 | 통과, 516초. 98,438개 이벤트, 스키마 버전 674개 |
-| 16 (16.16) | 통과, 23초 | 통과, 626초 | 통과, 518초. 98,466개 이벤트, 스키마 버전 674개 |
-| 18 (18.7) | 통과, 21초 | 통과, 625초 | 통과, 547초. 104,206개 이벤트, 스키마 버전 698개 |
-| 19 (19.0) | 통과, 21초 | 통과, 622초 | 통과, 544초. 104,209개 이벤트, 스키마 버전 698개 |
+| 15 (15.20) | Passed, 24 s | Passed, 618 s | Passed, 516 s. 98,438 events, 674 schema versions |
+| 16 (16.16) | Passed, 23 s | Passed, 626 s | Passed, 518 s. 98,466 events, 674 schema versions |
+| 18 (18.7) | Passed, 21 s | Passed, 625 s | Passed, 547 s. 104,206 events, 698 schema versions |
+| 19 (19.0) | Passed, 21 s | Passed, 622 s | Passed, 544 s. 104,209 events, 698 schema versions |
 
-- 17(17.12)은 Step 6에서 전체 설정의 `make verify`와 `make faults`, `make verifier-check`를 통과했다.
-- 네 버전의 `faults`에서 네 대조의 차이는 모두 0이다.
-- `match`의 새 검사(Publication 없음)는 다섯 버전에서 통과했다.
-- 19는 WAL 위치를 `0/01C1EB08`처럼 자릿수를 채워 출력한다(18까지는 `0/1C34D50`). 스크립트와 `verifier`는 위치를 서버에서 비교하거나 `pg_lsn`으로 읽으므로 영향이 없었다.
+- 17 (17.12) passed `make verify` with the full settings, `make faults` and `make verifier-check` in Step 6.
+- In `faults` of the four versions the differences of the four comparisons are all 0.
+- The new check of `match` (no publication) passed on five versions.
+- 19 prints WAL positions padded with zeros, as in `0/01C1EB08` (up to 18 it is `0/1C34D50`). The scripts and `verifier` compare positions in the server or read them as `pg_lsn`, so this had no effect.
 
-### 실행하지 않은 것
+### What was not run
 
-- 15, 16, 18, 19에서 전체 설정의 `make verify`(100만 행, 충돌 12회, 유휴 600초).
-- 원본과 Sink의 버전이 다른 구성.
-- `make bench`, `make round-trips`, `make smoke`, `make live`의 버전별 실행.
-- CI는 17만 실행한다. 버전별 실행을 CI에 넣을지는 Step 8에서 정한다(버전 하나에 약 19분).
+- `make verify` with the full settings (1 million rows, 12 crashes, 600 idle seconds) on 15, 16, 18 and 19.
+- Setups in which the versions of the source and the sink differ.
+- `make bench`, `make round-trips`, `make smoke`, `make live` per version.
+- CI runs 17 only. Whether the runs per version are put into CI is decided in Step 8 (about 19 minutes per version).
 
-### 실수
+### Mistakes
 
-- 없음. 다만 버전별 실행 전체가 약 80분이었고 그 대부분이 대기였다. 포트와 컨테이너 이름이 고정이어서 버전을 동시에 돌리지 못한다.
+- None. But all the runs per version took about 80 minutes, and most of that was waiting. The ports and the container names are fixed, so versions cannot be run at the same time.
 
-## Step 8: 측정, CI, README, CLAUDE.md (완료 2026-12-20)
+## Step 8: Measurement, CI, README, CLAUDE.md (done 2026-12-20)
 
-측정을 다시 했고(조건 14), 문서를 Phase 5의 상태로 맞췄다. 코드는 바꾸지 않았다.
+The measurement was made again (condition 14), and the documents were brought in line with the state of Phase 5. The code was not changed.
 
-### 한 것
+### What was done
 
-- `notes/measurement.md`에 "타입 변환, 스키마 버전 기록, 왕복 2회 (v0.5)" 절: 직접 접속 두 번, 프록시(지연 0), 왕복 +2 ms, +20 ms의 지연, 처리량, 메모리, 유휴 비용과 v0.4와의 비교.
-- README: 대상(발행된 테이블 전부), 이벤트의 `key`와 값의 타입, 스키마 버전, TRUNCATE, 지원 버전, 검증 명령(`make round-trips`, `make versions`), 한계를 Phase 5 기준으로 고쳤다. "한 테이블", "TRUNCATE와 DDL은 지원하지 않는다"는 설명을 뺐다.
-- `CLAUDE.md`: 현재 Phase의 스펙과 범위, 한계를 고쳤다.
-- `notes/results-v0.5.md`에 측정의 결과 줄을 넣었다.
-- 스펙 6장에 "큰 트랜잭션은 500행마다 왕복 1회다"를 넣었다(아래).
+- The section "Type conversion, record of schema versions, 2 round trips (v0.5)" in `notes/measurement.md`: latency, throughput, memory and idle cost with a direct connection (twice), through the proxy (delay 0), and with a round trip of +2 ms and +20 ms, and the comparison with v0.4.
+- README: the subject (all published tables), `key` of the event and the types of the values, schema versions, TRUNCATE, supported versions, the commands of the verification (`make round-trips`, `make versions`) and the limits were corrected to the state of Phase 5. The descriptions "one table" and "TRUNCATE and DDL are not supported" were removed.
+- `CLAUDE.md`: the spec of the current phase, the scope and the limits were corrected.
+- The result lines of the measurement were put into `notes/results-v0.5.md`.
+- "A large transaction takes 1 round trip every 500 rows" was put into chapter 6 of the spec (below).
 
-### 확인한 것
+### What was verified
 
-- 직접 접속: 지연 p50 4.9, 5.0 ms. 단일 행 트랜잭션 초당 57,143행(두 번 모두), 20만 행 트랜잭션 초당 78,740행과 74,627행. v0.4보다 처리량이 약 4% 낮은데 적재 시간의 해상도(0.01초, 약 3%) 안팎이다.
-- 왕복 +20 ms: 지연 p50 51.3 ms(v0.4는 150.0), 단일 행 트랜잭션 초당 5,525행(v0.4는 3,484). 쓰는 간격 150 ms에서는 5.6 ms와 52.2 ms로 차이가 46.6 ms, 왕복 2.3회분이다.
-- 왕복 +20 ms의 20만 행 트랜잭션은 초당 13,661행으로 v0.4(13,396)와 같다. 500행마다 응답을 받는 구조가 그대로이기 때문이다. Step 6은 이 경우를 줄이지 않았다.
-- `make check` 통과.
-- 실습 환경(55432, 55436): Sink에 형식 1의 이벤트 10건이 있어 `cdc setup`이 거부하던 상태였다. 사용자의 승인을 받아 Sink의 `row_events`와 `row_checkpoint`, 원본의 슬롯을 지우고 `cdc setup`을 다시 실행했다(원본의 `orders`는 그대로다). 그 뒤 `make smoke`와 `make live`가 통과했다.
+- Direct connection: latency p50 4.9, 5.0 ms. Single-row transactions 57,143 rows per second (both times), a transaction of 200,000 rows 78,740 and 74,627 rows per second. The throughput is about 4% lower than in v0.4, which is around the resolution of the loading time (0.01 seconds, about 3%).
+- Round trip +20 ms: latency p50 51.3 ms (150.0 in v0.4), single-row transactions 5,525 rows per second (3,484 in v0.4). With an interval of 150 ms between the writes it is 5.6 ms and 52.2 ms, a difference of 46.6 ms, 2.3 round trips.
+- The transaction of 200,000 rows with a round trip of +20 ms is 13,661 rows per second, the same as v0.4 (13,396). The reason is that the structure that receives the answers every 500 rows is unchanged. Step 6 did not reduce this case.
+- `make check` passed.
+- The lab (55432, 55436): the sink held 10 events of format 1, so `cdc setup` had been refusing. With the approval of the user, `row_events` and `row_checkpoint` of the sink and the slot of the source were deleted and `cdc setup` was run again (`orders` of the source is unchanged). After that `make smoke` and `make live` passed.
 
-### 스펙과 다르게 한 것, 정한 것
+### What was done differently from the spec, what was decided
 
-- **버전별 실행은 CI에 넣지 않았다.** 버전 하나에 약 19분이고 네 버전이면 push마다 러너 시간이 약 80분 늘어난다. CI는 17만 실행하고, 버전별 실행은 `make versions`로 Phase의 끝과 서버 쪽 코드(복제 연결, 시작 검사, Sink의 SQL)를 바꾼 뒤에 손으로 한다. 일정에 따른 실행(예: 주 1회)으로 넣는 것은 정하지 않았다.
-- **큰 트랜잭션의 왕복**은 Phase 9(성능)로 미뤘다. 묶음을 응답 없이 이어 보내면 메모리의 상한(I6)과 오류를 아는 시점이 달라져 Step 6의 범위를 넘는다.
+- **The runs per version were not put into CI.** One version takes about 19 minutes, and with four versions the runner time grows by about 80 minutes per push. CI runs 17 only, and the runs per version are made by hand with `make versions` at the end of a phase and after changing code that faces the server (the replication connection, the start check, the SQL of the sink). Putting them in as scheduled runs (for example once a week) was not decided.
+- **The round trips of a large transaction** were put off to Phase 9 (performance). Sending batches one after another without answers changes the memory limit (I6) and the time at which an error is known, which goes beyond the scope of Step 6.
 
-### 실행하지 않은 것
+### What was not run
 
-- 측정은 PostgreSQL 17에서만 했다. 직접 접속 외에는 한 번씩이다.
-- 식별자가 `FULL`이 아닌 테이블, 큰 값, 스키마 변경이 섞인 부하에서의 처리량.
-- `make kafka-contract`(Sink 계약의 실험이며 이 Phase에서 바꾼 코드를 쓰지 않는다).
-- `pg-row-cdc-plan.docx`는 고치지 않았다.
+- The measurement was made on PostgreSQL 17 only. Everything but the direct connection was run once each.
+- The throughput with tables whose replica identity is not `FULL`, with large values, and with a load mixed with schema changes.
+- `make kafka-contract` (it is the experiment with the sink contract and does not use the code changed in this phase).
+- `pg-row-cdc-plan.docx` was not corrected.
 
-### 실수
+### Mistakes
 
-- Step 6의 dev-log는 왕복 지연 아래의 처리량을 "Step 8에서 측정한다"고만 적었다. 큰 트랜잭션이 줄지 않는다는 것은 구조에서 미리 알 수 있었는데 측정한 뒤에야 적었다.
+- The dev-log of Step 6 said about the throughput with a round trip time only that it "is measured in Step 8". That a large transaction does not get shorter could have been known in advance from the structure, but it was written down only after the measurement.
 
-## CI의 `faults` 실패의 원인 (2026-12-20)
+## The cause of the failure of `faults` in CI (2026-12-20)
 
-Step 5에서 원인을 찾지 못한 실패("walsender: its end was not noticed")가 PR #7의 실행에서 다시 나왔고, 그때 넣은 진단 줄이 원인을 보여 줬다. 검사 스크립트의 결함이며 파이프라인의 결함이 아니다.
+The failure whose cause was not found in Step 5 ("walsender: its end was not noticed") appeared again in a run of PR #7, and the diagnostic line put in at that time showed the cause. It is a defect of the check script and not a defect of the pipeline.
 
-- **본 것**: `0 told to end`. 종료시킨 walsender가 없었다. 뒤에 남아 있던 walsender는 종료 명령보다 1초 뒤에 시작된 것이었다.
-- **원인**: 앞 단계가 파이프라인을 강제 종료하고 새로 띄운 뒤 `recovered`를 기다린다. `recovered`는 Sink가 원본의 WAL 끝까지 왔는지만 본다. 강제 종료된 파이프라인이 이미 거기까지 저장했으면 새 파이프라인이 스트리밍을 시작하기 전에 참이 된다. 그러면 종료시킬 walsender가 아직 없고, 스크립트는 일어나지 않을 재시작을 20초 기다리다 실패한다.
-- **고친 것**(`scripts/faults.sh`): 종료시키기 전에 파이프라인의 walsender가 `streaming` 상태가 될 때까지 기다리고(30초), 종료시킨 수가 1이 아니면 그 자리에서 실패한다.
-- **확인한 것**: `make faults ONLY="crash servers"` 3회 통과. CI의 결과는 `notes/results-v0.5.md`.
-- **확인하지 못한 것**: 이 실패를 로컬에서 재현한 적이 없다(Step 5에서 9회, 이번에 3회 모두 통과). 원인은 진단 줄에서 추론한 것이고, 고친 뒤 실패가 없어졌는지는 실행이 쌓여야 알 수 있다. Phase 4 Step 10의 같은 문구의 실패가 같은 원인인지는 확인할 수 없다.
-- **실수**: Step 5에서 "17초 동안 계속 저장했다"는 관찰을 파이프라인이 종료를 알아채지 못한 것으로 읽고, 종료 명령이 아무것도 끝내지 못했을 가능성을 확인하지 않았다.
+- **What was seen**: `0 told to end`. There was no walsender that was ended. The walsender that was there afterwards had started 1 second after the command to end it.
+- **Cause**: the stage before kills the pipeline, starts it again and then waits for `recovered`. `recovered` only looks at whether the sink has come to the end of the source's WAL. If the killed pipeline had already stored up to there, it becomes true before the new pipeline starts streaming. Then there is no walsender yet that could be ended, and the script waits 20 seconds for a restart that will not happen and fails.
+- **What was corrected** (`scripts/faults.sh`): before ending it, the script waits until the walsender of the pipeline is in the state `streaming` (30 seconds), and if the number that was ended is not 1, it fails at that point.
+- **What was verified**: `make faults ONLY="crash servers"` passed 3 times. The CI result is in `notes/results-v0.5.md`.
+- **What could not be verified**: this failure was never reproduced locally (9 times in Step 5 and 3 times now, all passed). The cause was inferred from the diagnostic line, and whether the failure is gone after the correction can be known only when runs have accumulated. Whether the failure with the same message in Phase 4 Step 10 has the same cause cannot be verified.
+- **Mistake**: in Step 5 the observation "it went on storing for 17 seconds" was read as the pipeline not noticing the end, and the possibility that the command to end had not ended anything was not checked.
