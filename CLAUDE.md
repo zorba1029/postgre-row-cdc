@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A learning lab for PostgreSQL change data capture: the `cdc` binary reads committed row changes of every table of the publication `row_lab_pub` from the WAL of one PostgreSQL server (logical replication, `pgoutput`) and stores them as JSON events in `row_events`, together with the versions of the tables' schemas (`row_schemas`) and a checkpoint, in another PostgreSQL server. `producer` generates orders and seeded workloads; `verifier` checks what was stored. README and `notes/` are written in Korean; code, comments and log messages are in English.
+A learning lab for PostgreSQL change data capture: the `cdc` binary reads committed row changes of every table of the publication `row_lab_pub` from the WAL of one PostgreSQL server (logical replication, `pgoutput`) and stores them as JSON events in `row_events`, together with the versions of the tables' schemas (`row_schemas`) and a checkpoint, in another PostgreSQL server. `producer` generates orders and seeded workloads; `verifier` checks what was stored. `README.md` is in English and `README-KR.md` is the same text in Korean: change both together. `notes/` is written in Korean; code, comments and log messages are in English.
 
 The work follows written specs. Before changing structure or behaviour, read the spec of the phase (the newest is that of Phase 10):
 
