@@ -2,7 +2,7 @@
 
 [English](pg-row-cdc-research.md) | 한국어
 
-**Heung-Mook Choi · 2026년 12월 16–17일 · Rust / PostgreSQL 17**
+**2026년 12월 16–17일 · Rust / PostgreSQL 17**
 
 > “Producer는 단지 비즈니스 로직만 처리해야 하는 거였어요.”
 
